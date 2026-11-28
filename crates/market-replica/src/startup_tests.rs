@@ -439,7 +439,7 @@ fn restore_uses_one_pinned_transaction_for_rows_and_checkpoint() {
 }
 
 #[test]
-fn missing_journal_repairs_without_rescanning_history() {
+fn obsolete_journal_is_not_required_or_recreated_on_clean_startup() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("replica.redb");
     let store = Store::open(&path, "source").unwrap();
@@ -455,17 +455,10 @@ fn missing_journal_repairs_without_rescanning_history() {
     drop(store);
     let reopened = Store::open(&path, "source").unwrap();
     assert_eq!(reopened.cursor().unwrap(), "checkpoint");
-    assert_eq!(
-        reopened
-            .snapshot()
-            .unwrap()
-            .read
-            .open_table(JOURNAL)
-            .unwrap()
-            .len()
-            .unwrap(),
-        0
-    );
+    assert!(matches!(
+        reopened.snapshot().unwrap().read.open_table(JOURNAL),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
     assert!(initialized(&reopened.0, "source").unwrap());
 }
 

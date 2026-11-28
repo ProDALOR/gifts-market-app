@@ -140,13 +140,13 @@ fn initialized(database: &Database, source: &str) -> Result<bool, Status> {
     }
     // Missing staging journals can be created; ranked history can be rebuilt.
     // Validate every existing table's type even when the rebuild marker is absent.
-    let journal = exists!(JOURNAL);
+    let _legacy_journal = exists!(JOURNAL);
     let ranked = exists!(SORTED);
     let ready = meta
         .get("execution_ranks_v1")
         .map_err(failure)?
         .is_some_and(|v| !v.value().is_empty());
-    Ok(journal && ranked && ready)
+    Ok(ranked && ready)
 }
 impl Store {
     pub fn open(path: &Path, source: &str) -> Result<Self, Status> {
@@ -197,7 +197,6 @@ impl Store {
         tx.open_table(EXECUTIONS).map_err(failure)?;
         tx.open_table(IDENTITIES).map_err(failure)?;
         tx.open_table(INDEX).map_err(failure)?;
-        tx.open_table(JOURNAL).map_err(failure)?;
         {
             let mut meta = tx.open_table(META).map_err(failure)?;
             let ranks_present = tx
@@ -466,70 +465,27 @@ impl Store {
         }
         Ok(applied)
     }
-    pub fn journal(&self, batches: &[w::Batch], buffer: &mut Vec<u8>) -> Result<usize, Status> {
-        if batches.is_empty() {
-            return Ok(0);
-        }
-        let mut tx = self.0.begin_write().map_err(failure)?;
-        tx.set_durability(Durability::None).map_err(failure)?;
-        let mut bytes = 0;
-        {
-            let mut table = tx.open_table(JOURNAL).map_err(failure)?;
-            let next = table.len().map_err(failure)?;
-            for (offset, batch) in batches.iter().enumerate() {
-                buffer.clear();
-                buffer.reserve(batch.encoded_len());
-                batch.encode(&mut *buffer).map_err(failure)?;
-                bytes += buffer.len();
-                table
-                    .insert(next + offset as u64, buffer.as_slice())
-                    .map_err(failure)?;
-            }
-        }
-        tx.commit().map_err(failure)?;
-        Ok(bytes)
-    }
     #[cfg(test)]
     pub(crate) fn hold_write_for_test(&self) -> WriteTransaction {
         self.0.begin_write().unwrap()
     }
-    pub fn journal_range(
-        &self,
-        position: u64,
-        max_batches: usize,
-        max_bytes: usize,
-    ) -> Result<Vec<w::Batch>, Status> {
-        let snap = self.snapshot()?;
-        let table = snap.read.open_table(JOURNAL).map_err(failure)?;
-        let mut batches = Vec::new();
-        let mut bytes: usize = 0;
-        for row in table.range(position..).map_err(failure)? {
-            let (key, raw) = row.map_err(failure)?;
-            if batches.len() == max_batches
-                || (!batches.is_empty() && raw.value().len() > max_bytes.saturating_sub(bytes))
-            {
-                break;
-            }
-            if key.value() != position + batches.len() as u64 {
-                return Err(Status::data_loss("snapshot journal has a gap"));
-            }
-            if raw.value().len() > max_bytes.saturating_sub(bytes) {
-                return Err(Status::resource_exhausted(
-                    "snapshot journal delivery exceeds replay budget",
-                ));
-            }
-            bytes += raw.value().len();
-            batches.push(w::Batch::decode(raw.value()).map_err(failure)?);
-        }
-        Ok(batches)
-    }
-    pub fn finish(&self, cursor: &str) -> Result<(), Status> {
+    pub(crate) fn finish(&self, cursor: &str) -> Result<WriteTimings, Status> {
+        let waiting = Instant::now();
         let mut tx = self.0.begin_write().map_err(failure)?;
+        let wait = waiting.elapsed();
         tx.set_durability(Durability::Immediate).map_err(failure)?;
+        let started = Instant::now();
         checkpoint(&tx, cursor)?;
         tx.delete_table(JOURNAL).map_err(failure)?;
-        tx.open_table(JOURNAL).map_err(failure)?;
-        tx.commit().map_err(failure)
+        let write = started.elapsed();
+        let committing = Instant::now();
+        tx.commit().map_err(failure)?;
+        Ok(WriteTimings {
+            wait,
+            write,
+            commit: committing.elapsed(),
+            ..Default::default()
+        })
     }
 }
 fn checkpoint(tx: &WriteTransaction, cursor: &str) -> Result<i64, Status> {
@@ -573,10 +529,10 @@ impl<'a> HistoryIndexes<'a> {
                 key,
             ));
         }
-        for IndexTerm { kind, path, value } in execution_indexes(order)? {
+        execution_terms(order, &mut |IndexTerm { kind, path, value }| {
             self.bytes += std::mem::size_of::<OwnedFilter<'a>>() + path.len() + value.len();
             self.filters.push((kind as u8, path, value, key));
-        }
+        })?;
         Ok(())
     }
     fn flush(
@@ -588,6 +544,7 @@ impl<'a> HistoryIndexes<'a> {
         // while payload/identity validation remains in original delivery order.
         self.ranks.sort_unstable();
         self.filters.sort_unstable();
+        self.filters.dedup();
         for (kind, item_type, currency, rank, key) in self.ranks.drain(..) {
             ranked
                 .insert((kind, item_type, currency, rank.as_slice(), key), ())
@@ -667,41 +624,89 @@ pub fn leaves(
     Ok(())
 }
 fn execution_indexes(order: &w::Order) -> Result<BTreeSet<IndexTerm>, Status> {
-    let b = order
+    let mut rows = BTreeSet::new();
+    execution_terms(order, &mut |term| {
+        rows.insert(term);
+    })?;
+    Ok(rows)
+}
+fn execution_terms(order: &w::Order, emit: &mut impl FnMut(IndexTerm)) -> Result<(), Status> {
+    let book = order
         .book
         .as_ref()
         .ok_or_else(|| Status::data_loss("missing book"))?;
-    let mut rows: BTreeSet<_> = [
+    for term in [
         IndexTerm {
             kind: IndexKind::Venue,
             path: vec![],
-            value: b.venue_id.as_bytes().to_vec(),
+            value: book.venue_id.as_bytes().to_vec(),
         },
         IndexTerm {
             kind: IndexKind::ItemType,
             path: vec![],
-            value: b.item_type_id.as_bytes().to_vec(),
+            value: book.item_type_id.as_bytes().to_vec(),
         },
         IndexTerm {
             kind: IndexKind::Book,
-            path: b.item_type_id.as_bytes().to_vec(),
-            value: b.currency_id.as_bytes().to_vec(),
+            path: book.item_type_id.as_bytes().to_vec(),
+            value: book.currency_id.as_bytes().to_vec(),
         },
-    ]
-    .into();
+    ] {
+        emit(term);
+    }
+    fn visit<'a>(
+        path: &mut Vec<&'a str>,
+        value: &'a w::AttributeValue,
+        emit: &mut impl FnMut(IndexTerm),
+    ) -> Result<(), Status> {
+        use w::attribute_value::Value as V;
+        match value
+            .value
+            .as_ref()
+            .ok_or_else(|| Status::data_loss("empty attribute"))?
+        {
+            V::List(values) => {
+                for value in &values.values {
+                    visit(path, value, emit)?;
+                }
+            }
+            V::Object(fields) => {
+                for (key, value) in &fields.fields {
+                    path.push(key);
+                    visit(path, value, emit)?;
+                    path.pop();
+                }
+            }
+            scalar => {
+                let normalized;
+                let value = if let V::Decimal(decimal) = scalar {
+                    normalized = w::AttributeValue {
+                        value: Some(V::Decimal(state::decimal(decimal)?.to_string())),
+                    };
+                    &normalized
+                } else {
+                    value
+                };
+                emit(IndexTerm {
+                    kind: IndexKind::Attribute,
+                    path: serde_json::to_vec(path).map_err(failure)?,
+                    value: value.encode_to_vec(),
+                });
+            }
+        }
+        Ok(())
+    }
+    let mut path = Vec::new();
     for (id, predicate) in &order.attributes {
         if let Some(w::attribute_predicate::Predicate::Eq(value)) = &predicate.predicate {
-            let mut facts = BTreeSet::new();
-            leaves(&mut vec![id.clone()], value, &mut facts)?;
-            rows.extend(facts.into_iter().map(|Leaf { path, value }| IndexTerm {
-                kind: IndexKind::Attribute,
-                path,
-                value,
-            }));
+            path.clear();
+            path.push(id.as_str());
+            visit(&mut path, value, emit)?;
         }
     }
-    Ok(rows)
+    Ok(())
 }
+
 impl Snapshot {
     pub fn checkpoint(&self) -> Result<Checkpoint, Status> {
         let meta = self.read.open_table(META).map_err(failure)?;
@@ -1258,6 +1263,70 @@ mod tests {
     }
 
     #[test]
+    fn direct_execution_terms_preserve_nested_paths_decimal_normalization_and_set_semantics() {
+        use w::attribute_value::Value as V;
+        let decimal = |s: &str| w::AttributeValue {
+            value: Some(V::Decimal(s.into())),
+        };
+        let value = w::AttributeValue {
+            value: Some(V::Object(w::AttributeObject {
+                fields: [(
+                    "nested".into(),
+                    w::AttributeValue {
+                        value: Some(V::List(w::AttributeValues {
+                            values: vec![decimal("1.0"), decimal("1.00"), decimal("2.5")],
+                        })),
+                    },
+                )]
+                .into(),
+            })),
+        };
+        let mut order = crate::test_support::order("nested", "1", Some(1));
+        order.attributes.clear();
+        order.attributes.insert(
+            "trait".into(),
+            w::AttributePredicate {
+                predicate: Some(w::attribute_predicate::Predicate::Eq(value.clone())),
+            },
+        );
+        let mut expected = BTreeSet::new();
+        leaves(&mut vec!["trait".into()], &value, &mut expected).unwrap();
+        let actual = execution_indexes(&order)
+            .unwrap()
+            .into_iter()
+            .filter(|term| term.kind == IndexKind::Attribute)
+            .map(|term| Leaf {
+                path: term.path,
+                value: term.value,
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2);
+    }
+    #[cfg(feature = "profile-allocations")]
+    #[test]
+    #[ignore = "manual scalar index allocation regression; use --test-threads=1"]
+    fn execution_index_scalar_allocation_regression() {
+        let mut order = crate::test_support::order("large-index", "1", Some(1));
+        order.attributes.insert(
+            "large".into(),
+            w::AttributePredicate {
+                predicate: Some(w::attribute_predicate::Predicate::Eq(w::AttributeValue {
+                    value: Some(w::attribute_value::Value::Text("x".repeat(2 * 1024 * 1024))),
+                })),
+            },
+        );
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        let terms = execution_indexes(&order).unwrap();
+        let stats = region.change();
+        assert!(
+            stats.bytes_allocated < 3 * 1024 * 1024,
+            "large scalar must be encoded without cloning its payload: {stats:?}"
+        );
+        assert!(!terms.is_empty());
+        println!("2 MiB execution index scalar: {stats:?}");
+    }
+    #[test]
     #[ignore = "manual sorted history indexing benchmark; use --test-threads=1"]
     fn history_index_batching_benchmark() {
         let mut rows = crate::benchmarks::fixture(120_000);
@@ -1286,7 +1355,7 @@ mod tests {
             }
         }
         let mut expected = None;
-        for bulk in [false, true] {
+        for mode in ["incremental", "sorted_batch"] {
             let mut samples = Vec::new();
             for _ in 0..3 {
                 let directory = tempfile::tempdir().unwrap();
@@ -1296,10 +1365,13 @@ mod tests {
                 let mut indexes = Duration::ZERO;
                 let mut payload = Duration::ZERO;
                 for batch in rows.chunks(4000) {
-                    let applied = store.apply_with_index_order(batch, None, bulk).unwrap();
+                    let applied = store
+                        .apply_with_index_order(batch, None, mode == "sorted_batch")
+                        .unwrap();
                     indexes += applied.timings.history_indexes;
                     payload += applied.timings.history_payload;
                 }
+                store.finish("benchmark").unwrap();
                 samples.push(started.elapsed());
                 let snapshot = store.snapshot().unwrap();
                 let counts = (
@@ -1311,12 +1383,12 @@ mod tests {
                 assert_eq!(counts.2, 360_000);
                 assert_eq!(*expected.get_or_insert(counts), counts);
                 println!(
-                    "history bulk={bulk}; indexes={indexes:?}; payload={payload:?}; counts={counts:?}"
+                    "history mode={mode}; indexes={indexes:?}; payload={payload:?}; counts={counts:?}"
                 );
             }
             samples.sort();
             println!(
-                "history bulk={bulk}; 120,000 executions; median={:?}; samples={samples:?}",
+                "history mode={mode}; 120,000 executions; median={:?}; samples={samples:?}",
                 samples[1]
             );
         }

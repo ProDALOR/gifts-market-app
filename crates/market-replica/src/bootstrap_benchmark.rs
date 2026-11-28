@@ -47,7 +47,7 @@ fn bootstrap_storage_benchmark() {
     let start = Instant::now();
     let mut position = 0;
     let mut checkpoint = "baseline".to_owned();
-    while let Some(replayed) = builder.replay_chunk(position).unwrap() {
+    while let Some(replayed) = builder.replay_chunk(position, 2_000).unwrap() {
         checkpoint = replayed.cursor;
         position = replayed.next_position;
     }
@@ -110,6 +110,7 @@ fn bootstrap_batching_benchmark() {
                     store.apply(page, None).unwrap();
                     state = next;
                 }
+                store.finish("benchmark").unwrap();
                 samples.push(started.elapsed());
                 assert_eq!(state.range(None, None).count(), expected);
                 assert_eq!(
@@ -129,11 +130,10 @@ fn bootstrap_batching_benchmark() {
                 for page in rows.chunks(batch_rows) {
                     builder.append(page).unwrap();
                 }
+                let snapshot = builder.finish("benchmark").unwrap();
+                let detail = snapshot.timings;
+                writer.install_snapshot(snapshot).unwrap();
                 samples.push(started.elapsed());
-                let detail = builder.timings();
-                writer
-                    .install_snapshot(builder.finish("benchmark").unwrap())
-                    .unwrap();
                 assert_eq!(
                     writer
                         .store

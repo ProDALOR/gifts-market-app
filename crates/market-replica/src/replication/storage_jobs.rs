@@ -1,4 +1,4 @@
-//! All staging, journal, replay and cleanup writes share one serial storage executor.
+//! Separate snapshot/live writes and temporary journal writes; one tracker drains both.
 use std::sync::Arc;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tonic::Status;
@@ -6,12 +6,14 @@ use tonic::Status;
 pub(crate) struct StorageJobs {
     tracker: TaskTracker,
     pool: Arc<crate::blocking::BlockingPool>,
+    journal: Arc<crate::blocking::BlockingPool>,
 }
 impl StorageJobs {
     pub fn new() -> Result<Self, Status> {
         Ok(Self {
             tracker: TaskTracker::new(),
             pool: Arc::new(crate::blocking::BlockingPool::new("market-storage", 1)?),
+            journal: Arc::new(crate::blocking::BlockingPool::new("market-journal", 1)?),
         })
     }
     pub async fn run<T: Send + 'static>(
@@ -27,6 +29,25 @@ impl StorageJobs {
             .await
             .map_err(|_| Status::unavailable("Replica storage worker stopped"))?;
         result
+    }
+    pub async fn journal<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let token = self.tracker.token();
+        self.journal
+            .spawn(move || {
+                let _token = token;
+                work()
+            })
+            .await
+            .map_err(|_| Status::unavailable("Replica journal worker stopped"))?
+    }
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        self.tracker.spawn(work)
     }
     pub async fn drain(&self) {
         self.tracker.close();
@@ -46,6 +67,7 @@ impl StorageJobs {
     pub async fn shutdown(&self) {
         self.drain().await;
         self.pool.shutdown();
+        self.journal.shutdown();
     }
 }
 

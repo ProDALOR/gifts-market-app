@@ -14,6 +14,8 @@ use std::{
 };
 use tonic::Status;
 
+mod journal;
+pub(crate) use journal::discard_interrupted;
 pub struct SnapshotBuilder {
     store: Store,
     state: Option<State>,
@@ -42,25 +44,23 @@ pub(crate) struct Replayed {
 /// An opaque, finalized snapshot that only `ReplicaWriter` can publish.
 pub struct PreparedSnapshot {
     pub(crate) store: Store,
+    pub(crate) timings: BuildTimings,
     pub(crate) state: State,
     pub(crate) target: PathBuf,
     pub(crate) source: String,
     pub(crate) owner: Arc<()>,
     _lease: SnapshotLease,
 }
-/// A staging-only journal; all clones are closed before a snapshot is finalized.
+/// A temporary journal; writes seal at handoff and reads drain the remaining live tail.
 #[derive(Clone)]
 pub struct SnapshotJournal(Arc<JournalState>);
 struct JournalState {
-    store: Store,
+    store: journal::JournalStore,
+    stats: Mutex<JournalStats>,
     open: AtomicBool,
-    writes: Mutex<JournalBuffer>,
+    failed: AtomicBool,
+    writes: Mutex<Vec<u8>>,
     lease: Weak<()>,
-}
-#[derive(Default)]
-struct JournalBuffer {
-    encoded: Vec<u8>,
-    stats: JournalStats,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JournalStats {
@@ -68,6 +68,7 @@ pub(crate) struct JournalStats {
     pub deliveries: u64,
     pub changes: u64,
     pub bytes: u64,
+    pub write_time: Duration,
 }
 struct SnapshotLease {
     journal: SnapshotJournal,
@@ -93,9 +94,11 @@ impl SnapshotBuilder {
         }
         let store = Store::open(&path, source)?;
         let journal = SnapshotJournal(Arc::new(JournalState {
-            store: store.clone(),
+            store: journal::JournalStore::open(target)?,
+            stats: Mutex::default(),
             open: AtomicBool::new(true),
-            writes: Mutex::new(JournalBuffer::default()),
+            failed: AtomicBool::new(false),
+            writes: Mutex::default(),
             lease: Arc::downgrade(&token),
         }));
         Ok(Self {
@@ -111,6 +114,10 @@ impl SnapshotBuilder {
             target: target.to_owned(),
             source: source.into(),
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_write_for_test(&self) -> redb::WriteTransaction {
+        self.store.hold_write_for_test()
     }
     pub fn journal(&self) -> SnapshotJournal {
         self.journal.clone()
@@ -148,10 +155,15 @@ impl SnapshotBuilder {
             .replay_up_to(position, 1, usize::MAX)?
             .map(|replayed| replayed.cursor))
     }
-    pub(crate) fn replay_chunk(&mut self, position: u64) -> Result<Option<Replayed>, Status> {
+    pub(crate) fn replay_chunk(
+        &mut self,
+        position: u64,
+        end: u64,
+    ) -> Result<Option<Replayed>, Status> {
         self.replay_up_to(
             position,
-            crate::limits::MAX_APPLY_BATCHES,
+            end.saturating_sub(position)
+                .min(crate::limits::MAX_APPLY_BATCHES as u64) as usize,
             crate::limits::MAX_APPLY_BYTES,
         )
     }
@@ -164,7 +176,7 @@ impl SnapshotBuilder {
         if self.state.is_none() {
             return Err(failed_builder());
         }
-        let mut batches = self.store.journal_range(position, deliveries, bytes)?;
+        let mut batches = self.journal.range(position, deliveries, bytes)?;
         if batches.is_empty() {
             return Ok(None);
         }
@@ -183,15 +195,29 @@ impl SnapshotBuilder {
         }))
     }
     pub fn finish(self, cursor: &str) -> Result<PreparedSnapshot, Status> {
+        self.finish_inner(cursor, true)
+    }
+    pub(crate) fn finish_streaming(self, cursor: &str) -> Result<PreparedSnapshot, Status> {
+        self.finish_inner(cursor, false)
+    }
+    fn finish_inner(mut self, cursor: &str, seal: bool) -> Result<PreparedSnapshot, Status> {
         if cursor.is_empty() {
             return Err(Status::data_loss("missing snapshot checkpoint"));
         }
         let state = self.state.ok_or_else(failed_builder)?;
         // Serialize closing with admitted journal writes, including tracked storage jobs.
-        self.journal.close()?;
-        self.store.finish(cursor)?;
+        if seal {
+            self.journal.close()?;
+        }
+        let finalizing = self.store.finish(cursor)?;
+        self.timings.transactions += 1;
+        self.timings.db_wait += finalizing.wait;
+        self.timings.db_write += finalizing.write;
+        self.timings.db_commit += finalizing.commit;
+        self.timings.history_indexes += finalizing.history_indexes;
         Ok(PreparedSnapshot {
             store: self.store,
+            timings: self.timings,
             state,
             target: self.target,
             source: self.source,
@@ -203,7 +229,34 @@ impl SnapshotBuilder {
 fn failed_builder() -> Status {
     Status::failed_precondition("snapshot builder must be discarded after a failed batch")
 }
+impl PreparedSnapshot {
+    pub(crate) fn seal_journal(&self) -> Result<JournalStats, Status> {
+        self._lease.journal.close()?;
+        self._lease.journal.stats()
+    }
+}
 impl SnapshotJournal {
+    pub(crate) fn range(
+        &self,
+        position: u64,
+        batches: usize,
+        bytes: usize,
+    ) -> Result<Vec<w::Batch>, Status> {
+        if self.0.failed.load(Ordering::Acquire) {
+            return Err(Status::failed_precondition(
+                "snapshot journal write failed; discard build",
+            ));
+        }
+        self.0.store.range(position, batches, bytes)
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_write_for_test(&self) -> redb::WriteTransaction {
+        self.0.store.hold_write()
+    }
+    #[cfg(test)]
+    pub(crate) fn admitted_for_test(&self) -> usize {
+        self.0.lease.strong_count()
+    }
     pub fn push(&self, batch: &w::Batch) -> Result<(), Status> {
         self.push_many(std::slice::from_ref(batch))
     }
@@ -218,25 +271,48 @@ impl SnapshotJournal {
             .upgrade()
             .ok_or_else(|| Status::failed_precondition("snapshot journal is closed"))?;
         if !batches.is_empty() {
-            let bytes = self.0.store.journal(batches, &mut buffer.encoded)?;
-            buffer.stats.transactions += 1;
-            buffer.stats.deliveries += batches.len() as u64;
-            buffer.stats.changes += batches
+            use prost::Message;
+            let mut remaining =
+                crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES.saturating_sub(self.stats()?.bytes);
+            for batch in batches {
+                let size = batch.encoded_len() as u64;
+                if size > remaining {
+                    return Err(Status::resource_exhausted(
+                        "snapshot journal exceeds disk budget",
+                    ));
+                }
+                remaining -= size;
+            }
+            let started = Instant::now();
+            let bytes = self.0.store.append(batches, &mut buffer).inspect_err(|_| {
+                self.0.failed.store(true, Ordering::Release);
+                self.0.open.store(false, Ordering::Release);
+            })?;
+            let mut stats = self.0.stats.lock().map_err(storage::failure)?;
+            stats.write_time += started.elapsed();
+            stats.transactions += 1;
+            stats.deliveries += batches.len() as u64;
+            stats.changes += batches
                 .iter()
                 .map(|batch| batch.changes.len() as u64)
                 .sum::<u64>();
-            buffer.stats.bytes += bytes as u64;
+            stats.bytes += bytes as u64;
         }
         Ok(())
     }
     pub(crate) fn stats(&self) -> Result<JournalStats, Status> {
-        Ok(self.0.writes.lock().map_err(storage::failure)?.stats)
+        Ok(*self.0.stats.lock().map_err(storage::failure)?)
     }
     fn close(&self) -> Result<(), Status> {
         self.0.open.store(false, Ordering::Release);
         // Finalization must wait for admitted pushes before flushing/removing
         // their journal. Waiting pushes see closed and cannot write afterwards.
         drop(self.0.writes.lock().map_err(storage::failure)?);
+        if self.0.failed.load(Ordering::Acquire) {
+            return Err(Status::failed_precondition(
+                "snapshot journal write failed; discard build",
+            ));
+        }
         Ok(())
     }
 }
@@ -250,73 +326,12 @@ mod tests {
     use market_hub_protocol::wire as w;
 
     #[tokio::test]
-    async fn ready_journal_deliveries_share_transactions_and_keep_replay_positions() {
-        use futures_util::{StreamExt, stream};
-        let directory = tempfile::tempdir().unwrap();
-        let mut writer = ReplicaWriter::open(directory.path(), "test").unwrap();
-        let mut builder = writer.begin_snapshot().unwrap();
-        builder.append(&catalog()).unwrap();
-        let journal = builder.journal();
-        let batches = (0..130)
-            .map(|i| {
-                Ok(w::Batch {
-                    cursor: format!("j{i}"),
-                    changes: vec![],
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut stream = stream::iter(batches).chain(stream::pending());
-        let jobs = crate::replication::storage_jobs::StorageJobs::new().unwrap();
-        let mut queued = 0;
-        let mut elapsed = std::time::Duration::ZERO;
-        // The work cannot finish until every ready delivery is persisted.
-        let check = async {
-            loop {
-                if journal.stats()?.deliveries == 130 {
-                    return Ok(());
-                }
-                tokio::task::yield_now().await;
-            }
-        };
-        crate::replication::collecting(
-            check,
-            &mut stream,
-            &journal,
-            &mut queued,
-            &mut elapsed,
-            &jobs,
-        )
-        .await
-        .unwrap();
-        assert_eq!(queued, 130);
-        assert_eq!(journal.stats().unwrap().transactions, 3);
-        assert_eq!(journal.stats().unwrap().deliveries, 130);
-        assert!(journal.stats().unwrap().bytes > 0);
-        let mut position = 0;
-        let mut checkpoint = String::new();
-        while let Some(batch) = builder.replay_chunk(position).unwrap() {
-            position = batch.next_position;
-            checkpoint = batch.cursor;
-        }
-        assert_eq!(position, 130);
-        assert_eq!(checkpoint, "j129");
-        writer
-            .install_snapshot(builder.finish(&checkpoint).unwrap())
-            .unwrap();
-        assert!(
-            journal.push_many(&[]).is_err(),
-            "closed journals reject new admissions"
-        );
-        assert_eq!(writer.cursor().unwrap(), checkpoint);
-    }
-
-    #[tokio::test]
     async fn abandoning_a_builder_does_not_wait_for_an_admitted_journal_write() {
         let directory = tempfile::tempdir().unwrap();
         let mut writer = ReplicaWriter::open(directory.path(), "test").unwrap();
         let builder = writer.begin_snapshot().unwrap();
-        let transaction = builder.store.hold_write_for_test();
         let journal = builder.journal();
+        let transaction = journal.0.store.hold_write();
         let writing = journal.clone();
         let job = tokio::task::spawn_blocking(move || {
             writing.push(&w::Batch {
@@ -367,73 +382,6 @@ mod tests {
                 .is_err()
         );
         assert!(writer.begin_snapshot().is_ok());
-    }
-
-    #[tokio::test]
-    async fn prefetch_progresses_during_journal_contention_and_waits_for_accepted_writes() {
-        use crate::replication::storage_jobs::StorageJobs;
-        use futures_util::StreamExt;
-        let directory = tempfile::tempdir().unwrap();
-        let mut writer = ReplicaWriter::open(directory.path(), "test").unwrap();
-        let mut builder = writer.begin_snapshot().unwrap();
-        let transaction = builder.store.hold_write_for_test();
-        let journal = builder.journal();
-        let mut stream = futures_util::stream::iter([Ok(w::Batch {
-            cursor: "queued".into(),
-            changes: vec![],
-        })])
-        .chain(futures_util::stream::pending());
-        let (advance, ready) = tokio::sync::oneshot::channel();
-        let (progress, progressed) = tokio::sync::oneshot::channel();
-        let (finish, finished) = tokio::sync::oneshot::channel();
-        let work = async {
-            ready.await.unwrap();
-            let _ = progress.send(());
-            finished.await.unwrap();
-            Ok(42)
-        };
-        let mut queued = 0;
-        let mut elapsed = std::time::Duration::ZERO;
-        let jobs = StorageJobs::new().unwrap();
-        let mut collecting = Box::pin(crate::replication::collecting(
-            work,
-            &mut stream,
-            &journal,
-            &mut queued,
-            &mut elapsed,
-            &jobs,
-        ));
-        let admitted = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            tokio::select! {
-                _ = async { while journal.0.lease.strong_count() < 2 { tokio::task::yield_now().await; } } => true,
-                _ = &mut collecting => false,
-            }
-        }).await.unwrap_or(false);
-        let _ = advance.send(());
-        let made_progress = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-            tokio::select! { _ = progressed => true, _ = &mut collecting => false }
-        })
-        .await
-        .unwrap_or(false);
-        let _ = finish.send(());
-        let waited = tokio::time::timeout(std::time::Duration::from_millis(25), &mut collecting)
-            .await
-            .is_err();
-        drop(transaction);
-        let result = collecting.await.unwrap();
-        jobs.close();
-        jobs.wait().await;
-        assert!(
-            admitted && made_progress,
-            "prefetch must keep polling during writer contention"
-        );
-        assert!(
-            waited,
-            "completed work cannot bypass an accepted journal write"
-        );
-        assert_eq!(result, 42);
-        assert_eq!(queued, 1);
-        assert_eq!(builder.replay(0).unwrap(), Some("queued".into()));
     }
 
     #[test]
@@ -644,7 +592,7 @@ mod tests {
             let mut position = 0;
             let mut cursor = String::new();
             for expected in [64, 128, 130] {
-                let replayed = builder.replay_chunk(position).unwrap().unwrap();
+                let replayed = builder.replay_chunk(position, 130).unwrap().unwrap();
                 assert_eq!(replayed.next_position, expected);
                 assert_eq!(replayed.cursor, format!("c{}", expected - 1));
                 position = replayed.next_position;
@@ -654,15 +602,9 @@ mod tests {
                     "Staged replay must remain unpublished"
                 );
             }
-            assert!(builder.replay_chunk(position).unwrap().is_none());
+            assert!(builder.replay_chunk(position, 130).unwrap().is_none());
             let prepared = builder.finish(&cursor).unwrap();
-            assert!(
-                prepared
-                    .store
-                    .journal_range(0, 1, usize::MAX)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(!journal.0.open.load(std::sync::atomic::Ordering::Acquire));
             writer.install_snapshot(prepared).unwrap();
             assert_eq!(reader.cursor().unwrap(), "c129");
             assert_eq!(
@@ -716,8 +658,14 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(builder.replay_chunk(0).unwrap().unwrap().next_position, 1);
-        assert_eq!(builder.replay_chunk(1).unwrap().unwrap().next_position, 2);
+        assert_eq!(
+            builder.replay_chunk(0, 2).unwrap().unwrap().next_position,
+            1
+        );
+        assert_eq!(
+            builder.replay_chunk(1, 2).unwrap().unwrap().next_position,
+            2
+        );
         let valid = entity(w::entity::Entity::Order(order("rejected", "1", None)));
         let key = state::entity_key(&valid).unwrap();
         journal
@@ -732,10 +680,134 @@ mod tests {
                 changes: vec![w::Change { change: None }],
             })
             .unwrap();
-        assert!(builder.replay_chunk(2).is_err());
+        assert!(builder.replay_chunk(2, 4).is_err());
         assert!(builder.state.is_none());
         assert!(builder.store.state().unwrap().entity(&key).is_none());
         assert!(builder.finish("failed").is_err());
         assert!(!writer.reader().status().ready);
+    }
+}
+
+#[cfg(test)]
+mod isolated_journal_tests {
+    use super::*;
+    use crate::{ReplicaWriter, test_support::*};
+    #[test]
+    fn interrupted_journal_cleanup_preserves_canonical_checkpoint_and_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = ReplicaWriter::open(directory.path(), "recovery").unwrap();
+        let mut builder = writer.begin_snapshot().unwrap();
+        builder.append(&catalog()).unwrap();
+        writer
+            .install_snapshot(builder.finish("canonical").unwrap())
+            .unwrap();
+        drop(writer);
+        let abandoned = directory
+            .path()
+            .join(format!("building-journal-{}.redb", uuid::Uuid::new_v4()));
+        let unrelated = directory.path().join("building-journal-user-notes.redb");
+        std::fs::write(&abandoned, b"incomplete").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let writer = ReplicaWriter::open(directory.path(), "recovery").unwrap();
+        assert_eq!(writer.cursor().unwrap(), "canonical");
+        assert!(!abandoned.exists());
+        assert!(unrelated.exists());
+    }
+    #[test]
+    fn failed_or_uncertain_journal_commit_cannot_publish_a_snapshot() {
+        for committed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut writer = ReplicaWriter::open(directory.path(), "journal-fault").unwrap();
+            let mut initial = writer.begin_snapshot().unwrap();
+            initial.append(&catalog()).unwrap();
+            writer
+                .install_snapshot(initial.finish("old").unwrap())
+                .unwrap();
+            let mut builder = writer.begin_snapshot().unwrap();
+            builder.append(&catalog()).unwrap();
+            let journal = builder.journal();
+            journal.0.store.fail_commit_once(committed);
+            assert!(
+                journal
+                    .push(&w::Batch {
+                        cursor: "uncertain".into(),
+                        changes: vec![]
+                    })
+                    .is_err()
+            );
+            assert_eq!(journal.stats().unwrap().deliveries, 0);
+            assert!(builder.replay(0).is_err());
+            assert!(builder.finish("new").is_err());
+            assert_eq!(writer.cursor().unwrap(), "old");
+            drop(writer);
+            let writer = ReplicaWriter::open(directory.path(), "journal-fault").unwrap();
+            assert_eq!(writer.cursor().unwrap(), "old");
+        }
+    }
+    #[test]
+    fn journal_budget_is_checked_before_transaction_and_cannot_advance_position() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = ReplicaWriter::open(directory.path(), "budget").unwrap();
+        let builder = writer.begin_snapshot().unwrap();
+        let journal = builder.journal();
+        journal.0.stats.lock().unwrap().bytes = crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES;
+        let error = journal
+            .push(&w::Batch {
+                cursor: "not-stored".into(),
+                changes: vec![],
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(journal.stats().unwrap().deliveries, 0);
+        assert!(journal.0.store.range(0, 1, 1024).unwrap().is_empty());
+    }
+    #[test]
+    fn execution_indexes_are_complete_before_a_durable_snapshot_is_exposed() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = ReplicaWriter::open(directory.path(), "indexes").unwrap();
+        let mut builder = writer.begin_snapshot().unwrap();
+        builder.append(&catalog()).unwrap();
+        for i in 1..10 {
+            builder
+                .append(&[upsert(entity(w::entity::Entity::Order(order(
+                    &format!("e{i}"),
+                    &i.to_string(),
+                    Some(i),
+                ))))])
+                .unwrap();
+        }
+        assert!(!writer.reader().status().ready);
+        writer
+            .install_snapshot(builder.finish("indexed").unwrap())
+            .unwrap();
+        assert_eq!(
+            writer
+                .reader()
+                .read(w::ReadRequest {
+                    limit: 100,
+                    ..read(0, true)
+                })
+                .unwrap()
+                .page
+                .entities
+                .len(),
+            9
+        );
+        drop(writer);
+        let writer = ReplicaWriter::open(directory.path(), "indexes").unwrap();
+        assert_eq!(writer.cursor().unwrap(), "indexed");
+        assert_eq!(
+            writer
+                .reader()
+                .read(w::ReadRequest {
+                    limit: 100,
+                    ..read(0, true)
+                })
+                .unwrap()
+                .page
+                .entities
+                .len(),
+            9
+        );
     }
 }

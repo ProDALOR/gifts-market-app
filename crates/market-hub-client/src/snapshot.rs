@@ -121,6 +121,13 @@ impl Part {
         }
     }
     async fn next(&mut self) -> Result<Option<w::Page>, Status> {
+        self.read_next().await.map_err(|mut error| {
+            tracing::warn!(part=?self.kind, pages=self.pages, rows=self.rows, elapsed_ms=self.started.elapsed().as_millis(), code=?error.code(), message=error.message(), "replica snapshot part failed");
+            error.metadata_mut().insert("market-replica-phase", tonic::metadata::MetadataValue::from_static(match self.kind { w::SnapshotPart::History => "snapshot.history", _ => "snapshot.current" }));
+            error
+        })
+    }
+    async fn read_next(&mut self) -> Result<Option<w::Page>, Status> {
         if self.ended {
             return Ok(None);
         }

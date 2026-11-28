@@ -1,5 +1,5 @@
 //! Snapshot bootstrap, Watch recovery and staged-storage draining.
-use crate::{ReplicaWriter, SnapshotJournal, SyncState};
+use crate::{ReplicaWriter, SyncState};
 use futures_util::{FutureExt, Stream, StreamExt};
 use market_hub_client::HubClient;
 use market_hub_protocol::wire as w;
@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
+mod bootstrap_watch;
 mod snapshot;
+use bootstrap_watch::{BoxWatch, BufferedWatch, IntakeStats, JournalWatch, phase, replay_tail};
 pub(crate) mod storage_jobs;
 use snapshot::{SnapshotBatch, SnapshotPages, SnapshotStats};
 use storage_jobs::{StorageJobs, StorageValue};
@@ -78,74 +80,6 @@ impl ReplicationWorker {
     }
 }
 
-pub(super) async fn collecting<T>(
-    work: impl std::future::Future<Output = Result<T, Status>>,
-    stream: &mut (impl Stream<Item = Result<w::Batch, Status>> + Unpin),
-    journal: &SnapshotJournal,
-    queued: &mut u64,
-    journal_time: &mut Duration,
-    jobs: &StorageJobs,
-) -> Result<T, Status> {
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            result = &mut work => return result,
-            batch = stream.next() => {
-                let batch=batch.transpose()?.ok_or_else(||Status::unavailable("replication stream closed"))?;
-                let mut batches = vec![batch];
-                let mut bytes = batches[0].encoded_len();
-                if bytes > crate::limits::MAX_APPLY_BYTES {
-                    return Err(Status::resource_exhausted("replication delivery exceeds journal budget"));
-                }
-                let mut disconnected = None;
-                // One overflow delivery keeps memory below twice the byte budget;
-                // each stored record remains independently replayable and bounded.
-                while batches.len() < crate::limits::MAX_APPLY_BATCHES && bytes < crate::limits::MAX_APPLY_BYTES {
-                    match stream.next().now_or_never() {
-                        Some(Some(Ok(batch))) => {
-                            let size = batch.encoded_len();
-                            if size > crate::limits::MAX_APPLY_BYTES {
-                                return Err(Status::resource_exhausted("replication delivery exceeds journal budget"));
-                            }
-                            bytes += size;
-                            batches.push(batch);
-                        }
-                        Some(ended) => {
-                            disconnected = Some(match ended {
-                                Some(Err(error)) => error,
-                                _ => Status::unavailable("replication stream closed"),
-                            });
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                let count = batches.len() as u64;
-                let started=Instant::now();
-                let journal=journal.clone();
-                let write=jobs.run( move||journal.push_many(&batches));
-                tokio::pin!(write);
-                // A staging transaction can hold redb's writer lock. Continue
-                // polling page prefetch while this one journal write waits.
-                let completed=tokio::select! {
-                    result=&mut work=>Some(result),
-                    result=&mut write=>{result?;None},
-                };
-                if let Some(result)=completed {
-                    let value=result?;
-                    write.await?;
-                    *queued+=count;
-                    *journal_time+=started.elapsed();
-                    if let Some(error) = disconnected { return Err(error); }
-                    return Ok(value);
-                }
-                *queued+=count;
-                *journal_time+=started.elapsed();
-                if let Some(error) = disconnected { return Err(error); }
-            }
-        }
-    }
-}
 struct BootstrapProgress {
     started: Instant,
     logged: Instant,
@@ -156,10 +90,12 @@ struct BootstrapProgress {
     replay: Duration,
     batches: u64,
     worker_wait: Duration,
-    journal: Duration,
     build: crate::staging::BuildTimings,
     snapshot: SnapshotStats,
     journal_stats: crate::staging::JournalStats,
+    received: u64,
+    queue_peak_bytes: u64,
+    phase: &'static str,
 }
 impl BootstrapProgress {
     fn new() -> Self {
@@ -173,11 +109,24 @@ impl BootstrapProgress {
             replay: Duration::ZERO,
             batches: 0,
             worker_wait: Duration::ZERO,
-            journal: Duration::ZERO,
             build: Default::default(),
             snapshot: Default::default(),
             journal_stats: Default::default(),
+            received: 0,
+            queue_peak_bytes: 0,
+            phase: "snapshot.setup",
         }
+    }
+    fn observe_watch(
+        &mut self,
+        journal: &crate::SnapshotJournal,
+        intake: &IntakeStats,
+    ) -> Result<(), Status> {
+        use std::sync::atomic::Ordering;
+        self.journal_stats = journal.stats()?;
+        self.received = intake.received.load(Ordering::Relaxed);
+        self.queue_peak_bytes = intake.peak_bytes.load(Ordering::Relaxed);
+        Ok(())
     }
     fn log(&mut self, queued: u64, replayed: u64) {
         if self.logged.elapsed() >= Duration::from_secs(5) {
@@ -192,6 +141,9 @@ impl BootstrapProgress {
                 snapshot_bytes = self.snapshot.bytes,
                 rows_per_second =
                     self.rows as f64 / self.started.elapsed().as_secs_f64().max(0.001),
+                phase = self.phase,
+                watch_received = self.received,
+                watch_queue_peak_bytes = self.queue_peak_bytes,
                 journal_transactions = self.journal_stats.transactions,
                 journal_bytes = self.journal_stats.bytes,
                 journal_changes = self.journal_stats.changes,
@@ -217,8 +169,21 @@ async fn bootstrap(
     hub: &HubClient,
     jobs: &StorageJobs,
     recovery: &mut Recovery,
-) -> Result<tonic::Streaming<w::Batch>, Status> {
+) -> Result<BoxWatch, Status> {
     let mut progress = BootstrapProgress::new();
+    let result = bootstrap_inner(replication, hub, jobs, recovery, &mut progress).await;
+    if let Err(error) = &result {
+        tracing::warn!(phase=error.metadata().get("market-replica-phase").and_then(|v|v.to_str().ok()).unwrap_or(progress.phase), reset_reason=error.metadata().get("market-reset-reason").and_then(|v|v.to_str().ok()).unwrap_or("unspecified"), code=?error.code(), message=error.message(), pages=progress.pages, rows=progress.rows, received=progress.received, queued=progress.journal_stats.deliveries, journal_bytes=progress.journal_stats.bytes, history_indexes_ms=progress.build.history_indexes.as_millis(), elapsed_ms=progress.started.elapsed().as_millis(), "replica snapshot bootstrap failed");
+    }
+    result
+}
+async fn bootstrap_inner(
+    replication: &ReplicationWorker,
+    hub: &HubClient,
+    jobs: &StorageJobs,
+    recovery: &mut Recovery,
+    progress: &mut BootstrapProgress,
+) -> Result<BoxWatch, Status> {
     let prepared = replication
         .mutate(jobs, |writer| {
             if matches!(writer.publication, crate::PublicationState::Prepared { .. }) {
@@ -232,11 +197,18 @@ async fn bootstrap(
         // Publication has completed. A transient Watch setup failure must
         // resume this checkpoint rather than download another full snapshot.
         *recovery = Recovery::Resume;
-        return hub.watch(cursor).await;
+        return hub
+            .watch(cursor)
+            .await
+            .map(|stream| Box::pin(stream) as BoxWatch)
+            .map_err(|e| phase(e, "watch.setup"));
     }
     tracing::info!("replica snapshot bootstrap started");
     let started = Instant::now();
-    let mut source = hub.snapshot().await?;
+    let mut source = hub
+        .snapshot()
+        .await
+        .map_err(|e| phase(e, "snapshot.setup"))?;
     let transport = source.transport();
     let first = source
         .next()
@@ -249,13 +221,22 @@ async fn bootstrap(
     if baseline.is_empty() {
         return Err(Status::data_loss("missing snapshot checkpoint"));
     }
-    let mut changes = hub.watch(baseline.clone()).await?;
-    let builder = replication
-        .mutate(jobs, |writer| writer.begin_snapshot())
+    let changes = hub
+        .watch(baseline.clone())
+        .await
+        .map_err(|e| phase(e, "watch.setup"))?;
+    let mut changes = BufferedWatch::start(changes, jobs);
+    let builder_jobs = jobs.clone();
+    let mut builder = changes
+        .healthy(replication.mutate(jobs, move |writer| {
+            writer
+                .begin_snapshot()
+                .map(|builder| StorageValue::new(builder, &builder_jobs))
+        }))
         .await?;
-    let journal = builder.journal();
-    let mut builder = StorageValue::new(builder, jobs);
-    let mut queued = 0;
+    let mut journal = StorageValue::new(builder.get().journal(), jobs);
+    let mut changes = JournalWatch::start(changes, journal.get().clone(), jobs);
+    progress.phase = "snapshot.download";
     let mut pages = SnapshotPages::new(source, baseline.clone());
     let mut next = SnapshotBatch::first(first)?;
     loop {
@@ -267,31 +248,35 @@ async fn bootstrap(
             let wait = queued_at.elapsed();
             let start = Instant::now();
             let rows = next.into_changes();
-            builder.get().append(&rows)?;
+            builder
+                .get()
+                .append(&rows)
+                .map_err(|e| phase(e, "snapshot.stage"))?;
             drop(rows);
             Ok((builder, start.elapsed(), wait))
         });
         // One bounded batch downloads while another stages; tokens remain sequential.
-        let ((prepared, staging, wait), fetched) = collecting(
-            async { tokio::try_join!(stage, pages.next_batch()) },
-            &mut changes,
-            &journal,
-            &mut queued,
-            &mut progress.journal,
-            jobs,
-        )
-        .await?;
+        let ((prepared, staging, wait), fetched) = changes
+            .healthy(async {
+                tokio::try_join!(stage, async {
+                    pages
+                        .next_batch()
+                        .await
+                        .map_err(|e| phase(e, "snapshot.read"))
+                })
+            })
+            .await?;
         builder = prepared;
         progress.pages += page_count;
         progress.rows += row_count;
         progress.snapshot.add(stats);
-        progress.journal_stats = journal.stats()?;
+        progress.observe_watch(journal.get(), &changes.stats)?;
         progress.batches += 1;
         progress.staging += staging;
         progress.worker_wait += wait;
         progress.download = download + pages.download;
         progress.build = builder.get().timings();
-        progress.log(queued, 0);
+        progress.log(progress.journal_stats.deliveries, 0);
         match fetched {
             Some(batch) => next = batch,
             None => break,
@@ -309,7 +294,7 @@ async fn bootstrap(
         journal_transactions = progress.journal_stats.transactions,
         journal_bytes = progress.journal_stats.bytes,
         journal_changes = progress.journal_stats.changes,
-        queued,
+        queued = progress.journal_stats.deliveries,
         download_ms = progress.download.as_millis(),
         staging_ms = progress.staging.as_millis(),
         snapshot_batches = progress.batches,
@@ -320,49 +305,71 @@ async fn bootstrap(
         history_payload_ms = progress.build.history_payload.as_millis(),
         history_indexes_ms = progress.build.history_indexes.as_millis(),
         worker_wait_ms = progress.worker_wait.as_millis(),
-        journal_ms = progress.journal.as_millis(),
+        journal_ms = progress.journal_stats.write_time.as_millis(),
         elapsed_ms = progress.started.elapsed().as_millis(),
         "replica snapshot download completed"
     );
+    progress.phase = "snapshot.replay";
     let mut position = 0;
     let mut cursor = baseline;
-    while position < queued {
-        let (prepared, replayed, elapsed) = collecting(
-            jobs.run(move || {
+    // Replay one committed prefix, not a moving target. Deliveries accepted
+    // after this watermark join the finite live tail, including during fsync.
+    let replay_end = journal.get().stats()?.deliveries;
+    while position < replay_end {
+        let (prepared, replayed, elapsed) = changes
+            .healthy(jobs.run(move || {
                 let start = Instant::now();
-                let replayed = builder.get().replay_chunk(position)?;
+                let replayed = builder
+                    .get()
+                    .replay_chunk(position, replay_end)
+                    .map_err(|e| phase(e, "snapshot.replay"))?;
                 Ok((builder, replayed, start.elapsed()))
-            }),
-            &mut changes,
-            &journal,
-            &mut queued,
-            &mut progress.journal,
-            jobs,
-        )
-        .await?;
+            }))
+            .await?;
         builder = prepared;
         progress.replay += elapsed;
-        progress.journal_stats = journal.stats()?;
+        progress.observe_watch(journal.get(), &changes.stats)?;
         progress.build = builder.get().timings();
         let replayed =
             replayed.ok_or_else(|| Status::data_loss("missing snapshot journal delivery"))?;
         cursor = replayed.cursor;
         position = replayed.next_position;
-        progress.log(queued, position);
+        progress.log(progress.journal_stats.deliveries, position);
     }
+    // Intake and journal writes remain independent during final index flush/fsync.
+    progress.phase = "snapshot.finalize";
     let finalizing = Instant::now();
     let builder_jobs = jobs.clone();
-    let snapshot = jobs
-        .run(move || {
-            let prepared = builder.take().finish(&cursor)?;
+    let mut snapshot = changes
+        .healthy(jobs.run(move || {
+            let prepared = builder
+                .take()
+                .finish_streaming(&cursor)
+                .map_err(|e| phase(e, "snapshot.finalize"))?;
             Ok(StorageValue::new(prepared, &builder_jobs))
-        })
+        }))
         .await?;
+    progress.build = snapshot.get().timings;
     let finalized = finalizing.elapsed();
+    let mut changes = changes.handoff().await?;
+    progress.observe_watch(journal.get(), &changes.stats)?;
+
+    progress.phase = "snapshot.publish";
     let publishing = Instant::now();
-    replication
-        .mutate(jobs, move |writer| writer.install_snapshot(snapshot.take()))
-        .await?;
+    changes.healthy(async { Ok(()) }).await?;
+    // Finish an admitted publication even if Watch fails concurrently. The
+    // returned stream reports that failure after this valid checkpoint, so a
+    // successful replacement is resumed instead of rebuilt unnecessarily.
+    progress.journal_stats = replication
+        .mutate(jobs, move |writer| {
+            let stats = snapshot.get().seal_journal()?;
+            writer.install_snapshot(snapshot.take())?;
+            Ok(stats)
+        })
+        .await
+        .map_err(|e| phase(e, "snapshot.publish"))?;
+    *recovery = Recovery::Resume;
+    let queued = progress.journal_stats.deliveries;
     tracing::info!(
         pages = progress.pages,
         rows = progress.rows,
@@ -376,6 +383,9 @@ async fn bootstrap(
         journal_bytes = progress.journal_stats.bytes,
         journal_changes = progress.journal_stats.changes,
         replayed = position,
+        live_tail_deliveries = queued.saturating_sub(position),
+        watch_received = progress.received,
+        watch_queue_peak_bytes = progress.queue_peak_bytes,
         download_ms = progress.download.as_millis(),
         staging_ms = progress.staging.as_millis(),
         replay_ms = progress.replay.as_millis(),
@@ -390,11 +400,11 @@ async fn bootstrap(
         history_payload_ms = progress.build.history_payload.as_millis(),
         history_indexes_ms = progress.build.history_indexes.as_millis(),
         worker_wait_ms = progress.worker_wait.as_millis(),
-        journal_ms = progress.journal.as_millis(),
+        journal_ms = progress.journal_stats.write_time.as_millis(),
         elapsed_ms = progress.started.elapsed().as_millis(),
         "replica snapshot bootstrap completed"
     );
-    Ok(changes)
+    Ok(replay_tail(journal, position, queued, jobs, changes))
 }
 #[derive(Clone, Copy, Debug)]
 enum Recovery {
@@ -432,8 +442,8 @@ async fn live_deliveries(
         batches,
         disconnected: None,
     };
-    // Drain only frames already ready: no timer, collection delay or background
-    // reader. Keep one over-budget frame for the following transaction.
+    // Drain only frames already ready; never wait to fill a group. Keep one
+    // over-budget frame for the following transaction.
     while deliveries.batches.len() < MAX_APPLY_BATCHES && bytes < MAX_APPLY_BYTES {
         match stream.next().now_or_never() {
             Some(Some(Ok(batch))) => {
@@ -477,23 +487,25 @@ async fn session(
             let cursor = replication
                 .mutate(jobs, |writer| writer.resume_cursor())
                 .await?;
-            hub.watch(cursor).await?
+            Box::pin(
+                hub.watch(cursor)
+                    .await
+                    .map_err(|e| phase(e, "watch.setup"))?,
+            ) as BoxWatch
         }
     };
     *recovery = Recovery::Resume;
     let mut pending = None;
-    let mut batches = Vec::new();
     loop {
-        let deliveries = live_deliveries(&mut stream, &mut pending, batches).await?;
-        batches = replication
-            .mutate(jobs, move |writer| {
-                writer.apply_owned(deliveries.batches)?;
-                Ok(Vec::new())
-            })
+        let deliveries = live_deliveries(&mut stream, &mut pending, Vec::new())
+            .await
+            .map_err(|e| phase(e, "watch.receive"))?;
+        replication
+            .mutate(jobs, move |writer| writer.apply_owned(deliveries.batches))
             .await?;
         *backoff = 1;
         if let Some(error) = deliveries.disconnected {
-            return Err(error);
+            return Err(phase(error, "watch.receive"));
         }
     }
 }
@@ -530,7 +542,7 @@ async fn run_replication(
         ) {
             recovery = Recovery::Bootstrap;
         }
-        tracing::warn!(code=?error.code(), message=error.message(), recovery=?recovery, "replica disconnected; reconnecting");
+        tracing::warn!(code=?error.code(), message=error.message(), phase=error.metadata().get("market-replica-phase").and_then(|v|v.to_str().ok()).unwrap_or("live"), reset_reason=error.metadata().get("market-reset-reason").and_then(|v|v.to_str().ok()).unwrap_or("unspecified"), recovery=?recovery, "replica disconnected; reconnecting");
         replication
             .mutate(&jobs, |writer| {
                 writer.mark(SyncState::Stale);

@@ -154,6 +154,7 @@ impl ReplicaWriter {
         check()?;
         let store = Store::open_checked(&path, source, check)?;
         check()?;
+        staging::discard_interrupted(directory, check)?;
         let building = directory.join("building.redb");
         if building.exists() {
             let started = std::time::Instant::now();
