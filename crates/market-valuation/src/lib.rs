@@ -11,7 +11,8 @@ mod strategy;
 pub use best_bid::{BestBid, BestBidValuation, BidOrder, BidQuote, BidReferences};
 pub use market_replica::SnapshotPolicy;
 pub use strategy::{
-    Strategy, StrategyMetadata, StrategyPurpose, strategies, strategies_for, strategy,
+    Strategy, StrategyMetadata, StrategyPurpose, required_snapshot_history, strategies,
+    strategies_for, strategy,
 };
 mod client;
 mod market;

@@ -34,7 +34,7 @@ impl Actor for MarketValuationActor {
 impl Handler<Evaluate<crate::service::Work, Arc<ValuationRead>, ValuationError>>
     for MarketValuationActor
 {
-    type Result = ResponseFuture<Result<Arc<Mark<Arc<ValuationRead>>>, ValuationError>>;
+    type Result = ResponseFuture<Result<Arc<ValuationRead>, ValuationError>>;
     fn handle(
         &mut self,
         message: Evaluate<crate::service::Work, Arc<ValuationRead>, ValuationError>,
@@ -46,7 +46,6 @@ impl Handler<Evaluate<crate::service::Work, Arc<ValuationRead>, ValuationError>>
         let books = self.books.clone();
         let reads = self.reads.clone();
         let stop = self.life.stop_token();
-        let strategy = self.life.strategy();
         Box::pin(async move {
             let cancelled = request.cancelled.clone();
             let _request = request;
@@ -76,11 +75,7 @@ impl Handler<Evaluate<crate::service::Work, Arc<ValuationRead>, ValuationError>>
                             }
                         })?;
                         reads.insert(input.request, &output)?;
-                        let stale = snapshot.sync()?.state != market_gifts::SyncState::Live;
-                        Ok(Arc::new(Mark::evaluated(
-                            strategy,
-                            Prepared::new(output, snapshot.revision()?).with_stale(stale),
-                        )))
+                        Ok(output)
                     })
                     .await?
             };

@@ -11,8 +11,8 @@ pub(crate) struct ValuationRead {
 }
 impl ValuationRead {
     #[cfg(test)]
-    pub(crate) fn statistics(&self) -> &[Arc<crate::floors::Statistics>] {
-        &self.reads.statistics
+    pub(crate) fn statistics(&self) -> Vec<Arc<crate::floors::Statistics>> {
+        self.reads.statistics().cloned().collect()
     }
 
     pub fn deadline(&self) -> tokio::time::Instant {
@@ -56,11 +56,16 @@ impl ValuationRead {
             ResolvedTarget::Catalog(selection) => selection.collection_ids.clone(),
             target => vec![target.collection().expect("single selection").clone()],
         };
-        let context = ValuationContext::new(snapshot, &input.currency_id, books);
-        let results =
-            evaluate_strategies(target.clone(), &input.strategies, input.period, &context)?;
+        let mut session = super::context::ValuationSession::new(snapshot, books);
+        let results = evaluate_strategies(
+            target.clone(),
+            &input.strategies,
+            input.period,
+            &input.currency_id,
+            &mut session,
+        )?;
         snapshot.check_cancelled()?;
-        let mut reads = context.into_reads()?;
+        let mut reads = session.into_reads(&collections)?;
         reads.finish(
             snapshot,
             collections,

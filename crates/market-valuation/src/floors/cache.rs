@@ -26,8 +26,8 @@ struct CachedTraits {
 }
 #[derive(Clone)]
 struct CachedBook {
-    generation: u64,
     identity: market_replica::SnapshotIdentity,
+    observed_at: jiff::Timestamp,
     summary: Arc<Statistics>,
     traits: Option<CachedTraits>,
     refresh_after: Instant,
@@ -151,7 +151,6 @@ impl BookCache {
             .lock()
             .map_err(|_| ValuationError::unavailable("Valuation preparation failed"))?;
         snapshot.check_cancelled()?;
-        let generation = snapshot.generation()?;
         let identity = snapshot.identity()?;
         let previous = {
             let mut index = self.lock()?;
@@ -168,24 +167,31 @@ impl BookCache {
         };
         // Admission pins before this per-book gate. An older queued view may still
         // finish, but must never replace or revalidate a newer cached generation.
-        let publish = previous
-            .as_ref()
-            .is_none_or(|entry| entry.generation <= generation);
+        let publish = previous.as_ref().is_none_or(|entry| {
+            entry.identity.generation() <= identity.generation()
+                && (!entry.identity.same_dataset(identity)
+                    || entry.observed_at <= snapshot.observed_at())
+        });
         let previous = previous.filter(|entry| publish && entry.identity.same_dataset(identity));
         if let Some(entry) = &previous
             && let Some(mut read) = entry.read(requested)
         {
             let due = Instant::now() >= entry.refresh_after;
-            let same_observation = snapshot.policy() == crate::SnapshotPolicy::Live;
+            let same_observation = snapshot.policy() == crate::SnapshotPolicy::Live
+                || (entry.identity == identity && entry.refresh_after == snapshot.refresh_after);
             if (!due && same_observation) || entry.prepared().data_current(snapshot)? {
                 if due {
                     snapshot.check_cancelled()?;
-                    read.refresh_after = Instant::now() + REFRESH_INTERVAL;
+                    read.refresh_after = if snapshot.policy() == crate::SnapshotPolicy::Live {
+                        Instant::now() + REFRESH_INTERVAL
+                    } else {
+                        snapshot.refresh_after
+                    };
                     let mut index = self.lock()?;
                     let entry = index.books.get_mut(&key).expect("validated book");
                     entry.refresh_after = read.refresh_after;
-                    entry.generation = generation;
                     entry.identity = identity;
+                    entry.observed_at = snapshot.observed_at();
                 }
                 return Ok(read);
             }
@@ -229,11 +235,15 @@ impl BookCache {
             },
         });
         let entry = CachedBook {
-            generation,
             identity,
+            observed_at: snapshot.observed_at(),
             summary,
             traits,
-            refresh_after: Instant::now() + REFRESH_INTERVAL,
+            refresh_after: if snapshot.policy() == crate::SnapshotPolicy::Live {
+                Instant::now() + REFRESH_INTERVAL
+            } else {
+                snapshot.refresh_after
+            },
             used,
         };
         let read = entry.read(requested).expect("prepared projection");

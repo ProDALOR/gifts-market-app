@@ -100,15 +100,16 @@ pub(crate) fn evaluate_batch<T>(
         }
     }
     progress(completed);
+    let mut session = super::context::ValuationSession::new(snapshot, books);
     for ((currency, _), entries) in groups {
-        let context = ValuationContext::new(snapshot, &currency, books);
         for (index, input) in entries {
             snapshot.check_cancelled()?;
             let outcomes = evaluate_strategies(
                 input.target.clone(),
                 &input.strategies,
                 input.period,
-                &context,
+                &currency,
+                &mut session,
             )?;
             results[index] = Some(Ok(project(&input, outcomes)));
             completed += 1;
@@ -116,6 +117,7 @@ pub(crate) fn evaluate_batch<T>(
                 progress(completed);
             }
         }
+        session.clear_group();
         progress(completed);
     }
     snapshot.check_cancelled()?;
@@ -129,20 +131,23 @@ pub(super) fn evaluate_strategies(
     target: Arc<ResolvedTarget>,
     strategies: &[&'static crate::strategy::Registration],
     period: Option<ExecutionPeriod>,
-    context: &ValuationContext<'_>,
+    currency: &CurrencyId,
+    session: &mut super::context::ValuationSession<'_>,
 ) -> Result<Vec<StrategyOutcome>, ValuationError> {
     let mut results = Vec::with_capacity(strategies.len());
     for entry in strategies {
-        context.snapshot().check_cancelled()?;
-        results.push(match entry.evaluate(target.clone(), period, context) {
-            Ok(value) => StrategyOutcome::Value(value),
-            Err(error) => StrategyOutcome::Error {
-                strategy: StrategyId::new(entry.metadata().id).expect("registered strategy ID"),
-                error: error.into(),
+        session.snapshot().check_cancelled()?;
+        results.push(
+            match session.evaluate(entry, target.clone(), period, currency) {
+                Ok(value) => StrategyOutcome::Value(value),
+                Err(error) => StrategyOutcome::Error {
+                    strategy: StrategyId::new(entry.metadata().id).expect("registered strategy ID"),
+                    error: error.into(),
+                },
             },
-        });
+        );
     }
-    context.snapshot().check_cancelled()?;
+    session.snapshot().check_cancelled()?;
     Ok(results)
 }
 

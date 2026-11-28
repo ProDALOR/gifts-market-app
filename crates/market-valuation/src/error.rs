@@ -24,6 +24,7 @@ pub struct ValuationError {
     message: String,
     details: Option<Arc<ValuationErrorDetails>>,
     source: Option<Status>,
+    retry_after: Option<std::time::Duration>,
 }
 impl ValuationError {
     fn new(code: ValuationErrorCode, message: impl Into<String>) -> Self {
@@ -32,6 +33,7 @@ impl ValuationError {
             message: message.into(),
             details: None,
             source: None,
+            retry_after: None,
         }
     }
     pub fn unsupported_target(message: impl Into<String>) -> Self {
@@ -42,6 +44,13 @@ impl ValuationError {
     }
     pub fn not_enough_data(message: impl Into<String>) -> Self {
         Self::new(ValuationErrorCode::NotEnoughData, message)
+    }
+    pub(crate) fn retry_in(mut self, after: std::time::Duration) -> Self {
+        self.retry_after = Some(after);
+        self
+    }
+    pub(crate) fn retry_after(&self) -> Option<std::time::Duration> {
+        self.retry_after
     }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(ValuationErrorCode::Unavailable, message)
@@ -99,6 +108,7 @@ impl From<Status> for ValuationError {
             message: error.message().into(),
             details: None,
             source: Some(error),
+            retry_after: None,
         }
     }
 }

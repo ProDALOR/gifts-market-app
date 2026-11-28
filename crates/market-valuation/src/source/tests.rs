@@ -200,7 +200,7 @@ async fn valuation_and_data_actor_queries_share_one_admission_budget() {
         error.code(),
         market_actors::error::DataErrorCode::CapacityExceeded
     );
-    let mut work = Box::pin(data.reader.prepare(|snapshot| snapshot.revision()));
+    let mut work = Box::pin(data.reader.prepare(|snapshot| snapshot.identity()));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut work)
             .await
@@ -208,7 +208,10 @@ async fn valuation_and_data_actor_queries_share_one_admission_budget() {
     );
     assert!(data.handle.status().await.unwrap().ready);
     drop(held);
-    assert_eq!(work.await.unwrap().unwrap(), "c0");
+    assert_eq!(
+        work.await.unwrap().unwrap(),
+        writer.reader().snapshot_identity().unwrap()
+    );
     let stop = CancellationToken::new();
     stop.cancel();
     data.task.run(stop).await.unwrap();

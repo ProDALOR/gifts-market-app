@@ -81,9 +81,9 @@ async fn delayed_selection_uses_cutoff_and_shares_immutable_roots_without_blocki
 
 #[tokio::test(start_paused = true)]
 async fn retention_enforces_count_age_and_bytes_and_dropped_owner_releases_views() {
-    let (_dir, writer) = replica();
+    let (_dir, mut writer) = replica();
     let reader = writer.reader();
-    let weight = reader.view().unwrap().history_weight();
+    let weight = FRAME_BYTES;
     let task = reader
         .snapshot_history(SnapshotHistoryConfig {
             max_snapshots: 3,
@@ -114,6 +114,29 @@ async fn retention_enforces_count_age_and_bytes_and_dropped_owner_releases_views
         .unwrap();
     task.capture().unwrap();
     assert!(reader.0.history.retained.lock().unwrap().entries.is_empty());
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert!(matches!(
+        reader.snapshot_for(SnapshotPolicy::Delayed { seconds: 10 }),
+        Err(SnapshotError::Evicted)
+    ));
+    let replacement = writer
+        .begin_snapshot()
+        .unwrap()
+        .finish("empty-history-replacement")
+        .unwrap();
+    writer.install_snapshot(replacement).unwrap();
+    assert!(matches!(
+        reader.snapshot_for(SnapshotPolicy::Delayed { seconds: 10 }),
+        Err(SnapshotError::WarmingUp)
+    ));
+    task.capture().unwrap();
+    assert!(
+        matches!(
+            reader.snapshot_for(SnapshotPolicy::Delayed { seconds: 10 }),
+            Err(SnapshotError::WarmingUp)
+        ),
+        "a dataset reset clears the epoch even when pressure had already evicted every frame"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -284,7 +307,7 @@ async fn idle_and_disconnected_history_expires_without_recording_stale_observati
 #[test]
 fn memory_accounting_follows_replacement_terminal_orders_and_restore() {
     let (dir, mut writer) = replica();
-    let before = writer.reader().view().unwrap().state.history_weight();
+    let before = writer.reader().view().unwrap().state.retention_watermark();
     for cursor in ["same-one", "same-two"] {
         writer
             .apply(w::Batch {
@@ -295,7 +318,7 @@ fn memory_accounting_follows_replacement_terminal_orders_and_restore() {
             })
             .unwrap();
         assert_eq!(
-            writer.reader().view().unwrap().state.history_weight(),
+            writer.reader().view().unwrap().state.retention_watermark(),
             before
         );
     }
@@ -307,7 +330,7 @@ fn memory_accounting_follows_replacement_terminal_orders_and_restore() {
             ))))],
         })
         .unwrap();
-    assert!(writer.reader().view().unwrap().state.history_weight() > before);
+    assert!(writer.reader().view().unwrap().state.retention_watermark() > before);
     writer
         .apply(w::Batch {
             cursor: "executed".into(),
@@ -318,12 +341,111 @@ fn memory_accounting_follows_replacement_terminal_orders_and_restore() {
             ))))],
         })
         .unwrap();
-    let final_weight = writer.reader().view().unwrap().state.history_weight();
-    assert!(final_weight < before);
+    let final_weight = writer.reader().view().unwrap().state.retention_watermark();
+    assert!(final_weight > before);
     drop(writer);
     let restored = ReplicaWriter::open(dir.path(), "history-test").unwrap();
     assert_eq!(
-        restored.reader().view().unwrap().state.history_weight(),
-        final_weight
+        restored
+            .reader()
+            .view()
+            .unwrap()
+            .state
+            .retention_watermark(),
+        0,
+        "restoring a new dataset starts a fresh allocation watermark"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_unchanged_payloads_share_retention_while_churn_is_bounded() {
+    let (_dir, mut writer) = replica();
+    writer
+        .apply(w::Batch {
+            cursor: "large".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Venue(w::Venue {
+                id: "large".into(),
+                name: "x".repeat(256 * 1024),
+            })))],
+        })
+        .unwrap();
+    let reader = writer.reader();
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes: 128 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+    for _ in 0..20 {
+        task.capture().unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 20);
+    assert_eq!(
+        reader.0.history.retained.lock().unwrap().bytes,
+        FRAME_BYTES * 20
+    );
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 60 })
+            .is_ok(),
+        "shared live payload is not charged once per frame"
+    );
+    for i in 0..20 {
+        writer
+            .apply(w::Batch {
+                cursor: format!("change-{i}"),
+                changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                    "one",
+                    &format!("{}", 100 + i),
+                    None,
+                ))))],
+            })
+            .unwrap();
+        task.capture().unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(reader.0.history.retained.lock().unwrap().bytes <= 128 * 1024);
+    }
+    assert!(matches!(
+        reader.snapshot_for(SnapshotPolicy::Delayed { seconds: 60 }),
+        Err(SnapshotError::Evicted)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_failures_distinguish_disabled_warmup_eviction_and_unsupported_delays() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let policy = SnapshotPolicy::Delayed { seconds: 10 };
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::Disabled)
+    ));
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::WarmingUp)
+    ));
+    assert!(matches!(
+        reader.snapshot_for(SnapshotPolicy::Delayed { seconds: 301 }),
+        Err(SnapshotError::DelayOutOfRange)
+    ));
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert!(reader.snapshot_for(policy).is_ok());
+    let replacement = writer
+        .begin_snapshot()
+        .unwrap()
+        .finish("fresh-dataset")
+        .unwrap();
+    writer.install_snapshot(replacement).unwrap();
+    assert!(
+        matches!(reader.snapshot_for(policy), Err(SnapshotError::WarmingUp)),
+        "replacement invalidates the previous epoch before the next capture"
+    );
+    reader.1.cancel();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::Read(_))
+    ));
 }

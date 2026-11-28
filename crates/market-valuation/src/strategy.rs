@@ -102,6 +102,17 @@ pub fn strategies() -> impl ExactSizeIterator<Item = &'static StrategyMetadata> 
 pub fn strategy(id: &str) -> Option<&'static StrategyMetadata> {
     registration(id).map(Registration::metadata)
 }
+/// No capture worker or retained views are needed when every strategy reads live data.
+pub fn required_snapshot_history() -> Option<market_replica::SnapshotHistoryConfig> {
+    strategies()
+        .any(|strategy| {
+            matches!(
+                strategy.snapshot,
+                market_replica::SnapshotPolicy::Delayed { .. }
+            )
+        })
+        .then(Default::default)
+}
 /// Discover compatible strategies without choosing an implicit service default.
 /// Execution strategies are included only when the caller supplies a period.
 pub fn strategies_for(
@@ -137,9 +148,7 @@ impl Registration {
         period: Option<ExecutionPeriod>,
         context: &ValuationContext<'_>,
     ) -> Result<StrategyValuation, ValuationError> {
-        context.with_snapshot(self.metadata.snapshot, &target, |selected| {
-            (self.evaluate)(target.clone(), period, selected)
-        })
+        (self.evaluate)(target, period, context)
     }
 }
 #[cfg(test)]

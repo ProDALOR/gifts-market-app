@@ -15,7 +15,7 @@ impl Actor for TestActor {
     }
 }
 impl Handler<TestMessage> for TestActor {
-    type Result = AtomicResponse<Self, Result<Arc<Mark<u64>>, &'static str>>;
+    type Result = AtomicResponse<Self, Result<u64, &'static str>>;
     fn handle(&mut self, message: TestMessage, _: &mut Self::Context) -> Self::Result {
         let (input, request) = message.into_parts();
         self.entered.fetch_add(1, Ordering::SeqCst);
@@ -35,20 +35,7 @@ impl Handler<TestMessage> for TestActor {
                 }
                 Ok(u64::from(input) * 2)
             }
-            .into_actor(self)
-            .map(|value, actor, _| {
-                value.map(|data| {
-                    Arc::new(Mark::evaluated(
-                        actor.life.strategy(),
-                        Prepared {
-                            stale: false,
-                            prepared_at: jiff::Timestamp::now(),
-                            data,
-                            revision: "pinned-revision".into(),
-                        },
-                    ))
-                })
-            }),
+            .into_actor(self),
         ))
     }
 }
@@ -61,7 +48,7 @@ fn start(
 ) {
     let gate = Arc::new(Semaphore::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
-    let service = Service::start("test", config, |life| TestActor {
+    let service = Service::start(config, |life| TestActor {
         life,
         gate: gate.clone(),
         entered: entered.clone(),
@@ -79,13 +66,11 @@ async fn until_entered(entered: &AtomicUsize, count: usize) {
     .unwrap();
 }
 #[actix::test]
-async fn typed_results_and_strategy_errors_keep_identity_and_revision() {
+async fn typed_results_and_strategy_errors_are_returned_directly() {
     let (service, gate, _) = start(Config::default());
     gate.add_permits(1);
     let mark = service.handle.evaluate(4).await.unwrap();
-    assert_eq!(mark.data, 8);
-    assert_eq!(mark.strategy, "test");
-    assert_eq!(mark.revision, "pinned-revision");
+    assert_eq!(mark, 8);
     assert_eq!(
         service.handle.evaluate(255).await,
         Err(Error::Strategy("invalid input"))
@@ -116,7 +101,7 @@ async fn native_actor_admission_is_bounded_and_caller_cancellation_unblocks_next
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(result.data, 6);
+    assert_eq!(result, 6);
     service.task.shutdown().await.unwrap();
 }
 #[actix::test]
@@ -139,7 +124,7 @@ async fn timeout_cancels_native_work_and_releases_admission() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(mark.data, 4);
+    assert_eq!(mark, 4);
     service.task.shutdown().await.unwrap();
 }
 #[actix::test]
@@ -181,31 +166,21 @@ async fn supervisor_cancellation_and_task_drop_stop_native_actor() {
 }
 #[actix::test]
 async fn rejects_invalid_configuration_before_building_actor() {
-    for (id, config) in [
-        ("", Config::default()),
-        (
-            "test",
-            Config {
-                max_requests: 0,
-                ..Default::default()
-            },
-        ),
-        (
-            "test",
-            Config {
-                max_requests: 4097,
-                ..Default::default()
-            },
-        ),
-        (
-            "test",
-            Config {
-                request_timeout: Duration::ZERO,
-                ..Default::default()
-            },
-        ),
+    for config in [
+        Config {
+            max_requests: 0,
+            ..Default::default()
+        },
+        Config {
+            max_requests: 4097,
+            ..Default::default()
+        },
+        Config {
+            request_timeout: Duration::ZERO,
+            ..Default::default()
+        },
     ] {
-        let result = Service::<u8, u64, &'static str>::start::<TestActor, _>(id, config, |_| {
+        let result = Service::<u8, u64, &'static str>::start::<TestActor, _>(config, |_| {
             panic!("invalid factory invoked")
         });
         assert!(result.is_err());
@@ -214,11 +189,9 @@ async fn rejects_invalid_configuration_before_building_actor() {
 #[tokio::test]
 async fn requires_actix_context() {
     assert!(
-        Service::<u8, u64, &'static str>::start::<TestActor, _>(
-            "test",
-            Config::default(),
-            |_| panic!("factory invoked without Actix")
-        )
+        Service::<u8, u64, &'static str>::start::<TestActor, _>(Config::default(), |_| panic!(
+            "factory invoked without Actix"
+        ))
         .is_err()
     );
 }
@@ -241,7 +214,7 @@ async fn cancelled_queued_request_never_executes_or_retains_capacity() {
     drop(queued);
     gate.add_permits(2);
     first.await.unwrap().unwrap();
-    assert_eq!(service.handle.evaluate(3).await.unwrap().data, 6);
+    assert_eq!(service.handle.evaluate(3).await.unwrap(), 6);
     assert_eq!(entered.load(Ordering::SeqCst), 2);
     service.task.shutdown().await.unwrap();
 }

@@ -78,10 +78,7 @@ type ProbeMessage =
 impl Handler<ProbeMessage> for SnapshotProbe {
     type Result = AtomicResponse<
         Self,
-        Result<
-            Arc<crate::Mark<(std::thread::ThreadId, std::thread::ThreadId)>>,
-            crate::ValuationError,
-        >,
+        Result<(std::thread::ThreadId, std::thread::ThreadId), crate::ValuationError>,
     >;
     fn handle(&mut self, message: ProbeMessage, _: &mut Self::Context) -> Self::Result {
         let (_, request) = message.into_parts();
@@ -97,10 +94,11 @@ impl Handler<ProbeMessage> for SnapshotProbe {
                 result=source.prepare(move|snapshot|{
                     if let Some(entered)=entered.lock().unwrap().take(){let _=entered.send(());}
                     if let Some(release)=release.lock().unwrap().take(){release.recv().unwrap();}
-                    Ok(crate::Prepared {stale:false, prepared_at:jiff::Timestamp::now(),revision:snapshot.revision()?,data:std::thread::current().id()})
+                    snapshot.check_cancelled()?;
+                    Ok(std::thread::current().id())
                 })=>result?,
             }
-        }.into_actor(self).map(|result,actor,_|result.map(|prepared|Arc::new(crate::Mark::evaluated(actor.life.strategy(),crate::Prepared {stale:false, prepared_at:jiff::Timestamp::now(),revision:prepared.revision,data:(std::thread::current().id(),prepared.data)}))))))
+        }.into_actor(self).map(|result,_,_|result.map(|worker|(std::thread::current().id(),worker)))) )
     }
 }
 #[tokio::test]
@@ -110,11 +108,11 @@ async fn strategy_actors_share_arbiter_and_read_only_views_while_preparation_run
         .await
         .unwrap();
     let snapshot = data.reader.snapshot().unwrap();
+    let pinned_identity = snapshot.identity().unwrap();
     let (entered, started) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     let first = crate::Service::start_on(
         &data.arbiter(),
-        "snapshot_probe",
         {
             let source = data.reader.clone();
             move |life| SnapshotProbe {
@@ -130,7 +128,6 @@ async fn strategy_actors_share_arbiter_and_read_only_views_while_preparation_run
     .unwrap();
     let second = crate::Service::start_on(
         &data.arbiter(),
-        "snapshot_probe",
         {
             let source = data.reader.clone();
             move |life| SnapshotProbe {
@@ -153,8 +150,11 @@ async fn strategy_actors_share_arbiter_and_read_only_views_while_preparation_run
             changes: vec![order("7")],
         })
         .unwrap();
-    assert_eq!(snapshot.revision().unwrap(), "c0");
-    assert_eq!(data.reader.snapshot().unwrap().revision().unwrap(), "newer");
+    assert_eq!(snapshot.identity().unwrap(), pinned_identity);
+    assert_ne!(
+        data.reader.snapshot().unwrap().identity().unwrap(),
+        pinned_identity
+    );
     assert!(
         tokio::time::timeout(Duration::from_secs(1), data.handle.status())
             .await
@@ -164,12 +164,10 @@ async fn strategy_actors_share_arbiter_and_read_only_views_while_preparation_run
     );
     release.send(()).unwrap();
     let old = request.await.unwrap().unwrap();
-    assert_eq!(old.revision, "c0");
     let current = second.handle.evaluate(()).await.unwrap();
-    assert_eq!(current.revision, "newer");
-    assert_eq!(old.data.0, current.data.0);
-    assert_ne!(old.data.0, old.data.1);
-    assert_ne!(current.data.0, current.data.1);
+    assert_eq!(old.0, current.0);
+    assert_ne!(old.0, old.1);
+    assert_ne!(current.0, current.1);
     first.task.shutdown().await.unwrap();
     second.task.shutdown().await.unwrap();
     let stop = CancellationToken::new();
@@ -186,7 +184,6 @@ async fn cancelled_strategy_preparation_retains_its_worker_until_shutdown_drains
     let (release, blocked) = std::sync::mpsc::channel();
     let strategy = crate::Service::start_on(
         &data.arbiter(),
-        "snapshot_probe",
         {
             let source = data.reader.clone();
             move |life| SnapshotProbe {

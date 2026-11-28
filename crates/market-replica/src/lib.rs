@@ -22,7 +22,8 @@ mod snapshot_history;
 pub use replication::ReplicationWorker;
 pub use runtime::ReplicaRuntime;
 pub use snapshot_history::{
-    SnapshotHistoryConfig, SnapshotHistoryTask, SnapshotIdentity, SnapshotPolicy, SnapshotRead,
+    SnapshotError, SnapshotHistoryConfig, SnapshotHistoryTask, SnapshotIdentity, SnapshotPolicy,
+    SnapshotRead,
 };
 mod pending_history;
 mod persistence;

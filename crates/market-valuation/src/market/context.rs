@@ -7,7 +7,6 @@ use crate::{
 };
 use market_gifts::{CollectionId, CurrencyId, GiftOrder, OrderSource, ResolvedGiftOrderQuery};
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -29,95 +28,43 @@ type PairFloorCache = BTreeMap<
     Result<crate::FloorValuation, ValuationError>,
 >;
 pub struct ValuationContext<'a> {
-    snapshot: Cow<'a, ValuationSnapshot>,
-    currency: &'a CurrencyId,
+    snapshot: ValuationSnapshot,
+    currency: CurrencyId,
     books: &'a BookCache,
     executions: RefCell<ExecutionCache>,
     failed_books: RefCell<BTreeMap<CollectionId, ValuationError>>,
     pairs: RefCell<PairFloorCache>,
     matching_floors: RefCell<MatchingFloorCache>,
     bids: RefCell<BTreeMap<CollectionId, Result<Arc<Vec<GiftOrder>>, ValuationError>>>,
-    pub(super) reads: RefCell<super::read_set::ReadSet>,
-    delayed:
-        RefCell<BTreeMap<crate::SnapshotPolicy, Result<Box<ValuationContext<'a>>, ValuationError>>>,
+    pub(super) reads: RefCell<super::read_set::Observations>,
 }
 impl<'a> ValuationContext<'a> {
     pub(crate) fn new(
-        snapshot: &'a ValuationSnapshot,
-        currency: &'a CurrencyId,
+        snapshot: &ValuationSnapshot,
+        currency: &CurrencyId,
         books: &'a BookCache,
     ) -> Self {
-        Self::from_snapshot(Cow::Borrowed(snapshot), currency, books)
-    }
-    fn from_snapshot(
-        snapshot: Cow<'a, ValuationSnapshot>,
-        currency: &'a CurrencyId,
-        books: &'a BookCache,
-    ) -> Self {
+        let mut reads = super::read_set::Observations::new();
+        if snapshot.policy() != crate::SnapshotPolicy::Live {
+            reads.deadline = reads.deadline.min(snapshot.refresh_after);
+        }
         Self {
-            snapshot,
-            currency,
+            snapshot: snapshot.clone(),
+            currency: currency.clone(),
             books,
             executions: Default::default(),
             failed_books: Default::default(),
             pairs: Default::default(),
             matching_floors: Default::default(),
             bids: Default::default(),
-            reads: RefCell::new(super::read_set::ReadSet::new()),
-            delayed: Default::default(),
+            reads: RefCell::new(reads),
         }
     }
     pub fn snapshot(&self) -> &ValuationSnapshot {
         &self.snapshot
     }
-    pub(crate) fn with_snapshot<T>(
-        &self,
-        policy: crate::SnapshotPolicy,
-        target: &super::ResolvedTarget,
-        work: impl FnOnce(&ValuationContext<'_>) -> Result<T, ValuationError>,
-    ) -> Result<T, ValuationError> {
-        if policy == self.snapshot.policy() {
-            return work(self);
-        }
-        let mut contexts = self.delayed.borrow_mut();
-        let context = contexts
-            .entry(policy)
-            .or_insert_with(|| {
-                let snapshot = self.snapshot.select(policy)?;
-                Ok(Box::new(Self::from_snapshot(
-                    Cow::Owned(snapshot),
-                    self.currency,
-                    self.books,
-                )))
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let result = work(context);
-        let collections = match target {
-            super::ResolvedTarget::Catalog(selection) => selection.collection_ids.clone(),
-            target => vec![target.collection().expect("single selection").clone()],
-        };
-        context
-            .reads
-            .borrow_mut()
-            .finish(context.snapshot(), collections, self.currency, None)?;
-        result
-    }
-    pub(super) fn into_reads(self) -> Result<super::read_set::ReadSet, ValuationError> {
-        let mut reads = self.reads.into_inner();
-        for (policy, context) in self.delayed.into_inner() {
-            match context {
-                Ok(context) => {
-                    let identity = context.snapshot.identity()?;
-                    reads.delayed(policy, identity, context.into_reads()?);
-                }
-                Err(_) => reads.missing_history(),
-            }
-        }
-        Ok(reads)
-    }
     pub fn currency(&self) -> &CurrencyId {
-        self.currency
+        &self.currency
     }
     pub(crate) fn floor_statistics(
         &self,
@@ -430,5 +377,92 @@ mod tests {
             .unwrap()
             .unwrap();
         reads.shutdown().await;
+    }
+}
+
+/// One flat owner for selected observations, failures and per-group calculation state.
+struct Frame<'a> {
+    policy: crate::SnapshotPolicy,
+    snapshot: Result<ValuationSnapshot, ValuationError>,
+    context: Option<ValuationContext<'a>>,
+}
+pub(super) struct ValuationSession<'a> {
+    snapshot: &'a ValuationSnapshot,
+    books: &'a BookCache,
+    frames: Vec<Frame<'a>>,
+}
+impl<'a> ValuationSession<'a> {
+    pub fn new(snapshot: &'a ValuationSnapshot, books: &'a BookCache) -> Self {
+        Self {
+            snapshot,
+            books,
+            frames: Vec::new(),
+        }
+    }
+    pub fn snapshot(&self) -> &ValuationSnapshot {
+        self.snapshot
+    }
+    pub fn clear_group(&mut self) {
+        for frame in &mut self.frames {
+            frame.context = None;
+        }
+    }
+    pub fn evaluate(
+        &mut self,
+        entry: &crate::strategy::Registration,
+        target: Arc<super::ResolvedTarget>,
+        period: Option<crate::ExecutionPeriod>,
+        currency: &CurrencyId,
+    ) -> Result<crate::StrategyValuation, ValuationError> {
+        let policy = entry.metadata().snapshot;
+        let index = match self.frames.iter().position(|frame| frame.policy == policy) {
+            Some(index) => index,
+            None => {
+                self.frames.push(Frame {
+                    policy,
+                    snapshot: self.snapshot.select(policy),
+                    context: None,
+                });
+                self.frames.len() - 1
+            }
+        };
+        let frame = &mut self.frames[index];
+        let selected = frame.snapshot.as_ref().map_err(Clone::clone)?;
+        if frame
+            .context
+            .as_ref()
+            .is_some_and(|context| context.currency() != currency)
+        {
+            frame.context = None;
+        }
+        let context = frame
+            .context
+            .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books));
+        entry.evaluate(target, period, context)
+    }
+    pub fn into_reads(
+        self,
+        collections: &[CollectionId],
+    ) -> Result<super::read_set::ReadSet, ValuationError> {
+        let mut reads = super::read_set::ReadSet::new();
+        for frame in self.frames {
+            match (frame.snapshot, frame.context) {
+                (Err(error), _) => reads.failure(&error),
+                (Ok(snapshot), Some(context)) => {
+                    let mut observations = context.reads.into_inner();
+                    if frame.policy != crate::SnapshotPolicy::Live {
+                        observations.finish(
+                            &snapshot,
+                            collections.to_vec(),
+                            &context.currency,
+                            None,
+                        )?;
+                    }
+                    reads.add(frame.policy, &snapshot, observations)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(reads)
     }
 }

@@ -26,7 +26,7 @@ pub(super) struct Pending {
     orders: im::OrdMap<Position, Execution>,
     identities: im::OrdMap<(String, String), Position>,
     ranks: im::OrdMap<Rank, ()>,
-    history_weight: usize,
+    retention_watermark: u128,
 }
 impl Snapshot {
     pub(crate) fn stage<'a>(
@@ -108,10 +108,11 @@ impl Snapshot {
                 );
             }
             next.pending.identities.insert(identity, position.clone());
-            next.pending.history_weight = next
-                .pending
-                .history_weight
-                .saturating_add(order.encoded_len().saturating_mul(4).saturating_add(1024));
+            next.pending.retention_watermark = next.pending.retention_watermark.saturating_add(
+                crate::snapshot_history::allocation_charge(
+                    order.encoded_len().saturating_mul(4).saturating_add(1024),
+                ),
+            );
             next.pending.orders.insert(
                 position,
                 Execution {
@@ -127,12 +128,14 @@ impl Snapshot {
         let mut pending = self.pending.clone();
         for (position, entry) in &self.pending.orders {
             if entry.sequence <= sequence {
-                pending.history_weight = pending.history_weight.saturating_sub(
-                    entry
-                        .order
-                        .encoded_len()
-                        .saturating_mul(4)
-                        .saturating_add(1024),
+                pending.retention_watermark = pending.retention_watermark.saturating_add(
+                    crate::snapshot_history::allocation_charge(
+                        entry
+                            .order
+                            .encoded_len()
+                            .saturating_mul(4)
+                            .saturating_add(1024),
+                    ),
                 );
                 pending.orders.remove(position);
                 pending
@@ -158,8 +161,8 @@ impl Snapshot {
     }
 }
 impl Pending {
-    pub(crate) fn history_weight(&self) -> usize {
-        self.history_weight
+    pub(crate) fn retention_watermark(&self) -> u128 {
+        self.retention_watermark
     }
     pub fn order(&self, position: &Position) -> Option<&Arc<w::Order>> {
         self.orders.get(position).map(|entry| &entry.order)

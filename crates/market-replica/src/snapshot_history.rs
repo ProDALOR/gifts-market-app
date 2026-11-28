@@ -2,15 +2,52 @@
 use crate::{ReplicaReader, ReplicaView};
 use std::{
     collections::VecDeque,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
+
+const FRAME_BYTES: usize = 4096;
+/// An intentionally conservative allowance for copied index paths per mutation.
+/// Counts intermediate allocations too; capture itself never walks the trees.
+pub(crate) fn allocation_charge(payload: usize) -> u128 {
+    (payload as u128).saturating_add(32 * 1024)
+}
+
+#[derive(Debug, Clone)]
+pub enum SnapshotError {
+    Disabled,
+    WarmingUp,
+    Evicted,
+    DelayOutOfRange,
+    Read(Status),
+}
+impl From<Status> for SnapshotError {
+    fn from(error: Status) -> Self {
+        Self::Read(error)
+    }
+}
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disabled => "snapshot history is disabled",
+            Self::WarmingUp => "snapshot history is warming up",
+            Self::Evicted => "requested snapshot was evicted",
+            Self::DelayOutOfRange => "requested delay exceeds retention",
+            Self::Read(error) => return error.fmt(f),
+        })
+    }
+}
+impl std::error::Error for SnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// A strategy's observation policy, independent of its calculation/refresh cadence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -30,8 +67,14 @@ pub struct SnapshotIdentity {
     sequence: u64,
 }
 impl SnapshotIdentity {
+    pub fn generation(self) -> u64 {
+        self.sequence
+    }
     pub fn same_dataset(self, other: Self) -> bool {
         self.instance == other.instance && self.dataset == other.dataset
+    }
+    pub fn not_newer_than(self, other: Self) -> bool {
+        self.same_dataset(other) && self.sequence <= other.sequence
     }
 }
 impl ReplicaView {
@@ -42,13 +85,10 @@ impl ReplicaView {
             sequence: self.revisions.sequence,
         }
     }
-    fn history_weight(&self) -> usize {
-        // Charge the complete logical payload of each view, even when roots are shared.
-        // Database pages stay on disk; pending executions are included in this charge.
+    fn retention_watermark(&self) -> u128 {
         self.state
-            .history_weight()
-            .saturating_add(self.history.pending.history_weight())
-            .saturating_add(4096)
+            .retention_watermark()
+            .saturating_add(self.history.pending.retention_watermark())
     }
 }
 
@@ -57,7 +97,7 @@ pub struct SnapshotHistoryConfig {
     pub interval: Duration,
     pub retention: Duration,
     pub max_snapshots: usize,
-    /// Conservative accounted payload/index allowance, not a process RSS limit.
+    /// Estimated additional retention from mutations/index copies, excluding shared live data.
     pub max_bytes: usize,
 }
 impl Default for SnapshotHistoryConfig {
@@ -88,26 +128,36 @@ struct Entry {
     expires: Instant,
     observed_at_ms: i64,
     view: Arc<ReplicaView>,
-    weight: usize,
+    watermark: u128,
 }
 #[derive(Default)]
 struct Retention {
     entries: VecDeque<Entry>,
     bytes: usize,
+    config: Option<SnapshotHistoryConfig>,
+    epoch_started: Option<Instant>,
+    dataset: Option<SnapshotIdentity>,
 }
 impl Retention {
-    fn trim(&mut self, config: SnapshotHistoryConfig) -> Vec<Entry> {
+    fn trim(&mut self, config: SnapshotHistoryConfig, watermark: u128) -> Vec<Entry> {
         let now = Instant::now();
         let mut retired = Vec::new();
-        while self.entries.len() > config.max_snapshots
-            || self.bytes > config.max_bytes
-            || self
-                .entries
-                .front()
-                .is_some_and(|entry| now > entry.expires)
-        {
+        loop {
+            self.bytes = self.entries.front().map_or(0, |first| {
+                usize::try_from(watermark.saturating_sub(first.watermark))
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(self.entries.len().saturating_mul(FRAME_BYTES))
+            });
+            if !(self.entries.len() > config.max_snapshots
+                || self.bytes > config.max_bytes
+                || self
+                    .entries
+                    .front()
+                    .is_some_and(|entry| now > entry.expires))
+            {
+                break;
+            }
             let old = self.entries.pop_front().expect("nonempty retained history");
-            self.bytes -= old.weight;
             retired.push(old);
         }
         retired
@@ -115,13 +165,13 @@ impl Retention {
 }
 #[derive(Default)]
 pub(crate) struct History {
-    running: AtomicBool,
     retained: Mutex<Retention>,
 }
 /// One pinned coherent view and the time at which its contents were observed.
 pub struct SnapshotRead {
     pub reader: ReplicaReader,
     pub observed_at_ms: i64,
+    pub observed_at: Instant,
 }
 impl ReplicaReader {
     pub fn snapshot_identity(&self) -> Result<SnapshotIdentity, Status> {
@@ -134,11 +184,18 @@ impl ReplicaReader {
     ) -> Result<SnapshotHistoryTask, Status> {
         self.check_cancelled()?;
         config.validate()?;
-        self.0
+        let mut retained = self
+            .0
             .history
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Status::already_exists("snapshot history is already running"))?;
+            .retained
+            .lock()
+            .map_err(crate::storage::failure)?;
+        if retained.config.is_some() {
+            return Err(Status::already_exists(
+                "snapshot history is already running",
+            ));
+        }
+        retained.config = Some(config);
         Ok(SnapshotHistoryTask {
             reader: self.clone(),
             config,
@@ -146,32 +203,62 @@ impl ReplicaReader {
     }
     /// The newest observation no newer than the requested cutoff; never falls back to live.
     /// A pinned reader also bounds selection by its own publication sequence/dataset.
-    pub fn snapshot_for(&self, policy: SnapshotPolicy) -> Result<SnapshotRead, Status> {
+    pub fn snapshot_for(&self, policy: SnapshotPolicy) -> Result<SnapshotRead, SnapshotError> {
+        self.snapshot_for_at(policy, Instant::now())
+    }
+    pub fn snapshot_for_at(
+        &self,
+        policy: SnapshotPolicy,
+        reference: Instant,
+    ) -> Result<SnapshotRead, SnapshotError> {
         let view = self.view()?;
         match policy {
             SnapshotPolicy::Live => Ok(SnapshotRead {
                 reader: self.pin(view),
                 observed_at_ms: crate::now(),
+                observed_at: reference,
             }),
             SnapshotPolicy::Delayed { seconds } => {
-                let cutoff = Instant::now()
+                let cutoff = reference
                     .checked_sub(Duration::from_secs(seconds.into()))
-                    .ok_or_else(|| {
-                        Status::unavailable("delayed snapshot history is not available yet")
-                    })?;
+                    .ok_or_else(|| SnapshotError::WarmingUp)?;
                 let retained = self
                     .0
                     .history
                     .retained
                     .lock()
                     .map_err(crate::storage::failure)?;
-                let entry = retained.entries.iter().rev().find(|entry| {
-                    entry.at <= cutoff && Instant::now() <= entry.expires && entry.view.identity().same_dataset(view.identity())
-                        && entry.view.revisions.sequence <= view.revisions.sequence
-                }).ok_or_else(|| Status::unavailable("delayed snapshot history is not available yet or exceeds retention limits"))?;
+                let config = retained.config.ok_or(SnapshotError::Disabled)?;
+                if Duration::from_secs(seconds.into()) > config.retention {
+                    return Err(SnapshotError::DelayOutOfRange);
+                }
+                if retained
+                    .dataset
+                    .is_some_and(|dataset| !dataset.same_dataset(view.identity()))
+                {
+                    return Err(SnapshotError::WarmingUp);
+                }
+                let entry = retained
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.at <= cutoff
+                            && Instant::now() <= entry.expires
+                            && entry.view.identity().same_dataset(view.identity())
+                            && entry.view.revisions.sequence <= view.revisions.sequence
+                    })
+                    .ok_or_else(|| {
+                        if retained.epoch_started.is_none_or(|at| at > cutoff) {
+                            SnapshotError::WarmingUp
+                        } else {
+                            SnapshotError::Evicted
+                        }
+                    })?;
                 Ok(SnapshotRead {
                     reader: self.pin(entry.view.clone()),
                     observed_at_ms: entry.observed_at_ms,
+                    observed_at: entry.at,
                 })
             }
         }
@@ -203,13 +290,14 @@ impl SnapshotHistoryTask {
             .lock()
             .map_err(crate::storage::failure)?;
         if retained
-            .entries
-            .back()
-            .is_some_and(|old| !old.view.identity().same_dataset(view.identity()))
+            .dataset
+            .is_some_and(|dataset| !dataset.same_dataset(view.identity()))
         {
             retired.extend(retained.entries.drain(..));
             retained.bytes = 0;
+            retained.epoch_started = None;
         }
+        retained.dataset = Some(view.identity());
         if self.reader.status().state == crate::SyncState::Live {
             let at = Instant::now();
             let entry = Entry {
@@ -218,13 +306,13 @@ impl SnapshotHistoryTask {
                     .checked_add(self.config.retention)
                     .ok_or_else(|| Status::invalid_argument("snapshot retention is too large"))?,
                 observed_at_ms: crate::now(),
-                weight: view.history_weight(),
+                watermark: view.retention_watermark(),
                 view: view.clone(),
             };
-            retained.bytes = retained.bytes.saturating_add(entry.weight);
+            retained.epoch_started.get_or_insert(at);
             retained.entries.push_back(entry);
         }
-        retired.extend(retained.trim(self.config));
+        retired.extend(retained.trim(self.config, view.retention_watermark()));
         tracing::debug!(
             snapshots = retained.entries.len(),
             accounted_bytes = retained.bytes,
@@ -283,11 +371,6 @@ impl Drop for SnapshotHistoryTask {
             .retained
             .lock()
             .map(|mut retained| std::mem::take(&mut *retained));
-        self.reader
-            .0
-            .history
-            .running
-            .store(false, Ordering::Release);
         drop(retired);
     }
 }

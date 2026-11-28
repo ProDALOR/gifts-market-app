@@ -152,12 +152,10 @@ impl ValuationHandle {
         request: crate::market::PreparedQuery,
         previous: Option<Arc<crate::market::ValuationRead>>,
     ) -> Result<Arc<crate::market::ValuationRead>, ValuationError> {
-        let mark = self
-            .native
+        self.native
             .evaluate(Work { request, previous })
             .await
-            .map_err(crate::client::actor_error)?;
-        Ok(mark.data.clone())
+            .map_err(crate::client::actor_error)
     }
 
     pub async fn watch(&self, request: ValuationQuery) -> Result<ValuationWatch, ValuationError> {
@@ -191,7 +189,6 @@ impl ValuationHandle {
         let actor_books = books.clone();
         let service = Service::start_on(
             arbiter,
-            "valuation",
             move |life| {
                 crate::market::MarketValuationActor::new(
                     actor_source,

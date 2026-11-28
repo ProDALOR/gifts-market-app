@@ -1,10 +1,9 @@
-//! Typed Actix requests, marks and lifecycle ownership. Actors own their scheduling and state.
+//! Typed Actix requests, bounded admission and lifecycle ownership.
 use actix::{
     Actor, ActorContext, ActorFutureExt, AsyncContext, Context, Handler, Message, Recipient,
 };
 use std::{
     marker::PhantomData,
-    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,52 +13,6 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug)]
-pub struct Prepared<T> {
-    pub data: T,
-    pub revision: String,
-    pub prepared_at: jiff::Timestamp,
-    pub stale: bool,
-}
-impl<T> Prepared<T> {
-    pub fn with_stale(mut self, stale: bool) -> Self {
-        self.stale = stale;
-        self
-    }
-    pub fn new(data: T, revision: String) -> Self {
-        Self {
-            data,
-            revision,
-            prepared_at: jiff::Timestamp::now(),
-            stale: false,
-        }
-    }
-}
-#[derive(Debug, PartialEq, Eq)]
-pub struct Mark<T> {
-    pub strategy: &'static str,
-    pub data: T,
-    pub revision: String,
-    pub evaluated_at: jiff::Timestamp,
-    pub stale: bool,
-}
-impl<T> Deref for Mark<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.data
-    }
-}
-impl<T> Mark<T> {
-    pub fn evaluated(strategy: &'static str, value: Prepared<T>) -> Self {
-        Self {
-            strategy,
-            data: value.data,
-            revision: value.revision,
-            evaluated_at: value.prepared_at,
-            stale: value.stale,
-        }
-    }
-}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error<E> {
     Busy,
@@ -105,19 +58,15 @@ impl<I, V, E> Evaluate<I, V, E> {
     }
 }
 impl<I, V: 'static, E: 'static> Message for Evaluate<I, V, E> {
-    type Result = Result<Arc<Mark<V>>, E>;
+    type Result = Result<V, E>;
 }
 
 pub struct Lifecycle {
     panicked: Arc<AtomicBool>,
-    strategy: &'static str,
     stop: CancellationToken,
     closed: CancellationToken,
 }
 impl Lifecycle {
-    pub fn strategy(&self) -> &'static str {
-        self.strategy
-    }
     pub fn stop_token(&self) -> CancellationToken {
         self.stop.clone()
     }
@@ -138,7 +87,6 @@ impl Drop for Lifecycle {
     }
 }
 pub struct Handle<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> {
-    strategy: &'static str,
     recipient: Recipient<Evaluate<I, V, E>>,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
@@ -148,7 +96,6 @@ pub struct Handle<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static
 impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Clone for Handle<I, V, E> {
     fn clone(&self) -> Self {
         Self {
-            strategy: self.strategy,
             recipient: self.recipient.clone(),
             slots: self.slots.clone(),
             stop: self.stop.clone(),
@@ -158,13 +105,10 @@ impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Clone for H
     }
 }
 impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Handle<I, V, E> {
-    pub fn strategy(&self) -> &'static str {
-        self.strategy
-    }
     pub fn evaluate(
         &self,
         input: I,
-    ) -> impl std::future::Future<Output = Result<Arc<Mark<V>>, Error<E>>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<V, Error<E>>> + Send + 'static {
         let handle = self.clone();
         async move {
             if handle.stop.is_cancelled() || handle.closed.is_cancelled() {
@@ -213,7 +157,6 @@ pub struct Task {
 impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Service<I, V, E> {
     pub async fn start_on<A, F>(
         arbiter: &actix::ArbiterHandle,
-        id: &'static str,
         build: F,
         config: Config,
     ) -> Result<Self, ServiceError>
@@ -223,24 +166,18 @@ impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Service<I, 
     {
         let (reply, response) = tokio::sync::oneshot::channel();
         if !arbiter.spawn_fn(move || {
-            let _ = reply.send(Self::start(id, config, build));
+            let _ = reply.send(Self::start(config, build));
         }) {
             return Err(ServiceError);
         }
         response.await.map_err(|_| ServiceError)?
     }
-    pub fn start<A, F>(
-        strategy: &'static str,
-        config: Config,
-        build: F,
-    ) -> Result<Self, ServiceError>
+    pub fn start<A, F>(config: Config, build: F) -> Result<Self, ServiceError>
     where
         A: Actor<Context = Context<A>> + Handler<Evaluate<I, V, E>>,
         F: FnOnce(Lifecycle) -> A,
     {
-        if strategy.is_empty()
-            || strategy.len() > 64
-            || config.max_requests == 0
+        if config.max_requests == 0
             || config.max_requests > 4096
             || config.request_timeout.is_zero()
             || config.request_timeout > Duration::from_secs(3600)
@@ -253,7 +190,6 @@ impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Service<I, 
         let panicked = Arc::new(AtomicBool::new(false));
         let actor = build(Lifecycle {
             panicked: panicked.clone(),
-            strategy,
             stop: stop.clone(),
             closed: closed.clone(),
         });
@@ -262,7 +198,6 @@ impl<I: Send + 'static, V: Send + Sync + 'static, E: Send + 'static> Service<I, 
         let address = context.run(actor);
         Ok(Self {
             handle: Handle {
-                strategy,
                 recipient: address.recipient(),
                 slots: Arc::new(Semaphore::new(config.max_requests)),
                 stop: stop.clone(),

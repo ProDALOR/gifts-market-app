@@ -5,6 +5,7 @@ mod dependencies;
 mod gift;
 mod inventory;
 mod orders;
+mod references;
 pub(crate) use dependencies::METADATA_KEY_LIMIT;
 pub(crate) use dependencies::OrderDependency;
 pub use dependencies::ReadDependencies;
@@ -16,13 +17,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 type Result<T> = std::result::Result<T, Status>;
-type SelectedSnapshots = std::collections::BTreeMap<
-    market_replica::SnapshotPolicy,
-    Result<Arc<market_replica::SnapshotRead>>,
->;
 #[derive(Clone)]
 pub struct ValuationSource {
     executor: ReadExecutor,
+    references: Arc<references::ReferenceCache>,
 }
 #[derive(Clone)]
 pub struct ValuationSnapshot {
@@ -31,7 +29,9 @@ pub struct ValuationSnapshot {
     aliases: std::sync::OnceLock<Result<Arc<market_gifts_hub::AliasCatalog>>>,
     policy: market_replica::SnapshotPolicy,
     observed_at: jiff::Timestamp,
-    selected: Arc<std::sync::Mutex<SelectedSnapshots>>,
+    references: Arc<references::ReferenceCache>,
+    reference: tokio::time::Instant,
+    pub(crate) refresh_after: tokio::time::Instant,
 }
 impl ValuationSource {
     #[cfg(test)]
@@ -39,7 +39,10 @@ impl ValuationSource {
         self.executor.clone()
     }
     pub fn new(executor: ReadExecutor) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            references: Default::default(),
+        }
     }
     pub fn snapshot(&self) -> Result<ValuationSnapshot> {
         Ok(ValuationSnapshot {
@@ -48,13 +51,16 @@ impl ValuationSource {
             aliases: Default::default(),
             policy: Default::default(),
             observed_at: jiff::Timestamp::now(),
-            selected: Default::default(),
+            references: self.references.clone(),
+            reference: tokio::time::Instant::now(),
+            refresh_after: tokio::time::Instant::now() + crate::floors::REFRESH_INTERVAL,
         })
     }
     pub async fn prepare<T: Send + 'static>(
         &self,
         work: impl FnOnce(ValuationSnapshot) -> T + Send + 'static,
     ) -> Result<T> {
+        let references = self.references.clone();
         self.executor
             .prepare(move |reader, cancelled| {
                 work(ValuationSnapshot {
@@ -63,7 +69,9 @@ impl ValuationSource {
                     aliases: Default::default(),
                     policy: Default::default(),
                     observed_at: jiff::Timestamp::now(),
-                    selected: Default::default(),
+                    references,
+                    reference: tokio::time::Instant::now(),
+                    refresh_after: tokio::time::Instant::now() + crate::floors::REFRESH_INTERVAL,
                 })
             })
             .await
@@ -84,51 +92,15 @@ impl ValuationSnapshot {
         &self,
         policy: market_replica::SnapshotPolicy,
     ) -> std::result::Result<Self, crate::ValuationError> {
-        self.check_cancelled()?;
-        if policy == self.policy {
-            return Ok(self.clone());
-        }
-        // Every collection in this admitted batch shares the same selected observation,
-        // even if capture advances while an earlier collection is being calculated.
-        let read = {
-            let mut selected = self.selected.lock().map_err(|_| {
-                crate::ValuationError::unavailable("Snapshot selection is unavailable")
-            })?;
-            selected
-                .entry(policy)
-                .or_insert_with(|| self.reader.snapshot_for(policy).map(Arc::new))
-                .clone()
-        };
-        let read = read.map_err(|error| {
-            if error.code() == tonic::Code::Unavailable {
-                crate::ValuationError::not_enough_data("Delayed market observations are not available yet or exceed history retention limits")
-            } else {
-                error.into()
-            }
-        })?;
-        Ok(Self {
-            reader: read.reader.clone(),
-            cancelled: self.cancelled.clone(),
-            aliases: Default::default(),
-            policy,
-            observed_at: jiff::Timestamp::from_millisecond(read.observed_at_ms)
-                .map_err(|error| Status::data_loss(error.to_string()))?,
-            selected: self.selected.clone(),
-        })
+        self.references.select(self, policy)
     }
+
     pub fn check_cancelled(&self) -> Result<()> {
         if self.cancelled.is_cancelled() {
             Err(Status::unavailable("Market read cancelled"))
         } else {
             Ok(())
         }
-    }
-    pub(crate) fn generation(&self) -> Result<u64> {
-        self.reader.generation()
-    }
-    pub fn revision(&self) -> Result<String> {
-        self.check_cancelled()?;
-        self.reader.cursor()
     }
     pub fn sync(&self) -> Result<market_gifts::SyncStatus> {
         self.check_cancelled()?;
