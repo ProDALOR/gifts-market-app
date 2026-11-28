@@ -9,6 +9,7 @@ pub struct MarketApi {
     pub(crate) portfolio: Option<market_portfolio::PortfolioHandle>,
     pub(crate) data: MarketDataHandle,
     valuation: market_valuation::ValuationHandle,
+    pub(crate) feed: Option<market_feed::FeedHandle>,
     encoder: Arc<crate::encoding::ResponseEncoder>,
     pub(crate) portfolio_reads: Arc<market_portfolio::PortfolioReadCache>,
 }
@@ -50,9 +51,40 @@ impl MarketApi {
             data,
             valuation,
             portfolio: None,
+            feed: None,
             portfolio_reads: Default::default(),
             encoder: Arc::new(crate::encoding::ResponseEncoder::new(limit)),
         }
+    }
+    pub fn with_feed(mut self, feed: market_feed::FeedHandle) -> Self {
+        self.feed = Some(feed);
+        self
+    }
+    pub(crate) async fn feed_query(
+        &self,
+        query: market_feed::FeedQuery,
+    ) -> Result<market_feed::FeedPage> {
+        Ok(self
+            .feed
+            .as_ref()
+            .ok_or_else(|| {
+                crate::error::ApiError::unavailable("Activity service is not configured")
+            })?
+            .query(query)
+            .await?)
+    }
+    pub(crate) async fn feed_watch(
+        &self,
+        query: market_feed::FeedQuery,
+    ) -> Result<market_feed::FeedWatch> {
+        Ok(self
+            .feed
+            .as_ref()
+            .ok_or_else(|| {
+                crate::error::ApiError::unavailable("Activity service is not configured")
+            })?
+            .watch(query)
+            .await?)
     }
     pub fn with_portfolio(mut self, portfolio: market_portfolio::PortfolioHandle) -> Self {
         self.portfolio = Some(portfolio);

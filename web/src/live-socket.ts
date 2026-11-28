@@ -366,6 +366,8 @@ export class LiveSocket {
         ((value.type === "portfolio.snapshot" ||
           value.type === "portfolio.progress") &&
           operation.command.type !== "portfolio.watch") ||
+        ((value.type === "feed.snapshot" || value.type === "feed.events") &&
+          operation.command.type !== "feed.watch") ||
         (value.type === "valuation.snapshot" &&
           operation.command.type !== "valuation.watch") ||
         (value.type === "catalog.versions" &&

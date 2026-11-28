@@ -32,6 +32,7 @@ export default defineConfig({
         "/collections",
         "/valuations",
         "/orders",
+        "/feed/query",
         "/portfolios",
         "/history",
         "/openapi.json",

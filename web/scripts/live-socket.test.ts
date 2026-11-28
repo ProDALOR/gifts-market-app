@@ -845,3 +845,55 @@ for (const type of ["portfolio.snapshot", "portfolio.progress"] as const) {
     assert.equal(socket.closed, true);
   });
 }
+
+test("feed frames use shared transport, enforce operation kinds and resume empty checkpoints", (t) => {
+  const { Socket, live } = setup(t);
+  const query = {
+    after: null,
+    before: null,
+    limit: 100,
+    include_valuation: true,
+    filters: {
+      collections: [],
+      venues: [],
+      currencies: [],
+      kinds: [],
+      models: [],
+      backdrops: [],
+      patterns: [],
+    },
+  };
+  const command = { type: "feed.watch" as const, id: "feed", params: query };
+  let frames = 0;
+  const stop = live.subscribe(command, () => {
+    frames++;
+    live.remember({ ...command, params: { ...query, after: "b".repeat(32) } });
+  });
+  const first = Socket.all[0];
+  first.open();
+  const wire = first.commands("feed.watch")[0].id;
+  first.receive({
+    type: "feed.snapshot",
+    id: wire,
+    data: { cursor: "a".repeat(32), events: [], more: false },
+  });
+  assert.equal(frames, 1);
+  first.close();
+  t.mock.timers.tick(1000);
+  const second = Socket.all.at(-1)!;
+  second.open();
+  assert.equal(second.commands("feed.watch")[0].params.after, "b".repeat(32));
+  stop();
+  const end = live.subscribe(catalog(), () =>
+    assert.fail("Wrong subscription kind"),
+  );
+  const socket = Socket.all.at(-1)!;
+  socket.open();
+  socket.receive({
+    type: "feed.events",
+    id: socket.commands("catalog.watch")[0].id,
+    data: { cursor: "a".repeat(32), events: [], more: false },
+  });
+  assert.ok(socket.closed);
+  end();
+});

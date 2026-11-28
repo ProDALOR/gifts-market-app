@@ -1,6 +1,7 @@
 import { Fragment, useLayoutEffect } from "react";
 import type { ReactNode } from "react";
 import type { TelegramContext } from "../telegram";
+import { FeedPage } from "../activity/page";
 import { PortfolioPage } from "../portfolio/page";
 import { ProfilePage } from "../profile/page";
 import { NavigationProvider } from "./navigation";
@@ -36,6 +37,8 @@ export function AppShell({
             <Fragment key={`${route.page}:${route.user ?? ""}:${route.index}`}>
               {route.page === "market" ? (
                 market
+              ) : route.page === "feed" ? (
+                <FeedPage context={context} />
               ) : route.page === "portfolio" ? (
                 <PortfolioPage context={context} initialUser={route.user} />
               ) : (

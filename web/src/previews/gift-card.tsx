@@ -22,6 +22,7 @@ export const GiftCardView = memo(function GiftCardView({
   media,
   identity,
   identityDetail,
+  caption,
   meta,
   price,
   currency,
@@ -39,6 +40,7 @@ export const GiftCardView = memo(function GiftCardView({
   media?: GiftMedia;
   identity: ReactNode;
   identityDetail?: ReactNode;
+  caption?: ReactNode;
   meta?: ReactNode;
   price?: string;
   currency: string;
@@ -121,6 +123,7 @@ export const GiftCardView = memo(function GiftCardView({
             </>
           )}
         </div>
+        {caption}
       </div>
       {action}
     </>

@@ -403,6 +403,100 @@ mod tests {
         data.task.run(stop).await.unwrap();
     }
     #[tokio::test]
+    async fn queued_event_estimates_use_event_time_without_replacing_the_current_reference() {
+        let (_dir, mut writer) = inventory_book();
+        let data = MarketDataService::start(writer.reader(), 2, 1)
+            .await
+            .unwrap();
+        let (handle, task) = crate::ValuationHandle::start(&data.arbiter(), data.reader.executor())
+            .await
+            .unwrap();
+        writer
+            .apply(w::Batch {
+                cursor: "new-event".into(),
+                changes: vec![crate::gift_floor::tests::ask(
+                    "cheap", "m", "b", "1", 9000, None,
+                )],
+            })
+            .unwrap();
+        let identity = writer.reader().snapshot_identity().unwrap();
+        let at = tokio::time::Instant::now();
+        crate::test_support::refresh_interval().await;
+        // Cold historical work must not seed the current reference or its floor cache.
+
+        let (batch, observed_at) = handle
+            .gift_batch_at(
+                crate::ValuationBatchQuery {
+                    queries: vec![request(&["gift_floor"])],
+                },
+                identity,
+                at,
+            )
+            .await
+            .unwrap();
+        let crate::ValuationBatchItem::Value { data: report } = &batch.results[0] else {
+            panic!()
+        };
+        assert_eq!(
+            mark(report).as_str(),
+            "18",
+            "processing delay must not let the event affect its own baseline"
+        );
+        assert!(observed_at <= report.evaluated_at);
+        assert_eq!(
+            mark(&handle.query(request(&["gift_floor"])).await.unwrap()).as_str(),
+            "1"
+        );
+        let preparations = handle
+            .books
+            .preparations
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (again, _) = handle
+            .gift_batch_at(
+                crate::ValuationBatchQuery {
+                    queries: vec![request(&["gift_floor"])],
+                },
+                identity,
+                at,
+            )
+            .await
+            .unwrap();
+        let crate::ValuationBatchItem::Value { data: again } = &again.results[0] else {
+            panic!()
+        };
+        assert_eq!(mark(again).as_str(), "18");
+        assert_eq!(
+            handle
+                .books
+                .preparations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            preparations,
+            "the immutable event observation is cached independently of current prices"
+        );
+        let replacement = writer
+            .begin_snapshot()
+            .unwrap()
+            .finish("new-dataset")
+            .unwrap();
+        writer.install_snapshot(replacement).unwrap();
+        assert!(
+            handle
+                .gift_batch_at(
+                    crate::ValuationBatchQuery {
+                        queries: vec![request(&["gift_floor"])]
+                    },
+                    identity,
+                    at
+                )
+                .await
+                .is_err()
+        );
+        task.shutdown().await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+    }
+    #[tokio::test]
     async fn startup_warmup_is_not_a_live_fallback_or_a_completed_unpriced_portfolio() {
         let (_dir, writer) = inventory_book();
         // Reserve real history, but no minute-old frame exists at startup.

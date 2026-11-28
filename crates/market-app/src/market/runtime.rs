@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 pub struct MarketRuntime {
     handle: MarketDataHandle,
     reads: market_replica::ReadRuntime,
+    feed: market_feed::FeedHandle,
     valuation: market_valuation::ValuationHandle,
     supervisor: Arc<TaskSupervisor>,
     replication: Mutex<Option<market_replica::ReplicationWorker>>,
@@ -102,11 +103,24 @@ impl MarketRuntime {
                 })
             })?;
 
+            tracing::info!("starting activity feed service");
+            let feed = market_feed::FeedService::new(
+                reads.handle().reader(),
+                registry.clone(),
+                Default::default(),
+            )?;
+            let feed_stop = supervisor.token();
+            supervisor.spawn_critical(TaskKind::Feed, async move {
+                feed.task
+                    .run(feed_stop)
+                    .await
+                    .map_err(|error| tracing::error!(%error, "activity service stopped"))
+            })?;
             ensure!(!supervisor.is_stopping(), "Application is stopping");
-            Ok::<_, anyhow::Error>((handle, registry))
+            Ok::<_, anyhow::Error>((handle, registry, feed.handle))
         }
         .await;
-        let (handle, valuation) = match services {
+        let (handle, valuation, feed) = match services {
             Ok(services) => services,
             Err(error) => {
                 let _ = supervisor.shutdown().await;
@@ -119,6 +133,7 @@ impl MarketRuntime {
         Ok(Self {
             handle,
             reads,
+            feed,
             valuation,
             supervisor,
             replication: Mutex::new(Some(market.replication)),
@@ -130,6 +145,9 @@ impl MarketRuntime {
     }
     pub fn handle(&self) -> MarketDataHandle {
         self.handle.clone()
+    }
+    pub fn feed(&self) -> market_feed::FeedHandle {
+        self.feed.clone()
     }
     pub fn valuation(&self) -> market_valuation::ValuationHandle {
         self.valuation.clone()

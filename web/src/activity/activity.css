@@ -1,0 +1,95 @@
+.activity-shell .activity-all,
+.activity-types button {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 9px;
+  padding: 8px 10px;
+  min-height: 36px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.activity-shell .activity-all {
+  width: 100%;
+  margin-bottom: 8px;
+}
+.activity-types {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 14px 0;
+}
+.activity-types button[aria-pressed="true"],
+.activity-shell .activity-all[aria-pressed="true"] {
+  background: var(--selection);
+  color: var(--on-selection);
+  border-color: var(--accent-line);
+}
+.activity-card-meta {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 650;
+}
+.activity-card-meta > span {
+  white-space: nowrap;
+}
+.activity-discount {
+  color: var(--success);
+}
+.activity-premium {
+  color: var(--muted);
+}
+.activity-card .card-copy {
+  padding-bottom: 5px;
+}
+.activity-card.event-removed .card-preview,
+.activity-card.event-bid_removed .card-preview {
+  filter: saturate(0.25);
+}
+.activity-detail-event {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.activity-detail-event > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.activity-detail-event .quote {
+  font-size: inherit;
+}
+.activity-notice {
+  color: var(--muted);
+  font-size: 12px;
+}
+.activity-card .activity-discount,
+.activity-card.event-sold .activity-card-meta {
+  color: #b5f0d4;
+}
+.activity-card .activity-premium {
+  color: #e2dce8;
+}
+@media (max-width: 959px) {
+  .activity-shell .market-heading {
+    margin-top: 12px;
+  }
+  .activity-shell .market-heading .feed-status {
+    display: flex;
+  }
+}
+@media (min-width: 960px) {
+  .activity-card-meta {
+    font-size: 11px;
+  }
+}

@@ -35,7 +35,9 @@
     "test:portfolio-controls": "node scripts/portfolio-controls-browser.mjs",
     "test:navigation": "node scripts/navigation-browser.mjs",
     "test:telegram": "node scripts/telegram-browser.mjs",
-    "test:scroll-artwork": "node scripts/scroll-artwork-browser.mjs"
+    "test:scroll-artwork": "node scripts/scroll-artwork-browser.mjs",
+    "test:activity": "node scripts/activity-browser.mjs",
+    "test:scroll-loader": "node scripts/scroll-loader-browser.mjs"
   },
   "dependencies": {
     "fflate": "^0.8.3",

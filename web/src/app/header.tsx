@@ -48,6 +48,13 @@ export function AppHeader({
   const website = useMemo(() => {
     try {
       const base = telegram.config?.public_url || location.origin;
+      if (route.page === "feed") {
+        const url = new URL(base);
+        url.pathname = `${url.pathname.replace(/\/$/, "")}/feed`;
+        url.search = new URLSearchParams(selection).toString();
+        url.hash = "";
+        return url.href;
+      }
       const link = targetWebsiteUrl(
         share?.target ?? selectionTarget(selection),
         base,

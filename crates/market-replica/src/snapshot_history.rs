@@ -78,7 +78,7 @@ impl SnapshotIdentity {
     }
 }
 impl ReplicaView {
-    fn identity(&self) -> SnapshotIdentity {
+    pub(crate) fn identity(&self) -> SnapshotIdentity {
         SnapshotIdentity {
             instance: self.revisions.instance,
             dataset: self.revisions.dataset,

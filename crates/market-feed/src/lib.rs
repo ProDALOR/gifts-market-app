@@ -1,0 +1,410 @@
+//! Bounded observed activity. Ingestion is independent of query enrichment and replication.
+mod history;
+mod project;
+mod types;
+mod valuation;
+use market_hub_protocol::wire as w;
+use market_replica::{EntityChanges, ReplicaReader};
+use std::collections::HashSet;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Semaphore, broadcast, watch};
+use tokio_util::sync::CancellationToken;
+pub use types::*;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FeedConfig {
+    pub max_events: usize,
+    pub max_bytes: usize,
+    pub retention: Duration,
+    pub max_watches: usize,
+}
+impl Default for FeedConfig {
+    fn default() -> Self {
+        Self {
+            max_events: 4096,
+            max_bytes: 16 * 1024 * 1024,
+            retention: Duration::from_secs(30 * 60),
+            max_watches: 32,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedError {
+    Invalid(&'static str),
+    Restart,
+    Capacity,
+    Stopped,
+}
+impl std::fmt::Display for FeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid(message) => message,
+            Self::Restart => "Activity history changed or expired; restart the feed",
+            Self::Capacity => "Feed capacity reached",
+            Self::Stopped => "Activity service stopped",
+        })
+    }
+}
+impl std::error::Error for FeedError {}
+struct Shared {
+    history: Mutex<history::History>,
+    changed: watch::Sender<bool>,
+    stopped: CancellationToken,
+    watches: Arc<Semaphore>,
+    enrichment: Semaphore,
+    valuation: market_valuation::ValuationHandle,
+}
+#[derive(Clone)]
+pub struct FeedHandle(Arc<Shared>);
+pub struct FeedTask {
+    handle: FeedHandle,
+    changes: broadcast::Receiver<EntityChanges>,
+    reader: ReplicaReader,
+    collections: HashSet<String>,
+    baseline: Option<market_replica::ChangeCheckpoint>,
+}
+pub struct FeedService {
+    pub handle: FeedHandle,
+    pub task: FeedTask,
+}
+impl FeedService {
+    /// Construct once outside HTTP workers, before replication starts.
+    pub fn new(
+        reader: ReplicaReader,
+        valuation: market_valuation::ValuationHandle,
+        config: FeedConfig,
+    ) -> Result<Self, FeedError> {
+        if config.max_events == 0
+            || config.max_bytes == 0
+            || config.retention.is_zero()
+            || config.max_watches == 0
+        {
+            return Err(FeedError::Invalid("Feed limits must be positive"));
+        }
+        let changes = reader.entity_changes();
+        let handle = FeedHandle(Arc::new(Shared {
+            history: Mutex::new(history::History::new(config)),
+            changed: watch::channel(false).0,
+            stopped: CancellationToken::new(),
+            watches: Arc::new(Semaphore::new(config.max_watches)),
+            enrichment: Semaphore::new(1),
+            valuation,
+        }));
+        Ok(Self {
+            task: FeedTask {
+                handle: handle.clone(),
+                changes,
+                reader,
+                collections: HashSet::new(),
+                baseline: None,
+            },
+            handle,
+        })
+    }
+}
+impl Drop for FeedTask {
+    fn drop(&mut self) {
+        self.handle.0.stopped.cancel();
+        self.handle.0.watches.close();
+        self.handle.0.enrichment.close();
+    }
+}
+impl FeedTask {
+    pub async fn run(mut self, stop: CancellationToken) -> Result<(), FeedError> {
+        self.rebaseline(&stop, false).await?;
+        loop {
+            let change = tokio::select! {biased;
+                _=stop.cancelled()=>return Ok(()),
+                change=self.changes.recv()=>change,
+            };
+            match change {
+                Ok(EntityChanges::Reset { checkpoint }) => {
+                    if self
+                        .baseline
+                        .is_some_and(|baseline| checkpoint.sequence <= baseline.sequence)
+                    {
+                        continue;
+                    }
+                    self.rebaseline(&stop, true).await?;
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        "activity source lagged; resetting bounded feed history"
+                    );
+                    self.rebaseline(&stop, true).await?;
+                }
+                Err(broadcast::error::RecvError::Closed) => return Err(FeedError::Stopped),
+                Ok(EntityChanges::Batch {
+                    checkpoint,
+                    observed_at,
+                    observed_at_ms,
+                    changes,
+                }) => {
+                    let Some(baseline) = self.baseline else {
+                        self.rebaseline(&stop, true).await?;
+                        continue;
+                    };
+                    // The pinned baseline may already cover buffered changes, including older datasets.
+                    if checkpoint.sequence <= baseline.sequence {
+                        continue;
+                    }
+                    if !baseline.identity.same_dataset(checkpoint.identity) {
+                        self.rebaseline(&stop, true).await?;
+                        continue;
+                    }
+                    let identity = checkpoint.identity;
+                    // Catalog transitions update the domain boundary without scanning orders.
+                    let mut removed = HashSet::new();
+                    for change in changes.iter() {
+                        if let Some(w::entity::Entity::ItemType(item)) =
+                            change.before.as_ref().and_then(|row| row.entity.as_ref())
+                        {
+                            if self.collections.remove(&item.id) {
+                                removed.insert(item.id.clone());
+                            }
+                        }
+                        if let Some(w::entity::Entity::ItemType(item)) =
+                            change.after.as_ref().and_then(|row| row.entity.as_ref())
+                        {
+                            if market_gifts_hub::is_gift(item) {
+                                self.collections.insert(item.id.clone());
+                            }
+                        }
+                    }
+                    // Project outside the history lock. No media or valuation in ingestion.
+                    let events: Vec<_> = changes
+                        .iter()
+                        .filter(|change| {
+                            let entity = change.after.as_ref().or(change.before.as_ref());
+                            match entity.and_then(|row| row.entity.as_ref()) {
+                                Some(w::entity::Entity::Order(order)) => {
+                                    order.book.as_ref().is_some_and(|book| {
+                                        self.collections.contains(&book.item_type_id)
+                                            || removed.contains(&book.item_type_id)
+                                    })
+                                }
+                                _ => false,
+                            }
+                        })
+                        .filter_map(|change| {
+                            project::activity(change, identity, observed_at, observed_at_ms)
+                        })
+                        .collect();
+                    if stop.is_cancelled() {
+                        return Ok(());
+                    }
+                    let mut history = self
+                        .handle
+                        .0
+                        .history
+                        .lock()
+                        .map_err(|_| FeedError::Stopped)?;
+                    let mut published = false;
+                    self.baseline = Some(checkpoint);
+                    for event in events {
+                        published |= history.append(event);
+                    }
+                    drop(history);
+                    if published {
+                        self.handle.0.changed.send_replace(true);
+                    }
+                }
+            }
+        }
+    }
+    async fn rebaseline(
+        &mut self,
+        stop: &CancellationToken,
+        discard_buffer: bool,
+    ) -> Result<(), FeedError> {
+        let retired = {
+            let mut history = self
+                .handle
+                .0
+                .history
+                .lock()
+                .map_err(|_| FeedError::Stopped)?;
+            self.handle.0.changed.send_replace(false);
+            history.reset()
+        };
+        drop(retired);
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        if discard_buffer {
+            self.changes = self.reader.entity_changes();
+        }
+        let baseline = if self.reader.status().ready {
+            let reader = self.reader.with_cancellation(stop.clone());
+            // Pin catalog data and the publication watermark together, without scanning orders.
+            let result = tokio::task::spawn_blocking(move || {
+                let reader = reader.snapshot()?;
+                Ok::<_, market_replica::SnapshotError>((
+                    reader.change_checkpoint()?,
+                    market_replica::catalog_read::entities(&reader, w::EntityKind::ItemType, None)?,
+                ))
+            })
+            .await
+            .map_err(|_| FeedError::Stopped)?;
+            if stop.is_cancelled() {
+                return Ok(());
+            }
+            Some(result.map_err(|error| {
+                tracing::error!(%error,"activity catalog baseline failed");
+                FeedError::Stopped
+            })?)
+        } else {
+            None
+        };
+        self.baseline = baseline.as_ref().map(|(identity, _)| *identity);
+        self.collections = baseline
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .filter_map(|entity| match entity {
+                w::entity::Entity::ItemType(item) if market_gifts_hub::is_gift(&item) => {
+                    Some(item.id)
+                }
+                _ => None,
+            })
+            .collect();
+        self.handle.0.changed.send_replace(true);
+        Ok(())
+    }
+}
+impl FeedHandle {
+    pub async fn query(&self, query: FeedQuery) -> Result<FeedPage, FeedError> {
+        self.read(&query, query.after).await
+    }
+    async fn ready(&self) -> Result<(), FeedError> {
+        if self.0.stopped.is_cancelled() {
+            return Err(FeedError::Stopped);
+        }
+        if *self.0.changed.borrow() {
+            return Ok(());
+        }
+        let mut ready = self.0.changed.subscribe();
+        loop {
+            if self.0.stopped.is_cancelled() {
+                return Err(FeedError::Stopped);
+            }
+            if *ready.borrow_and_update() {
+                return Ok(());
+            }
+            tokio::select! {biased;
+                _=self.0.stopped.cancelled()=>return Err(FeedError::Stopped),
+                result=ready.changed()=>result.map_err(|_|FeedError::Stopped)?,
+            }
+        }
+    }
+    async fn read(
+        &self,
+        query: &FeedQuery,
+        after: Option<FeedCursor>,
+    ) -> Result<FeedPage, FeedError> {
+        query.validate()?;
+        self.ready().await?;
+        if self.0.stopped.is_cancelled() {
+            return Err(FeedError::Stopped);
+        }
+        let page = self
+            .0
+            .history
+            .lock()
+            .map_err(|_| FeedError::Stopped)?
+            .query_after(query, after)?;
+        if query.include_valuation {
+            // A cold estimate never blocks ingestion. Cancelled callers release admission.
+            tokio::select! {biased;
+                _=self.0.stopped.cancelled()=>return Err(FeedError::Stopped),
+                _=tokio::time::timeout(Duration::from_secs(2),self.enrich(&page.events))=>{},
+            }
+        }
+        if self.0.stopped.is_cancelled() {
+            return Err(FeedError::Stopped);
+        }
+        // Reject resets/evictions observed while enrichment was running.
+        self.0
+            .history
+            .lock()
+            .map_err(|_| FeedError::Stopped)?
+            .validate_current(page.cursor)?;
+        Ok(page)
+    }
+    pub async fn watch(&self, query: FeedQuery) -> Result<FeedWatch, FeedError> {
+        if self.0.stopped.is_cancelled() {
+            return Err(FeedError::Stopped);
+        }
+        query.validate()?;
+        if query.before.is_some() {
+            return Err(FeedError::Invalid(
+                "Watch supports forward resume, not before",
+            ));
+        }
+        let permit = self
+            .0
+            .watches
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FeedError::Capacity)?;
+        // Subscribe before the first read so changes during query/enrichment remain observable.
+        let changed = self.0.changed.subscribe();
+        let current = self.read(&query, query.after).await?;
+        Ok(FeedWatch {
+            handle: self.clone(),
+            query,
+            current,
+            changed,
+            _permit: permit,
+        })
+    }
+}
+pub struct FeedWatch {
+    handle: FeedHandle,
+    query: FeedQuery,
+    current: FeedPage,
+    changed: watch::Receiver<bool>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl FeedWatch {
+    pub fn current(&self) -> &FeedPage {
+        &self.current
+    }
+    async fn coalesce(&self) -> Result<(), FeedError> {
+        tokio::select! {biased;
+            _=self.handle.0.stopped.cancelled()=>Err(FeedError::Stopped),
+            _=tokio::time::sleep(Duration::from_millis(100))=>Ok(()),
+        }
+    }
+    pub async fn changed(&mut self) -> Result<&FeedPage, FeedError> {
+        // Bound empty checkpoint traffic as well as event bursts; drain paged backlog immediately.
+        if !self.current.more {
+            self.coalesce().await?;
+        }
+        loop {
+            // Read before waiting and acknowledge before reading: setup/cancellation cannot lose events.
+            self.changed.borrow_and_update();
+            let page = self
+                .handle
+                .read(&self.query, Some(self.current.cursor))
+                .await?;
+            let emit = page.cursor != self.current.cursor || !page.events.is_empty();
+            if emit {
+                self.current = page;
+                return Ok(&self.current);
+            }
+            tokio::select! {biased;
+                _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),
+                result=self.changed.changed()=>result.map_err(|_|FeedError::Stopped)?,
+            }
+            // Coalesce progress checkpoints and bursts; cancellation keeps the next read pending
+            // because every invocation reads before acknowledging another notification.
+            self.coalesce().await?;
+        }
+    }
+}
+#[cfg(test)]
+mod tests;

@@ -231,3 +231,26 @@ test("portfolio launches merge direct sort and currency overrides once without c
   assert.equal(query.get("currency"), "XTR");
   assert(!result.href.includes("tgWebApp"));
 });
+test("feed routes preserve filters without consuming Mini App portfolio launches", () => {
+  assert.deepEqual(pathRoute("/feed/"), { page: "feed" });
+  assert.equal(pagePath("feed"), "/feed");
+  const result = initialLocation(
+    context("portfolio_123"),
+    new URL(
+      "https://market.test/feed?f=c%3Dgift&currency=XTR&events=listed,sold&venue=tonnel&tgWebAppData=secret",
+    ),
+    null,
+  );
+  assert.equal(result.route.page, "feed");
+  const params = new URL(result.href, "https://market.test").searchParams;
+  assert.equal(params.get("f"), "c=gift");
+  assert.equal(params.get("events"), "listed,sold");
+  assert.equal(params.get("venue"), "tonnel");
+  assert.equal(params.has("tgWebAppData"), false);
+  assert.equal(
+    initialLocation(context(""), new URL("https://market.test/"), {
+      giftsMarket: { page: "market", index: 1, returnTo: "feed" },
+    }).route.returnTo,
+    "feed",
+  );
+});

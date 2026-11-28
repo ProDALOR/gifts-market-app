@@ -1,4 +1,6 @@
 //! Protocol-native, disposable read replica. No hub implementation dependencies.
+mod entity_changes;
+pub use entity_changes::{ChangeCheckpoint, EntityChange, EntityChanges};
 mod book_index;
 pub use book_index::OrderBookSnapshot;
 mod limits;
@@ -71,6 +73,7 @@ pub struct ReadResult {
 }
 #[derive(Clone)]
 struct ReplicaView {
+    change_sequence: u64,
     revisions: revisions::Revisions,
     state: State,
     history: Snapshot,
@@ -87,6 +90,7 @@ struct ReadState {
     changed: watch::Sender<u64>,
     views: Mutex<BTreeMap<String, RetainedView>>,
     history: Arc<snapshot_history::History>,
+    entity_changes: Arc<entity_changes::ChangeStream>,
 }
 #[derive(Default)]
 enum PublicationState {
@@ -97,6 +101,7 @@ enum PublicationState {
         view: Arc<ReplicaView>,
         data_changed: bool,
         directory_sync: Option<std::fs::File>,
+        changes: Option<EntityChanges>,
     },
 }
 /// Read-only access to immutable views published by synchronization.
@@ -173,6 +178,7 @@ impl ReplicaWriter {
                 "replica revision indexes restored"
             );
             Some(Arc::new(ReplicaView {
+                change_sequence: 0,
                 revisions,
                 state,
                 history,
@@ -199,6 +205,7 @@ impl ReplicaWriter {
                 changed,
                 views: Mutex::default(),
                 history: Default::default(),
+                entity_changes: Default::default(),
             }),
             tokio_util::sync::CancellationToken::new(),
         );
@@ -270,6 +277,7 @@ impl ReplicaReader {
                 changed,
                 views: Mutex::default(),
                 history: self.0.history.clone(),
+                entity_changes: self.0.entity_changes.clone(),
             }),
             self.1.clone(),
         )
@@ -283,7 +291,7 @@ impl ReplicaReader {
         status.updated_at = view.updated_at;
         status
     }
-    /// Monotonic publication sequence within this replica reader's lifetime.
+    /// Monotonic data generation within this replica reader's lifetime.
     /// A pinned reader retains its sequence across updates and dataset replacement.
     pub fn generation(&self) -> Result<u64, Status> {
         Ok(self.view()?.revisions.sequence)
@@ -394,9 +402,11 @@ impl ReplicaWriter {
         std::fs::rename(self.path.with_file_name("building.redb"), &self.path)
             .map_err(storage::failure)?;
         let rename_time = renaming.elapsed();
+        let checkpoint = view.change_checkpoint();
         self.publication = PublicationState::Prepared {
             view,
             data_changed: true,
+            changes: Some(EntityChanges::Reset { checkpoint }),
             directory_sync: Some(directory),
         };
         tracing::info!(
@@ -450,8 +460,15 @@ impl ReplicaWriter {
         checkpoint: storage::Checkpoint,
     ) -> Arc<ReplicaView> {
         self.reader.expire();
-        let revisions = revisions::Revisions::replaced(self.reader.view().ok().as_deref(), &state);
+        let previous = self.reader.view().ok();
+        let revisions = revisions::Revisions::replaced(previous.as_deref(), &state);
         Arc::new(ReplicaView {
+            change_sequence: previous.map_or(0, |previous| {
+                previous
+                    .change_sequence
+                    .checked_add(1)
+                    .expect("change sequence exhausted")
+            }),
             revisions,
             state,
             history,
@@ -488,7 +505,15 @@ impl ReplicaWriter {
         }
         let changes = || batches.iter().flat_map(|batch| &batch.changes);
         let mut state = previous.state.clone();
-        state.apply(changes())?;
+        let mut transitions = (self.reader.0.entity_changes.0.receiver_count() > 0)
+            .then(entity_changes::Changes::default);
+        if let Some(transitions) = &mut transitions {
+            for change in changes() {
+                transitions.apply(&mut state, change)?;
+            }
+        } else {
+            state.apply(changes())?;
+        }
         if self.persistence.is_none() {
             self.persistence = Some(persistence::Persistence::new(self.store.clone())?);
         }
@@ -504,6 +529,10 @@ impl ReplicaWriter {
                 .updated(&previous.state, &state, changes(), history_changed)?;
         let data_changed = revisions.sequence != previous.revisions.sequence;
         let view = Arc::new(ReplicaView {
+            change_sequence: previous
+                .change_sequence
+                .checked_add(1)
+                .ok_or_else(|| Status::out_of_range("change sequence exhausted"))?,
             revisions,
             state,
             history,
@@ -514,7 +543,8 @@ impl ReplicaWriter {
             .as_mut()
             .expect("persistence")
             .submit(batches.into_owned())?;
-        self.publish(view, SyncState::Live, data_changed)
+        let transitions = transitions.and_then(|changes| changes.finish(view.change_checkpoint()));
+        self.publish_changes(view, SyncState::Live, data_changed, transitions)
     }
     fn storage_completed(&mut self, completed: persistence::Completed) -> Result<(), Status> {
         let base = match &completed.snapshot {
@@ -580,10 +610,23 @@ impl ReplicaWriter {
     ) -> Result<(), Status> {
         // Arc retention does not copy state. Retry this exact view and its scoped
         // revisions if publication fails, instead of rebuilding the dataset.
+        let changes = Some(EntityChanges::Reset {
+            checkpoint: view.change_checkpoint(),
+        });
+        self.publish_changes(view, availability, data_changed, changes)
+    }
+    fn publish_changes(
+        &mut self,
+        view: Arc<ReplicaView>,
+        availability: SyncState,
+        data_changed: bool,
+        changes: Option<EntityChanges>,
+    ) -> Result<(), Status> {
         self.publication = PublicationState::Prepared {
             view,
             data_changed,
             directory_sync: None,
+            changes,
         };
         self.publish_prepared(availability)
     }
@@ -592,6 +635,7 @@ impl ReplicaWriter {
             view,
             data_changed,
             directory_sync,
+            changes,
         } = &mut self.publication
         else {
             return Err(Status::failed_precondition("no prepared publication"));
@@ -620,6 +664,7 @@ impl ReplicaWriter {
             let old_store = std::mem::replace(&mut self.store, view.history._store.clone());
             (published.replace(view), old_store)
         };
+        let changes = changes.take();
         let status = SyncStatus {
             ready: true,
             state: availability,
@@ -636,6 +681,10 @@ impl ReplicaWriter {
         });
         if data_changed || availability_changed {
             self.notify_changed();
+        }
+        if let Some(changes) = changes {
+            // A failed publication retains this exact batch. Successful retries emit once.
+            let _ = self.reader.0.entity_changes.0.send(changes);
         }
         self.publication = PublicationState::Current;
         let switch_time = switching.elapsed();

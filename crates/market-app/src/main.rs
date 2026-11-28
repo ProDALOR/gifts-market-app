@@ -134,7 +134,8 @@ async fn serve(args: Cli, stop: tokio_util::sync::CancellationToken) -> anyhow::
             ),
         )
         .await?
-        .with_media(media);
+        .with_media(media)
+        .with_feed(runtime.feed());
         #[cfg(feature = "bot")]
         let api = if let Some(portfolio) = runtime.portfolio() {
             api.with_portfolio(portfolio)

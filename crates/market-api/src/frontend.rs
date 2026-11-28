@@ -71,6 +71,8 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     .service(
         web::resource([
             "/",
+            "/feed",
+            "/feed/",
             "/portfolio",
             "/portfolio/{user_id}",
             "/profile",
@@ -121,6 +123,11 @@ mod tests {
                 .configure(configure),
         )
         .await;
+        for path in ["/feed", "/feed/"] {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
         let index = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
         assert_eq!(index.status(), StatusCode::OK);
         assert_eq!(

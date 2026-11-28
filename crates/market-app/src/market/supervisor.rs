@@ -11,6 +11,7 @@ pub(crate) enum TaskKind {
     Valuation(&'static str),
     Replication,
     SnapshotHistory,
+    Feed,
     Diagnostics,
     #[cfg(feature = "bot")]
     Bot,

@@ -134,6 +134,7 @@ pub(crate) fn configure_with_limit(cfg: &mut web::ServiceConfig, json_bytes: usi
         "/valuations/strategies/{strategy}/documentation",
         web::get().to(crate::valuation::documentation),
     )
+    .route("/feed/query", web::post().to(crate::feed::query))
     .route("/portfolios/query", web::post().to(crate::portfolio::read))
     .route(
         "/portfolios/{user_id}",

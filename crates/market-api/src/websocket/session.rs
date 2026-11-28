@@ -243,6 +243,7 @@ fn schedule(
     start: &Start,
 ) -> Result<(), queue::QueueError> {
     let (id, query) = match command {
+        Command::WatchFeed { id, params } => (id, Some(operations::Operation::Feed(params))),
         Command::WatchPortfolio { id, params } => {
             (id, Some(operations::Operation::Portfolio(params)))
         }

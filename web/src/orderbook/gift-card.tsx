@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { memo } from "react";
 import type { Order, GiftMedia } from "../market";
 import type { CatalogOption } from "../orderbook";
@@ -18,7 +19,15 @@ export const GiftCard = memo(function GiftCard({
   open,
   position,
   total,
+  caption,
+  identityDetail,
+  className,
+  description,
 }: {
+  description?: string;
+  caption?: ReactNode;
+  identityDetail?: ReactNode;
+  className?: string;
   position?: number;
   total?: number;
   order: Order;
@@ -52,10 +61,13 @@ export const GiftCard = memo(function GiftCard({
           : undefined
       }
       identity={identity}
+      caption={caption}
+      className={className}
       identityDetail={
-        order.kind === "executed" && order.executed_at ? (
+        identityDetail ??
+        (order.kind === "executed" && order.executed_at ? (
           <ExecutionAge at={order.executed_at} />
-        ) : undefined
+        ) : undefined)
       }
       meta={
         <span className="venue-icon" title={venueName}>
@@ -77,6 +89,7 @@ export const GiftCard = memo(function GiftCard({
               : undefined
           }
           aria-label={`View ${order.kind === "bid" ? "bid for " : ""}${collectionName}${number ? ` #${number}` : ""} on ${venueName}${activity ? (activity.state === "removed" ? ", left refreshed results" : ", new") : ""}`}
+          aria-description={description}
           data-order-id={order.id}
           data-venue-id={order.book.venue_id}
           onClick={() => open(order)}

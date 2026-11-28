@@ -5,6 +5,7 @@ mod config;
 mod connections;
 mod encoding;
 pub mod error;
+mod feed;
 mod frontend;
 mod http;
 mod market;

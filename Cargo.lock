@@ -2081,6 +2081,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "market-actors",
+ "market-feed",
  "market-gifts",
  "market-hub-client",
  "market-hub-protocol",
@@ -2117,6 +2118,7 @@ dependencies = [
  "jiff",
  "market-actors",
  "market-api",
+ "market-feed",
  "market-hub-client",
  "market-hub-protocol",
  "market-invocations",
@@ -2138,6 +2140,29 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "market-feed"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "jiff",
+ "market-actors",
+ "market-gifts",
+ "market-gifts-hub",
+ "market-hub-protocol",
+ "market-replica",
+ "market-valuation",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "utoipa",
+ "uuid",
 ]
 
 [[package]]

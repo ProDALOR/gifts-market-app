@@ -1,0 +1,29 @@
+[package]
+name = "market-feed"
+version.workspace = true
+edition.workspace = true
+[features]
+default = []
+schema = ["dep:utoipa", "market-gifts/schema", "market-valuation/schema"]
+[dependencies]
+market-replica.workspace = true
+market-gifts.workspace = true
+market-gifts-hub.workspace = true
+market-hub-protocol.workspace = true
+market-valuation.workspace = true
+serde.workspace = true
+base64.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+jiff.workspace = true
+rust_decimal.workspace = true
+tracing.workspace = true
+utoipa = { workspace = true, optional = true }
+[dev-dependencies]
+tempfile = "3"
+serde_json.workspace = true
+market-actors.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+[lints]
+workspace = true

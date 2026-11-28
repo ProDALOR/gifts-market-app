@@ -39,6 +39,36 @@ impl ValuationHandle {
         &self,
         query: ValuationBatchQuery,
     ) -> Result<Arc<ValuationBatchReport>, ValuationError> {
+        Ok(self.batch_observed(query, None).await?.0)
+    }
+    /// Internal event enrichment: the delayed cutoff is relative to event observation, not queue time.
+    /// Only gift_floor is accepted, so all returned estimates use the same delayed reference.
+    pub async fn gift_batch_at(
+        &self,
+        query: ValuationBatchQuery,
+        identity: market_replica::SnapshotIdentity,
+        at: tokio::time::Instant,
+    ) -> Result<(Arc<ValuationBatchReport>, jiff::Timestamp), ValuationError> {
+        if query.queries.iter().any(|query| {
+            !matches!(query.target, ValuationTarget::GiftAttributes(_))
+                || query.strategies.len() != 1
+                || query.strategies[0].as_str() != GiftFloor::ID
+        }) {
+            return Err(ValuationError::invalid(
+                "Event estimates require gift attributes and gift_floor",
+            ));
+        }
+        let (report, observed_at) = self.batch_observed(query, Some((identity, at))).await?;
+        Ok((
+            report,
+            observed_at.ok_or_else(|| ValuationError::invalid("No event valuation inputs"))?,
+        ))
+    }
+    async fn batch_observed(
+        &self,
+        query: ValuationBatchQuery,
+        observation: Option<(market_replica::SnapshotIdentity, tokio::time::Instant)>,
+    ) -> Result<(Arc<ValuationBatchReport>, Option<jiff::Timestamp>), ValuationError> {
         query.validate()?;
         let _permit = self
             .batch_slots
@@ -72,14 +102,17 @@ impl ValuationHandle {
                 );
             }
             if unique.is_empty() {
-                return Ok(Arc::new(ValuationBatchReport {
-                    results: positions
-                        .into_iter()
-                        .map(|item| ValuationBatchItem::Error {
-                            error: item.expect_err("no valid batch queries"),
-                        })
-                        .collect(),
-                }));
+                return Ok((
+                    Arc::new(ValuationBatchReport {
+                        results: positions
+                            .into_iter()
+                            .map(|item| ValuationBatchItem::Error {
+                                error: item.expect_err("no valid batch queries"),
+                            })
+                            .collect(),
+                    }),
+                    None,
+                ));
             }
             let mut prepared = Vec::with_capacity(unique.len());
             let mut pending = unique.into_iter();
@@ -96,16 +129,26 @@ impl ValuationHandle {
             }
             source
                 .prepare(move |snapshot| -> Result<_, ValuationError> {
+                    let snapshot = match observation {
+                        Some((identity, at)) => snapshot.at_observation(identity, at)?,
+                        None => snapshot,
+                    };
+                    let mut session = crate::market::ValuationSession::new(&snapshot, &books);
+                    let input_snapshot = if observation.is_some() {
+                        session.selected(GiftFloor::SNAPSHOT)?
+                    } else {
+                        &snapshot
+                    };
+                    let observed_at = observation.map(|_| input_snapshot.observed_at());
                     let mut inputs = Vec::with_capacity(prepared.len());
                     for item in prepared {
                         snapshot.check_cancelled()?;
                         inputs.push(item.and_then(|(query, failure)| {
-                            crate::market::BatchInput::resolve(&snapshot, query, failure)
+                            crate::market::BatchInput::resolve(input_snapshot, query, failure)
                                 .map_err(Into::into)
                         }));
                     }
                     let evaluated_at = jiff::Timestamp::now();
-                    let mut session = crate::market::ValuationSession::new(&snapshot, &books);
                     let results = crate::market::evaluate_batch(
                         &mut session,
                         inputs,
@@ -138,7 +181,7 @@ impl ValuationHandle {
                             Err(error) => ValuationBatchItem::Error { error },
                         })
                         .collect();
-                    Ok(Arc::new(ValuationBatchReport { results }))
+                    Ok((Arc::new(ValuationBatchReport { results }), observed_at))
                 })
                 .await?
         };

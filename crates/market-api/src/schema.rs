@@ -4,6 +4,7 @@ use utoipa::OpenApi;
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        crate::feed::query,
         crate::portfolio::query,
         crate::portfolio::read,
         crate::portfolio::refresh,
@@ -19,6 +20,7 @@ use utoipa::OpenApi;
         crate::websocket::connect
     ),
     tags(
+        (name="Feed",description="Bounded observed activity with delayed event-time gift estimates and resumable live subscriptions."),
         (name="Catalog",description="Discover gift collections and their traits."),
         (name="Orders",description="Asks, bids and confirmed executions with exact prices and stable pagination."),
         (name="Portfolios",description="Visible Telegram inventories, cached gift estimates and explicit refresh progress. Requires the bot to know the requested peer."),

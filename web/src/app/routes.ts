@@ -2,7 +2,7 @@ import { selectionAt, selectionHref } from "../market-selection.ts";
 import { mergeTargetParams } from "../targets.ts";
 import { cleanSelection, launchTarget } from "../telegram.ts";
 import type { TelegramContext } from "../telegram.ts";
-export type Page = "market" | "portfolio" | "profile";
+export type Page = "market" | "feed" | "portfolio" | "profile";
 export type Route = {
   page: Page;
   user?: number;
@@ -10,10 +10,14 @@ export type Route = {
   returnTo?: Page;
 };
 export const returnPage = (value: unknown): Page | undefined =>
-  value === "market" || value === "portfolio" || value === "profile"
+  value === "market" ||
+  value === "feed" ||
+  value === "portfolio" ||
+  value === "profile"
     ? value
     : undefined;
 export function pagePath(page: Page, user?: number) {
+  if (page === "feed") return "/feed";
   if (page === "portfolio") return `/portfolio${user ? `/${user}` : ""}`;
   return page === "profile" ? "/profile" : "/";
 }
@@ -24,6 +28,7 @@ export const portfolioUser = (value: unknown) => {
   return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 };
 export function pathRoute(path: string): Omit<Route, "index"> {
+  if (/^\/feed\/?$/.test(path)) return { page: "feed" };
   if (/^\/profile\/?$/.test(path)) return { page: "profile" };
   const match = /^\/portfolio(?:\/(\d+))?\/?$/.exec(path);
   return match
@@ -58,7 +63,18 @@ export function initialLocation(
     route.page === "market"
       ? cleanSelection(restored)
       : new URLSearchParams(restored);
-  if (route.page === "portfolio") {
+  if (route.page === "feed") {
+    const allowed = new Set([
+      "currency",
+      "f",
+      "collection",
+      "filters",
+      "venue",
+      "events",
+    ]);
+    for (const key of [...params.keys()])
+      if (!allowed.has(key)) params.delete(key);
+  } else if (route.page === "portfolio") {
     const allowed = new Set(["currency", "f", "collection", "filters", "sort"]);
     for (const key of [...params.keys()])
       if (!allowed.has(key)) params.delete(key);

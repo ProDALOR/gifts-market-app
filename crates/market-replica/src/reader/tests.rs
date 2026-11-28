@@ -4,6 +4,7 @@ use w::entity::Entity as E;
 
 fn view(state: State, writer: &ReplicaWriter) -> ReplicaView {
     ReplicaView {
+        change_sequence: 0,
         revisions: crate::revisions::Revisions::replaced(None, &state),
         state,
         history: writer.store.snapshot().unwrap(),

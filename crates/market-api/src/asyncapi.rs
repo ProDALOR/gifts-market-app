@@ -104,6 +104,13 @@ fn references(value: &Value, pending: &mut Vec<String>) {
 }
 fn summary(name: &str) -> &'static str {
     match name {
+        "feed.watch" => {
+            "Read recent activity or resume a cursor, then stream subsequent events. Gaps require restarting."
+        }
+        "feed.snapshot" => "Initial chronological activity page with a forward resume cursor.",
+        "feed.events" => {
+            "Subsequent chronological events; apply each page atomically and retain its cursor."
+        }
         "request" => "Run one typed API request. One result or error completes the operation.",
         "command_error" => {
             "Rejected command; active operations continue unchanged. ID is empty when the command has no valid identity."
@@ -147,6 +154,13 @@ fn summary(name: &str) -> &'static str {
 }
 fn examples(name: &str) -> serde_json::Result<Vec<Value>> {
     let value = match name {
+        "feed.watch" => serde_json::to_value(Command::WatchFeed {
+            id: "activity".into(),
+            params: Default::default(),
+        })?,
+        "feed.snapshot" | "feed.events" => {
+            json!({"type":name,"id":"activity","data":{"events":[],"cursor":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","more":false}})
+        }
         "request" => serde_json::to_value(Command::Request(ApiRequest::Valuation {
             id: "request-1".into(),
             params: Box::new(serde_json::from_value(
@@ -257,6 +271,11 @@ fn examples(name: &str) -> serde_json::Result<Vec<Value>> {
             ]}))?),
         });
         examples.push(json!({"name":"valuation-batch","payload":serde_json::to_value(batch)?}));
+        let feed = Command::Request(ApiRequest::Feed {
+            id: "activity.read".into(),
+            params: Default::default(),
+        });
+        examples.push(json!({"name":"feed-query","payload":serde_json::to_value(feed)?}));
     }
     if name == "orders.watch" {
         let bid = Command::WatchOrders {
@@ -305,6 +324,7 @@ mod tests {
             crate::catalog::revision("collection")
         );
         for command in [
+            "feed.watch",
             "catalog.watch",
             "orders.watch",
             "portfolio.watch",
@@ -330,14 +350,14 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            6
+            7
         );
         assert_eq!(
             spec["operations"]["sendUpdates"]["messages"]
                 .as_array()
                 .unwrap()
                 .len(),
-            10
+            12
         );
     }
 }

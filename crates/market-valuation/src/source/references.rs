@@ -28,10 +28,24 @@ impl ReferenceCache {
         if policy == SnapshotPolicy::Live {
             return Ok(root.clone());
         }
+        if let ReferenceTime::Event(at) = root.reference {
+            // Event cutoffs are immutable: never seed or reuse the rolling current reference.
+            let read = root
+                .reader
+                .snapshot_for_at(policy, at)
+                .map_err(history_error)?;
+            return selected(
+                root,
+                read,
+                policy,
+                Instant::now() + crate::floors::REFRESH_INTERVAL,
+            );
+        }
         let identity = root.identity()?;
         let cutoff = match policy {
             SnapshotPolicy::Delayed { seconds } => root
                 .reference
+                .at()
                 .checked_sub(std::time::Duration::from_secs(seconds.into())),
             SnapshotPolicy::Live => unreachable!(),
         };
@@ -50,7 +64,7 @@ impl ReferenceCache {
             entry.used = used;
             *entry
         });
-        let mut reference = cached.map_or(root.reference, |entry| entry.reference);
+        let mut reference = cached.map_or(root.reference.at(), |entry| entry.reference);
         let mut read = root.reader.snapshot_for_at(policy, reference);
         if let Some(previous) = cached {
             let lost = match &read {
@@ -66,7 +80,7 @@ impl ReferenceCache {
                 // Rebase once to an eligible delayed frame instead of retrying a lost one.
                 cache.1.remove(&policy);
                 cached = None;
-                reference = root.reference;
+                reference = root.reference.at();
                 read = root.reader.snapshot_for_at(policy, reference);
             }
         }
@@ -104,20 +118,29 @@ impl ReferenceCache {
             );
         }
         drop(cache);
-        Ok(ValuationSnapshot {
-            reader: read.reader,
-            cancelled: root.cancelled.clone(),
-            aliases: Default::default(),
-            policy,
-            observed_at: jiff::Timestamp::from_millisecond(read.observed_at_ms)
-                .map_err(|error| Status::data_loss(error.to_string()))?,
-            observed: read.observed_at,
-            reference: root.reference,
-            refresh_after,
-            references: root.references.clone(),
-        })
+        selected(root, read, policy, refresh_after)
     }
 }
+fn selected(
+    root: &ValuationSnapshot,
+    read: market_replica::SnapshotRead,
+    policy: SnapshotPolicy,
+    refresh_after: Instant,
+) -> std::result::Result<ValuationSnapshot, crate::ValuationError> {
+    Ok(ValuationSnapshot {
+        reader: read.reader,
+        cancelled: root.cancelled.clone(),
+        aliases: Default::default(),
+        policy,
+        observed_at: jiff::Timestamp::from_millisecond(read.observed_at_ms)
+            .map_err(|error| Status::data_loss(error.to_string()))?,
+        observed: read.observed_at,
+        reference: root.reference,
+        refresh_after,
+        references: root.references.clone(),
+    })
+}
+
 fn history_error(error: SnapshotError) -> crate::ValuationError {
     match error {
         SnapshotError::Read(error) => error.into(),

@@ -24,6 +24,11 @@ use utoipa::ToSchema;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    #[serde(rename = "feed.watch")]
+    WatchFeed {
+        id: OperationId,
+        params: market_feed::FeedQuery,
+    },
     #[serde(rename = "portfolio.watch")]
     WatchPortfolio {
         id: OperationId,
@@ -53,6 +58,11 @@ pub enum Command {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "method", deny_unknown_fields)]
 pub enum ApiRequest {
+    #[serde(rename = "feed.query")]
+    Feed {
+        id: OperationId,
+        params: market_feed::FeedQuery,
+    },
     #[serde(rename = "portfolio.query")]
     PortfolioQuery {
         id: OperationId,
@@ -82,7 +92,8 @@ pub enum ApiRequest {
 impl ApiRequest {
     pub(crate) fn id(&self) -> &OperationId {
         match self {
-            Self::Orders { id, .. }
+            Self::Feed { id, .. }
+            | Self::Orders { id, .. }
             | Self::Valuation { id, .. }
             | Self::ValuationBatch { id, .. }
             | Self::PortfolioQuery { id, .. }
@@ -93,6 +104,16 @@ impl ApiRequest {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame<'a> {
+    #[serde(rename = "feed.snapshot")]
+    FeedSnapshot {
+        id: &'a OperationId,
+        data: crate::feed::FeedResponse<'a>,
+    },
+    #[serde(rename = "feed.events")]
+    FeedEvents {
+        id: &'a OperationId,
+        data: crate::feed::FeedResponse<'a>,
+    },
     #[serde(rename = "portfolio.snapshot")]
     PortfolioSnapshot {
         id: &'a OperationId,
@@ -152,6 +173,11 @@ pub enum ServerFrame<'a> {
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "method")]
 pub enum ApiResult<'a> {
+    #[serde(rename = "feed.query")]
+    Feed {
+        id: &'a OperationId,
+        data: crate::feed::FeedResponse<'a>,
+    },
     #[serde(rename = "portfolio.query")]
     PortfolioQuery {
         id: &'a OperationId,

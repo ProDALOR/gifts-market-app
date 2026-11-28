@@ -63,6 +63,7 @@ export function NavigationProvider({
   const memory = useRef<Memory>(new Map()).current;
   const urls = useRef<Record<Page, string>>({
     market: "/",
+    feed: "/feed",
     portfolio: "/portfolio",
     profile: "/profile",
   });
@@ -492,14 +493,20 @@ export function AppNavigation({ page }: { page: Page }) {
       className={`app-navigation${keyboard ? " keyboard-open" : ""}`}
       aria-label="App navigation"
     >
-      {(["market", "portfolio"] as const).map((item) => (
+      {(["market", "feed", "portfolio"] as const).map((item) => (
         <AppLink
           page={item}
           key={item}
           aria-current={page === item ? "page" : undefined}
         >
-          <SharedIcon name={item === "market" ? "market" : "portfolio"} />
-          <span>{item === "market" ? "Market" : "Portfolio"}</span>
+          <SharedIcon name={item === "feed" ? "history" : item} />
+          <span>
+            {item === "market"
+              ? "Market"
+              : item === "feed"
+                ? "Feed"
+                : "Portfolio"}
+          </span>
         </AppLink>
       ))}
     </nav>

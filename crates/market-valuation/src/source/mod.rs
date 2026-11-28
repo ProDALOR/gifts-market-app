@@ -22,6 +22,18 @@ pub struct ValuationSource {
     executor: ReadExecutor,
     references: Arc<references::ReferenceCache>,
 }
+#[derive(Clone, Copy)]
+enum ReferenceTime {
+    Current(tokio::time::Instant),
+    Event(tokio::time::Instant),
+}
+impl ReferenceTime {
+    fn at(self) -> tokio::time::Instant {
+        match self {
+            Self::Current(at) | Self::Event(at) => at,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct ValuationSnapshot {
     reader: ReplicaReader,
@@ -31,7 +43,7 @@ pub struct ValuationSnapshot {
     observed_at: jiff::Timestamp,
     observed: tokio::time::Instant,
     references: Arc<references::ReferenceCache>,
-    reference: tokio::time::Instant,
+    reference: ReferenceTime,
     pub(crate) refresh_after: tokio::time::Instant,
 }
 impl ValuationSource {
@@ -79,7 +91,7 @@ impl ValuationSnapshot {
             observed_at: jiff::Timestamp::now(),
             observed: reference,
             references,
-            reference,
+            reference: ReferenceTime::Current(reference),
             refresh_after: reference + crate::floors::REFRESH_INTERVAL,
         }
     }
@@ -90,6 +102,22 @@ impl ValuationSnapshot {
     /// Cache ordering uses monotonic capture time, independent of wall-clock corrections.
     pub(crate) fn observed(&self) -> tokio::time::Instant {
         self.observed
+    }
+    pub(crate) fn at_observation(
+        mut self,
+        identity: market_replica::SnapshotIdentity,
+        at: tokio::time::Instant,
+    ) -> std::result::Result<Self, crate::ValuationError> {
+        if !identity.not_newer_than(self.identity()?) || at > self.reference.at() {
+            return Err(crate::ValuationError::not_enough_data(
+                "The event's market observation is no longer available",
+            ));
+        }
+        self.reference = ReferenceTime::Event(at);
+        Ok(self)
+    }
+    pub(crate) fn fixed_reference(&self) -> bool {
+        matches!(self.reference, ReferenceTime::Event(_))
     }
     pub(crate) fn policy(&self) -> market_replica::SnapshotPolicy {
         self.policy

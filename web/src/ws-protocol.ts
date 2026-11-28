@@ -6,7 +6,11 @@ export type SubscriptionCommand = Extract<
   components["schemas"]["Command"],
   {
     type:
-      "orders.watch" | "catalog.watch" | "valuation.watch" | "portfolio.watch";
+      | "orders.watch"
+      | "catalog.watch"
+      | "valuation.watch"
+      | "portfolio.watch"
+      | "feed.watch";
   }
 >;
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -317,6 +321,47 @@ function portfolio(d: unknown) {
   );
 }
 
+const feedCursor = (value: unknown) =>
+  text(value) && /^[A-Za-z0-9_-]{32}$/.test(value);
+function activityPage(value: unknown) {
+  return (
+    record(value) &&
+    feedCursor(value.cursor) &&
+    typeof value.more === "boolean" &&
+    Array.isArray(value.events) &&
+    value.events.length <= 100 &&
+    value.events.every(
+      (event) =>
+        record(event) &&
+        feedCursor(event.id) &&
+        oneOf(event.kind, [
+          "listed",
+          "repriced",
+          "updated",
+          "removed",
+          "sold",
+          "bid_placed",
+          "bid_changed",
+          "bid_removed",
+        ]) &&
+        text(event.observed_at) &&
+        Number.isFinite(Date.parse(event.observed_at)) &&
+        order(event.order) &&
+        (event.previous_price == null || money(event.previous_price)) &&
+        (event.valuation == null ||
+          (record(event.valuation) &&
+            (event.valuation.status === "value"
+              ? money(event.valuation.estimate) &&
+                text(event.valuation.observed_at) &&
+                text(event.valuation.discount_percent) &&
+                /^-?\d+(?:\.\d+)?$/.test(event.valuation.discount_percent)
+              : event.valuation.status === "unavailable" &&
+                text(event.valuation.code)))),
+    ) &&
+    new Set(value.events.map((event) => event.id)).size === value.events.length
+  );
+}
+
 export function parseFrame(raw: unknown): LiveFrame {
   if (!text(raw) || raw.length > 8 * 1024 * 1024)
     throw new Error("Invalid WebSocket message");
@@ -381,6 +426,10 @@ export function parseFrame(raw: unknown): LiveFrame {
         record(value.versions.collections) &&
         Object.values(value.versions.collections).every(nullableText);
       break;
+    case "feed.snapshot":
+    case "feed.events":
+      valid = activityPage(value.data);
+      break;
     case "portfolio.snapshot":
       valid = portfolio(value.data);
       break;
@@ -397,29 +446,31 @@ export function parseFrame(raw: unknown): LiveFrame {
     case "result": {
       const d = value.data;
       valid =
-        value.method === "portfolio.query"
-          ? portfolioPage(d)
-          : value.method === "portfolio.refresh"
-            ? portfolio(d)
-            : value.method === "orders.query"
-              ? readResult(value)
-              : value.method === "valuation.batch"
-                ? record(d) &&
-                  Array.isArray(d.results) &&
-                  d.results.length > 0 &&
-                  d.results.length <= 100 &&
-                  d.results.every(
-                    (item) =>
-                      record(item) &&
-                      (item.data != null
-                        ? valuationReport(item.data) && item.error == null
-                        : record(item.error) &&
-                          text(item.error.code) &&
-                          text(item.error.message)),
-                  )
-                : value.method === "valuation.query"
-                  ? valuationReport(d)
-                  : false;
+        value.method === "feed.query"
+          ? activityPage(d)
+          : value.method === "portfolio.query"
+            ? portfolioPage(d)
+            : value.method === "portfolio.refresh"
+              ? portfolio(d)
+              : value.method === "orders.query"
+                ? readResult(value)
+                : value.method === "valuation.batch"
+                  ? record(d) &&
+                    Array.isArray(d.results) &&
+                    d.results.length > 0 &&
+                    d.results.length <= 100 &&
+                    d.results.every(
+                      (item) =>
+                        record(item) &&
+                        (item.data != null
+                          ? valuationReport(item.data) && item.error == null
+                          : record(item.error) &&
+                            text(item.error.code) &&
+                            text(item.error.message)),
+                    )
+                  : value.method === "valuation.query"
+                    ? valuationReport(d)
+                    : false;
       break;
     }
   }

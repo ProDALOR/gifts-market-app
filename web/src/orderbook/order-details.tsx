@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Order, GiftMedia } from "../market";
 import type { CatalogOption } from "../orderbook";
 import { useOrderValuation } from "../valuation/use-order-valuation";
@@ -13,6 +14,7 @@ export function OrderDetails({
   collectionSlug?: string | null;
   collectionPreview?: GiftMedia;
   removed?: boolean;
+  notice?: ReactNode;
   close: () => void;
   share?: (slug: string, currency: string) => void;
 }) {

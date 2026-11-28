@@ -56,6 +56,21 @@ impl From<market_actors::error::DataError> for ApiError {
         Self { code, message }
     }
 }
+impl From<market_feed::FeedError> for ApiError {
+    fn from(error: market_feed::FeedError) -> Self {
+        use market_feed::FeedError as F;
+        let code = match error {
+            F::Invalid(_) => ErrorCode::InvalidQuery,
+            F::Restart => ErrorCode::RestartRead,
+            F::Capacity => ErrorCode::CapacityExceeded,
+            F::Stopped => ErrorCode::Unavailable,
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
 impl From<market_valuation::ValuationError> for ApiError {
     fn from(error: market_valuation::ValuationError) -> Self {
         use market_valuation::ValuationErrorCode as V;

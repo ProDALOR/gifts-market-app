@@ -414,12 +414,14 @@ impl<'a> ValuationSession<'a> {
         self.frames.len() - 1
     }
     pub fn prepare(&mut self, policy: crate::SnapshotPolicy) -> Result<(), ValuationError> {
+        self.selected(policy).map(|_| ())
+    }
+    pub fn selected(
+        &mut self,
+        policy: crate::SnapshotPolicy,
+    ) -> Result<&ValuationSnapshot, ValuationError> {
         let index = self.frame(policy);
-        self.frames[index]
-            .snapshot
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        self.frames[index].snapshot.as_ref().map_err(Clone::clone)
     }
     pub fn clear_group(&mut self) {
         for frame in &mut self.frames {

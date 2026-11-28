@@ -3,6 +3,8 @@ mod aliases;
 #[path = "../../market-replica/tests/support/history.rs"]
 mod history;
 use actix_web::{App, test, web};
+#[path = "market_api/feed.rs"]
+mod feed;
 #[path = "market_api/portfolios.rs"]
 mod portfolios;
 #[path = "market_api/valuations.rs"]
@@ -182,6 +184,7 @@ fn page(price: &str) -> w::Page {
 }
 struct TestMarket {
     history: history::History,
+    feed: market_feed::FeedHandle,
     reads: market_replica::ReadRuntime,
     data: MarketDataHandle,
     valuation: market_valuation::ValuationHandle,
@@ -205,8 +208,21 @@ impl TestMarket {
             market_valuation::ValuationHandle::start(&data.arbiter(), reads.handle())
                 .await
                 .unwrap();
+        let feed = market_feed::FeedService::new(
+            reads.handle().reader(),
+            registry.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        let feed_stop = stop.child_token();
         let valuation_stop = stop.child_token();
         let jobs = vec![
+            tokio::spawn(async move {
+                feed.task
+                    .run(feed_stop)
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))
+            }),
             tokio::spawn(data.task.run(stop.child_token())),
             tokio::spawn(async move {
                 valuation_task
@@ -218,6 +234,7 @@ impl TestMarket {
         ];
         Self {
             history,
+            feed: feed.handle,
             data: data.handle,
             reads,
             valuation: registry,
@@ -249,6 +266,7 @@ fn api_server(market: &TestMarket, web_dir: std::path::PathBuf) -> ApiServer {
         market.valuation.clone(),
     )
     .unwrap()
+    .with_feed(market.feed.clone())
 }
 async fn setup() -> (MarketApi, TestMarket, Peer, CancellationToken) {
     let (sender, _) = tokio::sync::watch::channel(page("1.000000001"));
@@ -279,7 +297,8 @@ async fn setup() -> (MarketApi, TestMarket, Peer, CancellationToken) {
             .unwrap()
     });
     let runtime = TestMarket::open(peer._directory.path(), node).await;
-    let api = MarketApi::new(runtime.data.clone(), runtime.valuation.clone());
+    let api = MarketApi::new(runtime.data.clone(), runtime.valuation.clone())
+        .with_feed(runtime.feed.clone());
     tokio::time::timeout(Duration::from_secs(5), async {
         while api.ready().await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -629,9 +648,15 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
         match value {
             serde_json::Value::Object(object) => {
                 if let Some(properties) = object.get("properties").and_then(|v| v.as_object()) {
-                    for field in ["sync", "cursor", "observed", "updated_at"] {
+                    for field in ["sync", "observed", "updated_at"] {
                         assert!(!properties.contains_key(field), "Public field {field}");
                     }
+                    // Activity resume positions are owned by the app, not upstream checkpoints.
+                    assert!(
+                        !properties.contains_key("cursor")
+                            || path.split('/').nth(3) == Some("FeedResponse"),
+                        "Operational cursor at {path}"
+                    );
                     // Static strategy contract tokens are unrelated to storage revisions.
                     assert!(
                         !properties.contains_key("revision")

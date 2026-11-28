@@ -23,6 +23,7 @@ pub struct ApiServer {
     data: MarketDataHandle,
     valuation: market_valuation::ValuationHandle,
     portfolio: Option<market_portfolio::PortfolioHandle>,
+    feed: Option<market_feed::FeedHandle>,
     origins: OriginPolicy,
     media: Option<crate::media::MediaApi>,
     #[cfg(feature = "miniapp")]
@@ -51,11 +52,16 @@ impl ApiServer {
             data,
             valuation,
             portfolio: None,
+            feed: None,
             origins,
             media: None,
             #[cfg(feature = "miniapp")]
             miniapp: None,
         })
+    }
+    pub fn with_feed(mut self, feed: market_feed::FeedHandle) -> Self {
+        self.feed = Some(feed);
+        self
     }
     pub fn with_portfolio(mut self, portfolio: market_portfolio::PortfolioHandle) -> Self {
         self.portfolio = Some(portfolio);
@@ -86,6 +92,7 @@ impl ApiServer {
             data,
             valuation,
             portfolio,
+            feed,
             origins,
             media,
             #[cfg(feature = "miniapp")]
@@ -98,6 +105,11 @@ impl ApiServer {
         let market = MarketApi::with_response_limit(data, valuation, config.limits.response_bytes);
         let market = if let Some(portfolio) = portfolio {
             market.with_portfolio(portfolio)
+        } else {
+            market
+        };
+        let market = if let Some(feed) = feed {
+            market.with_feed(feed)
         } else {
             market
         };

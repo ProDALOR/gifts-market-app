@@ -12,7 +12,20 @@ use tokio::time::Instant;
 
 const TRAIT_CACHE_LIMIT: usize = 8;
 const COLLECTION_CACHE_LIMIT: usize = 512;
-type CacheKey = (crate::SnapshotPolicy, BookScope);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    policy: crate::SnapshotPolicy,
+    scope: BookScope,
+    observation: Option<(market_replica::SnapshotIdentity, Instant)>,
+}
+#[cfg(test)]
+fn live_key(scope: BookScope) -> CacheKey {
+    CacheKey {
+        policy: crate::SnapshotPolicy::Live,
+        scope,
+        observation: None,
+    }
+}
 
 pub(crate) struct StatisticsRead {
     pub statistics: Arc<Statistics>,
@@ -145,7 +158,15 @@ impl BookCache {
         scope: &BookScope,
         requested: Preparation,
     ) -> Result<StatisticsRead, ValuationError> {
-        let key = (snapshot.policy(), scope.clone());
+        let key = CacheKey {
+            policy: snapshot.policy(),
+            scope: scope.clone(),
+            observation: if snapshot.fixed_reference() {
+                Some((snapshot.identity()?, snapshot.observed()))
+            } else {
+                None
+            },
+        };
         let gate = self.lock()?.gate(&key);
         let _preparation = gate
             .lock()
@@ -177,6 +198,11 @@ impl BookCache {
         if let Some(entry) = &previous
             && let Some(mut read) = entry.read(requested)
         {
+            if key.observation.is_some() {
+                // The key includes the exact immutable capture and its expiry clock.
+                read.refresh_after = snapshot.refresh_after;
+                return Ok(read);
+            }
             let due = Instant::now() >= entry.refresh_after;
             let same_observation = snapshot.policy() == crate::SnapshotPolicy::Live
                 || (entry.identity == identity && entry.refresh_after == snapshot.refresh_after);

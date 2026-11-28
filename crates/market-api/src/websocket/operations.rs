@@ -15,6 +15,7 @@ use std::{future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum Operation {
+    Feed(market_feed::FeedQuery),
     Portfolio(market_portfolio::PortfolioQuery),
     Valuation(Box<market_valuation::ValuationQuery>),
     Request(ApiRequest),
@@ -91,6 +92,7 @@ pub(super) async fn run(
         limits,
     };
     match operation {
+        Operation::Feed(query) => feed_watch(&market, &context, query).await,
         Operation::Portfolio(query) => portfolio_watch(&market, &context, query).await,
         Operation::Valuation(query) => valuation_watch(&market, &context, *query).await,
         Operation::Request(query) => request(&market, &context, query).await,
@@ -99,6 +101,50 @@ pub(super) async fn run(
         }
         Operation::Catalog(ids) => {
             data_watch(&market, &context, market.subscribe_catalog(ids)).await
+        }
+    }
+}
+async fn feed_watch(
+    market: &MarketApi,
+    context: &OperationContext,
+    query: market_feed::FeedQuery,
+) -> End {
+    let mut watch = match context.setup(market.feed_watch(query)).await {
+        Ok(watch) => watch,
+        Err(end) => return end,
+    };
+    let mut initial = true;
+    loop {
+        let page = watch.current();
+        // Share event references; the blocking encoder borrows all order and valuation fields.
+        let page = market_feed::FeedPage {
+            include_valuation: page.include_valuation,
+            events: page.events.clone(),
+            cursor: page.cursor,
+            more: page.more,
+        };
+        let key = context.key.clone();
+        let encoded = market.encode_response(move |writer| {
+            let data = crate::feed::FeedResponse::from(&page);
+            let frame = if initial {
+                ServerFrame::FeedSnapshot { id: &key.id, data }
+            } else {
+                ServerFrame::FeedEvents { id: &key.id, data }
+            };
+            serde_json::to_writer(writer, &frame)
+        });
+        let result = tokio::select! {biased; _=context.cancel.cancelled()=>return End::Cancelled,result=encoded=>result};
+        let bytes = match result {
+            Ok(bytes) => bytes,
+            Err(error) => return context.fail(error).await,
+        };
+        if let Err(error) = context.send(Payload::Encoded(bytes), false).await {
+            return end(Err(error));
+        }
+        initial = false;
+        let result = tokio::select! {biased; _=context.cancel.cancelled()=>return End::Cancelled,result=watch.changed()=>result};
+        if let Err(error) = result {
+            return context.fail(error.into()).await;
         }
     }
 }
@@ -202,6 +248,20 @@ async fn valuation_watch(
 async fn request(market: &MarketApi, context: &OperationContext, query: ApiRequest) -> End {
     let work = async {
         match query {
+            ApiRequest::Feed { id, params } => {
+                let page = market.feed_query(params).await?;
+                market
+                    .encode_response(move |writer| {
+                        serde_json::to_writer(
+                            writer,
+                            &ServerFrame::Result(ApiResult::Feed {
+                                id: &id,
+                                data: (&page).into(),
+                            }),
+                        )
+                    })
+                    .await
+            }
             ApiRequest::PortfolioQuery { id, params } => {
                 let data = market.portfolio_query(params).await?;
                 market
