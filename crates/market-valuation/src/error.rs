@@ -45,11 +45,11 @@ impl ValuationError {
     pub fn not_enough_data(message: impl Into<String>) -> Self {
         Self::new(ValuationErrorCode::NotEnoughData, message)
     }
-    pub(crate) fn retry_in(mut self, after: std::time::Duration) -> Self {
+    pub fn retry_in(mut self, after: std::time::Duration) -> Self {
         self.retry_after = Some(after);
         self
     }
-    pub(crate) fn retry_after(&self) -> Option<std::time::Duration> {
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
         self.retry_after
     }
     pub fn unavailable(message: impl Into<String>) -> Self {

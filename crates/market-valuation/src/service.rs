@@ -105,9 +105,9 @@ impl ValuationHandle {
                         }));
                     }
                     let evaluated_at = jiff::Timestamp::now();
+                    let mut session = crate::market::ValuationSession::new(&snapshot, &books);
                     let results = crate::market::evaluate_batch(
-                        &snapshot,
-                        &books,
+                        &mut session,
                         inputs,
                         |input, results| {
                             Arc::new(ValuationReport {

@@ -1,6 +1,8 @@
 //! Ordered independent results over one admitted snapshot and collection-scoped contexts.
 use super::*;
-use crate::{floors::BookCache, source::ValuationSnapshot};
+#[cfg(test)]
+use crate::floors::BookCache;
+use crate::source::ValuationSnapshot;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const MAX_VALUATION_BATCH: usize = 100;
@@ -68,12 +70,12 @@ enum Scope {
 /// Shared by finite API batches and inventory valuation. The projection keeps
 /// inventory totals from retaining thousands of full strategy reports.
 pub(crate) fn evaluate_batch<T>(
-    snapshot: &ValuationSnapshot,
-    books: &BookCache,
+    session: &mut super::context::ValuationSession<'_>,
     inputs: Vec<Result<BatchInput, StrategyFailure>>,
     mut project: impl FnMut(&BatchInput, Vec<StrategyOutcome>) -> T,
     mut progress: impl FnMut(usize),
 ) -> Result<Vec<Result<T, StrategyFailure>>, ValuationError> {
+    let snapshot = session.snapshot();
     let count = inputs.len();
     let mut results: Vec<_> = (0..count).map(|_| None).collect();
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -100,7 +102,6 @@ pub(crate) fn evaluate_batch<T>(
         }
     }
     progress(completed);
-    let mut session = super::context::ValuationSession::new(snapshot, books);
     for ((currency, _), entries) in groups {
         for (index, input) in entries {
             snapshot.check_cancelled()?;
@@ -109,7 +110,7 @@ pub(crate) fn evaluate_batch<T>(
                 &input.strategies,
                 input.period,
                 &currency,
-                &mut session,
+                session,
             )?;
             results[index] = Some(Ok(project(&input, outcomes)));
             completed += 1;
@@ -298,9 +299,9 @@ mod tests {
                             .map_err(Into::into)
                     })
                     .collect();
+                let mut session = super::super::context::ValuationSession::new(&snapshot, &books);
                 evaluate_batch(
-                    &snapshot,
-                    &books,
+                    &mut session,
                     inputs,
                     |_, _| {
                         seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

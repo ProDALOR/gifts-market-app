@@ -46,21 +46,32 @@ impl ReferenceCache {
                 && entry.identity.not_newer_than(identity)
                 && cutoff.is_some_and(|cutoff| entry.observed_at <= cutoff)
         });
-        let cached = cached.map(|entry| {
+        let mut cached = cached.map(|entry| {
             entry.used = used;
             *entry
         });
-        let reference = cached.map_or(root.reference, |entry| entry.reference);
-        let read = root
-            .reader
-            .snapshot_for_at(policy, reference)
-            .map_err(history_error)?;
-        let selected_identity = read.reader.snapshot_identity()?;
-        if let Some(cached) = cached {
-            if cached.identity != selected_identity || cached.observed_at != read.observed_at {
-                return Err(history_error(SnapshotError::Evicted));
+        let mut reference = cached.map_or(root.reference, |entry| entry.reference);
+        let mut read = root.reader.snapshot_for_at(policy, reference);
+        if let Some(previous) = cached {
+            let lost = match &read {
+                Ok(read) => {
+                    previous.identity != read.reader.snapshot_identity()?
+                        || previous.observed_at != read.observed_at
+                }
+                Err(SnapshotError::Evicted | SnapshotError::WarmingUp) => true,
+                Err(_) => false,
+            };
+            if lost {
+                // Retention pressure can remove a reference before its refresh deadline.
+                // Rebase once to an eligible delayed frame instead of retrying a lost one.
+                cache.1.remove(&policy);
+                cached = None;
+                reference = root.reference;
+                read = root.reader.snapshot_for_at(policy, reference);
             }
         }
+        let read = read.map_err(history_error)?;
+        let selected_identity = read.reader.snapshot_identity()?;
         let refresh_after = cached.map_or_else(
             || Instant::now() + crate::floors::REFRESH_INTERVAL,
             |entry| entry.refresh_after,
@@ -100,6 +111,7 @@ impl ReferenceCache {
             policy,
             observed_at: jiff::Timestamp::from_millisecond(read.observed_at_ms)
                 .map_err(|error| Status::data_loss(error.to_string()))?,
+            observed: read.observed_at,
             reference: root.reference,
             refresh_after,
             references: root.references.clone(),
@@ -174,6 +186,64 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+    #[tokio::test]
+    async fn evicted_references_rebase_without_waiting_for_the_refresh_deadline() {
+        let (_dir, writer) = crate::gift_floor::tests::book();
+        let reader = writer.reader();
+        let runtime =
+            market_replica::ReadRuntime::new(reader.clone(), 2, CancellationToken::new()).unwrap();
+        let source = ValuationSource::new(runtime.handle());
+        let task = reader
+            .snapshot_history(market_replica::SnapshotHistoryConfig {
+                interval: Duration::from_millis(10),
+                max_snapshots: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let stop = CancellationToken::new();
+        let job = tokio::spawn(task.run(stop.clone()));
+        wait_capture(&reader).await;
+        let policy = SnapshotPolicy::Delayed { seconds: 0 };
+        let first = source.snapshot().unwrap().select(policy).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if reader.snapshot_for(policy).unwrap().observed_at > first.observed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Freeze capture so a one-frame test buffer cannot race root admission.
+        writer.mark(market_replica::SyncState::Stale);
+        assert!(Instant::now() < first.refresh_after);
+        let mut next = source.snapshot().unwrap().select(policy).unwrap();
+        assert!(next.observed() > first.observed());
+        assert_eq!(next.identity().unwrap(), first.identity().unwrap());
+        assert!(source.snapshot().unwrap().select(policy).is_ok());
+
+        // Wall-clock corrections do not order cache publications. Even unchanged
+        // books must reuse their preparation when a newer capture's clock moves back.
+        let books = crate::floors::BookCache::default();
+        let scope = BookScope {
+            collection: "gift".into(),
+            currency: "GRAM".into(),
+        };
+        let original = books.get(&first, &scope).unwrap();
+        next.observed_at = first.observed_at() - jiff::SignedDuration::from_secs(10);
+        let reused = books.get(&next, &scope).unwrap();
+        assert!(Arc::ptr_eq(&original.statistics, &reused.statistics));
+        assert_eq!(
+            books
+                .preparations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        stop.cancel();
+        job.await.unwrap().unwrap();
+        runtime.shutdown().await;
     }
     #[tokio::test]
     async fn shared_references_are_bounded_metadata_and_do_not_reuse_request_cancellation_or_old_datasets()

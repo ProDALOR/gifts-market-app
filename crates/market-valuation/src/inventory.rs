@@ -43,6 +43,11 @@ impl crate::ValuationHandle {
             .source
             .prepare(move |snapshot| -> Result<_, ValuationError> {
                 snapshot.require_currency(&currency)?;
+                let mut session = crate::market::ValuationSession::new(&snapshot, &books);
+                if !gifts.is_empty() {
+                    // Warmup must not resolve/scan thousands of gifts or publish an unpriced total.
+                    session.prepare(GiftFloor::SNAPSHOT)?;
+                }
                 let started = std::time::Instant::now();
                 tracing::info!(
                     gifts = gifts.len(),
@@ -104,8 +109,7 @@ impl crate::ValuationHandle {
                     "portfolio attributes resolved"
                 );
                 let estimates = crate::market::evaluate_batch(
-                    &snapshot,
-                    &books,
+                    &mut session,
                     inputs,
                     |_, outcomes| match outcomes.into_iter().next().expect("one inventory strategy")
                     {
@@ -239,9 +243,8 @@ mod tests {
         stop.cancel();
         data.task.run(stop).await.unwrap();
     }
-    #[tokio::test]
-    async fn inventory_uses_the_gift_strategy_and_keeps_unknown_gifts_unpriced() {
-        let (_dir, mut writer) = crate::gift_floor::tests::book();
+    fn inventory_book() -> (tempfile::TempDir, market_replica::ReplicaWriter) {
+        let (dir, mut writer) = crate::gift_floor::tests::book();
         let mut changes = Vec::new();
         // Preserve collection rules while adding Telegram identities to the fixture.
         let rows = market_replica::catalog_read::entities_cancellable(
@@ -284,6 +287,177 @@ mod tests {
                 changes,
             })
             .unwrap();
+        (dir, writer)
+    }
+    fn request(strategies: &[&str]) -> crate::ValuationQuery {
+        serde_json::from_value(serde_json::json!({
+            "target": {"kind":"gift_attributes","collection_id":"gift","traits":{"model":"m","backdrop":"b"}},
+            "currency_id":"GRAM", "strategies": strategies
+        })).unwrap()
+    }
+    fn mark(report: &crate::ValuationReport) -> &Amount {
+        report
+            .results
+            .iter()
+            .find_map(|outcome| match outcome {
+                crate::StrategyOutcome::Value(crate::StrategyValuation::GiftFloor(value)) => {
+                    value.final_mark.value()
+                }
+                _ => None,
+            })
+            .expect("gift estimate")
+    }
+    #[tokio::test]
+    async fn registered_gift_queries_batches_and_portfolios_share_delayed_marks_while_quotes_are_live()
+     {
+        let (_dir, mut writer) = inventory_book();
+        let data = MarketDataService::start(writer.reader(), 2, 1)
+            .await
+            .unwrap();
+        let (handle, task) = crate::ValuationHandle::start(&data.arbiter(), data.reader.executor())
+            .await
+            .unwrap();
+        assert_eq!(
+            GiftFloor::SNAPSHOT,
+            crate::SnapshotPolicy::Delayed { seconds: 60 }
+        );
+        assert!(crate::required_snapshot_history().is_some());
+        for id in ["ask_floor", "catalog_floor", "best_bid"] {
+            assert_eq!(
+                crate::strategy(id).unwrap().snapshot,
+                crate::SnapshotPolicy::Live
+            );
+        }
+        assert_eq!(
+            mark(&handle.query(request(&["gift_floor"])).await.unwrap()).as_str(),
+            "18"
+        );
+        let bid = entity(w::entity::Entity::Order(w::Order {
+            id: "new-bid".into(),
+            book: Some(w::BookKey {
+                venue_id: "venue".into(),
+                item_type_id: "gift".into(),
+                currency_id: "GRAM".into(),
+            }),
+            mode: w::OrderMode::Bid as i32,
+            price: "2".into(),
+            quantity: "3".into(),
+            ..Default::default()
+        }));
+        writer
+            .apply(w::Batch {
+                cursor: "new-quotes".into(),
+                changes: vec![
+                    crate::gift_floor::tests::ask("cheap", "m", "b", "1", 9000, None),
+                    bid,
+                ],
+            })
+            .unwrap();
+        let query = request(&["gift_floor", "ask_floor", "best_bid"]);
+        let current = handle.query(query.clone()).await.unwrap();
+        assert_eq!(mark(&current).as_str(), "18");
+        assert!(current.results.iter().any(|result| matches!(result, crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value)) if value.value().unwrap().as_str() == "1")));
+        assert!(current.results.iter().any(|result| matches!(result, crate::StrategyOutcome::Value(crate::StrategyValuation::BestBid(value)) if value.best.price.value().unwrap().as_str() == "2")));
+        let batch = handle
+            .batch(crate::ValuationBatchQuery {
+                queries: vec![query],
+            })
+            .await
+            .unwrap();
+        let crate::ValuationBatchItem::Value { data: batch } = &batch.results[0] else {
+            panic!("batch report")
+        };
+        assert_eq!(mark(batch).as_str(), "18");
+        let (progress, _) = tokio::sync::watch::channel(0);
+        let portfolio = handle
+            .inventory(Arc::new(vec![gift(1), gift(2)]), "GRAM".into(), progress)
+            .await
+            .unwrap();
+        assert_eq!(portfolio.total.as_ref().unwrap().as_str(), "36");
+        assert!(
+            portfolio
+                .items
+                .iter()
+                .all(|gift| gift.estimate.as_ref().unwrap().as_str() == "18")
+        );
+        crate::test_support::refresh_interval().await;
+        assert_eq!(
+            mark(&handle.query(request(&["gift_floor"])).await.unwrap()).as_str(),
+            "1"
+        );
+        let (progress, _) = tokio::sync::watch::channel(0);
+        assert_eq!(
+            handle
+                .inventory(Arc::new(vec![gift(1), gift(2)]), "GRAM".into(), progress)
+                .await
+                .unwrap()
+                .total
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "2"
+        );
+        task.shutdown().await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+    }
+    #[tokio::test]
+    async fn startup_warmup_is_not_a_live_fallback_or_a_completed_unpriced_portfolio() {
+        let (_dir, writer) = inventory_book();
+        // Reserve real history, but no minute-old frame exists at startup.
+        let history = writer
+            .reader()
+            .snapshot_history(crate::required_snapshot_history().unwrap())
+            .unwrap();
+        let reads = market_replica::ReadRuntime::new(
+            writer.reader(),
+            2,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let data = market_actors::MarketDataService::start(reads.handle(), 1)
+            .await
+            .unwrap();
+        let (handle, task) = crate::ValuationHandle::start(&data.arbiter(), reads.handle())
+            .await
+            .unwrap();
+        let report = handle
+            .query(request(&["gift_floor", "ask_floor"]))
+            .await
+            .unwrap();
+        assert!(report.results.iter().any(|result| matches!(result, crate::StrategyOutcome::Error { strategy, error } if strategy.as_str() == "gift_floor" && error.code == crate::StrategyFailureCode::NotEnoughData)));
+        assert!(report.results.iter().any(|result| matches!(result, crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value)) if value.value().unwrap().as_str() == "100")));
+        let (progress, observed) = tokio::sync::watch::channel(0);
+        let error = handle
+            .inventory(Arc::new(vec![gift(1)]), "GRAM".into(), progress)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::ValuationErrorCode::NotEnoughData);
+        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(5)));
+        assert_eq!(*observed.borrow(), 0);
+        let (progress, _) = tokio::sync::watch::channel(0);
+        assert_eq!(
+            handle
+                .inventory(Arc::new(vec![]), "GRAM".into(), progress)
+                .await
+                .unwrap()
+                .total
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "0"
+        );
+        task.shutdown().await.unwrap();
+        drop(history);
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+        reads.shutdown().await;
+    }
+    #[tokio::test]
+    async fn inventory_uses_the_gift_strategy_and_keeps_unknown_gifts_unpriced() {
+        let (_dir, writer) = inventory_book();
         let data = MarketDataService::start(writer.reader(), 2, 1)
             .await
             .unwrap();

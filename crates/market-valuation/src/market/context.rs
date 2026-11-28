@@ -386,7 +386,7 @@ struct Frame<'a> {
     snapshot: Result<ValuationSnapshot, ValuationError>,
     context: Option<ValuationContext<'a>>,
 }
-pub(super) struct ValuationSession<'a> {
+pub(crate) struct ValuationSession<'a> {
     snapshot: &'a ValuationSnapshot,
     books: &'a BookCache,
     frames: Vec<Frame<'a>>,
@@ -399,8 +399,27 @@ impl<'a> ValuationSession<'a> {
             frames: Vec::new(),
         }
     }
-    pub fn snapshot(&self) -> &ValuationSnapshot {
+    pub fn snapshot(&self) -> &'a ValuationSnapshot {
         self.snapshot
+    }
+    fn frame(&mut self, policy: crate::SnapshotPolicy) -> usize {
+        if let Some(index) = self.frames.iter().position(|frame| frame.policy == policy) {
+            return index;
+        }
+        self.frames.push(Frame {
+            policy,
+            snapshot: self.snapshot.select(policy),
+            context: None,
+        });
+        self.frames.len() - 1
+    }
+    pub fn prepare(&mut self, policy: crate::SnapshotPolicy) -> Result<(), ValuationError> {
+        let index = self.frame(policy);
+        self.frames[index]
+            .snapshot
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
     }
     pub fn clear_group(&mut self) {
         for frame in &mut self.frames {
@@ -414,18 +433,14 @@ impl<'a> ValuationSession<'a> {
         period: Option<crate::ExecutionPeriod>,
         currency: &CurrencyId,
     ) -> Result<crate::StrategyValuation, ValuationError> {
+        // Reject unsupported inputs before asking for potentially warming history.
+        if !entry.metadata().input.targets().contains(&target.kind()) {
+            return Err(ValuationError::unsupported_target(
+                "Strategy does not support this target",
+            ));
+        }
         let policy = entry.metadata().snapshot;
-        let index = match self.frames.iter().position(|frame| frame.policy == policy) {
-            Some(index) => index,
-            None => {
-                self.frames.push(Frame {
-                    policy,
-                    snapshot: self.snapshot.select(policy),
-                    context: None,
-                });
-                self.frames.len() - 1
-            }
-        };
+        let index = self.frame(policy);
         let frame = &mut self.frames[index];
         let selected = frame.snapshot.as_ref().map_err(Clone::clone)?;
         if frame
@@ -440,7 +455,7 @@ impl<'a> ValuationSession<'a> {
             .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books));
         entry.evaluate(target, period, context)
     }
-    pub fn into_reads(
+    pub(super) fn into_reads(
         self,
         collections: &[CollectionId],
     ) -> Result<super::read_set::ReadSet, ValuationError> {

@@ -2,6 +2,8 @@
 use crate::ValuationSource;
 use market_replica::ReplicaReader;
 use tonic::Status;
+#[path = "../../market-replica/tests/support/history.rs"]
+mod history;
 pub struct MarketDataService {
     pub reader: ValuationSource,
     pub handle: market_actors::MarketDataHandle,
@@ -14,6 +16,7 @@ impl MarketDataService {
         queries: usize,
         subscriptions: usize,
     ) -> Result<Self, Status> {
+        let history = history::History::start(reader.clone()).await;
         let reads = market_replica::ReadRuntime::new(
             reader,
             queries,
@@ -27,6 +30,7 @@ impl MarketDataService {
             task: TestTask {
                 data: data.task,
                 reads,
+                history,
             },
         })
     }
@@ -38,10 +42,12 @@ impl MarketDataService {
 pub struct TestTask {
     data: market_actors::MarketDataTask,
     reads: market_replica::ReadRuntime,
+    history: history::History,
 }
 impl TestTask {
     pub async fn run(self, stop: tokio_util::sync::CancellationToken) -> Result<(), Status> {
         let result = self.data.run(stop).await;
+        self.history.stop().await;
         self.reads.shutdown().await;
         result
     }
@@ -50,7 +56,5 @@ impl TestTask {
 /// Advance only the test runtime's monotonic valuation clock, then resume it so
 /// bounded waits still allow the actor and blocking executor to make progress.
 pub async fn refresh_interval() {
-    tokio::time::pause();
-    tokio::time::advance(crate::floors::REFRESH_INTERVAL).await;
-    tokio::time::resume();
+    history::refresh().await;
 }

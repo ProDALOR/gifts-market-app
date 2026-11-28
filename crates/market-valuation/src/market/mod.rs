@@ -10,6 +10,7 @@ pub use batch::{
     MAX_VALUATION_BATCH, ValuationBatchItem, ValuationBatchQuery, ValuationBatchReport,
 };
 mod context;
+pub(crate) use context::ValuationSession;
 mod execution;
 mod inputs;
 mod read;

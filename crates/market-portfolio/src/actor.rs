@@ -16,12 +16,12 @@ struct View {
     progress: usize,
     error: Option<String>,
     job: Option<SpawnHandle>,
-    last_finished: Option<Instant>,
+    next_valuation: Option<Instant>,
     attempt: u64,
 }
 impl View {
-    fn due(&self, interval: Duration) -> bool {
-        self.job.is_none() && self.last_finished.is_none_or(|t| t.elapsed() >= interval)
+    fn due(&self) -> bool {
+        self.job.is_none() && self.next_valuation.is_none_or(|at| Instant::now() >= at)
     }
 }
 #[derive(Default)]
@@ -46,7 +46,7 @@ impl Entry {
             && self
                 .views
                 .values()
-                .all(|v| v.tx.receiver_count() == 0 && v.due(interval))
+                .all(|v| v.tx.receiver_count() == 0 && v.due())
     }
     fn retained_gifts(&self, replacement: Option<usize>) -> usize {
         // Old reports pin their inventory until atomic valuation replacement.
@@ -159,9 +159,7 @@ impl<P: InventoryProvider, V: ValuationProvider> Actor for PortfolioActor<P, V> 
                 .flat_map(|(user, e)| {
                     e.views
                         .iter()
-                        .filter(|(_, v)| {
-                            v.tx.receiver_count() > 0 && v.due(actor.config.refresh_interval)
-                        })
+                        .filter(|(_, v)| v.tx.receiver_count() > 0 && v.due())
                         .map(|(c, _)| (*user, c.clone()))
                 })
                 .collect();
@@ -322,9 +320,7 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                 let old = e
                     .views
                     .iter()
-                    .find(|(_, v)| {
-                        v.due(self.config.refresh_interval) && v.tx.receiver_count() == 0
-                    })
+                    .find(|(_, v)| v.due() && v.tx.receiver_count() == 0)
                     .map(|(c, _)| c.clone())
                     .ok_or(PortfolioError::Busy)?;
                 e.views.remove(&old);
@@ -350,7 +346,7 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                     progress: 0,
                     error: None,
                     job: None,
-                    last_finished: None,
+                    next_valuation: None,
                     attempt: 0,
                 },
             );
@@ -391,7 +387,8 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
         for view in e.views.values_mut() {
             if let Some(job) = view.job.take() {
                 ctx.cancel_future(job);
-                view.last_finished = Some(Instant::now());
+                // Cancellation is not a completed pass. Preserve the existing deadline
+                // so an inventory refresh cannot turn a short warmup retry into minutes.
             }
         }
         e.progress = PortfolioProgress {
@@ -553,7 +550,7 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
             return;
         };
         let v = e.views.get_mut(&currency).unwrap();
-        if e.refreshing || e.error.is_some() || !v.due(self.config.refresh_interval) {
+        if e.refreshing || e.error.is_some() || !v.due() {
             return;
         }
         v.progress = 0;
@@ -623,8 +620,11 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                     return;
                 }
                 v.job = None;
-                // A slow completed/stalled run must not immediately start another full pass.
-                v.last_finished = Some(Instant::now());
+                // Completed/stalled scans keep their cooldown; warmup can retry without a scan.
+                let retry_after = result.as_ref().err()
+                    .and_then(market_valuation::ValuationError::retry_after)
+                    .unwrap_or(actor.config.refresh_interval);
+                v.next_valuation = Some(Instant::now() + retry_after);
                 match result {
                     Ok(report) => {
                         if v.report.as_ref().is_none_or(|old| old.items != report.items) {
@@ -686,7 +686,7 @@ mod tests {
             progress: 0,
             error: None,
             job: None,
-            last_finished: None,
+            next_valuation: None,
             attempt: 0,
         };
         let mut entry = Entry {

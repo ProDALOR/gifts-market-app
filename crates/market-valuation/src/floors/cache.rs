@@ -27,7 +27,7 @@ struct CachedTraits {
 #[derive(Clone)]
 struct CachedBook {
     identity: market_replica::SnapshotIdentity,
-    observed_at: jiff::Timestamp,
+    observed_at: Instant,
     summary: Arc<Statistics>,
     traits: Option<CachedTraits>,
     refresh_after: Instant,
@@ -170,7 +170,8 @@ impl BookCache {
         let publish = previous.as_ref().is_none_or(|entry| {
             entry.identity.generation() <= identity.generation()
                 && (!entry.identity.same_dataset(identity)
-                    || entry.observed_at <= snapshot.observed_at())
+                    || snapshot.policy() == crate::SnapshotPolicy::Live
+                    || entry.observed_at <= snapshot.observed())
         });
         let previous = previous.filter(|entry| publish && entry.identity.same_dataset(identity));
         if let Some(entry) = &previous
@@ -191,7 +192,7 @@ impl BookCache {
                     let entry = index.books.get_mut(&key).expect("validated book");
                     entry.refresh_after = read.refresh_after;
                     entry.identity = identity;
-                    entry.observed_at = snapshot.observed_at();
+                    entry.observed_at = snapshot.observed();
                 }
                 return Ok(read);
             }
@@ -236,7 +237,7 @@ impl BookCache {
         });
         let entry = CachedBook {
             identity,
-            observed_at: snapshot.observed_at(),
+            observed_at: snapshot.observed(),
             summary,
             traits,
             refresh_after: if snapshot.policy() == crate::SnapshotPolicy::Live {

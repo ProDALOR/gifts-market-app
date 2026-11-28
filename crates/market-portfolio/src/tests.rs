@@ -178,6 +178,77 @@ async fn service(config: PortfolioConfig) -> (PortfolioService, Source, Quotes, 
     (service, source, quotes, runtime)
 }
 #[tokio::test]
+async fn temporary_valuation_warmup_retries_without_refetching_or_publishing_an_unpriced_report() {
+    #[derive(Clone)]
+    struct WarmingQuotes {
+        attempts: Arc<AtomicUsize>,
+        quotes: Quotes,
+    }
+    impl ValuationProvider for WarmingQuotes {
+        async fn value(
+            &self,
+            gifts: Arc<Vec<InventoryGift>>,
+            currency: market_gifts::CurrencyId,
+            progress: tokio::sync::watch::Sender<usize>,
+        ) -> Result<Arc<InventoryValuation>, market_valuation::ValuationError> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(market_valuation::ValuationError::not_enough_data(
+                    "Delayed valuation is warming up",
+                )
+                .retry_in(Duration::from_millis(20)));
+            }
+            self.quotes.value(gifts, currency, progress).await
+        }
+    }
+    let source = Source::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let runtime = InvocationRuntime::start(Default::default()).unwrap();
+    let service = PortfolioService::start(
+        source.clone(),
+        WarmingQuotes {
+            attempts: attempts.clone(),
+            quotes: Quotes::default(),
+        },
+        PortfolioConfig::default(),
+        runtime.handle(),
+    )
+    .await
+    .unwrap();
+    let mut watch = service.handle.watch(query(7, "GRAM")).await.unwrap();
+    calls(&source, 1).await;
+    source.reply(0, Ok(page(&["1", "2"], None, 2)));
+    let warming = stage(&mut watch, PortfolioStage::Failed).await;
+    assert!(warming.error.as_ref().unwrap().contains("warming up"));
+    assert!(
+        warming.valuation.is_none(),
+        "warmup is not a completed zero/unpriced portfolio"
+    );
+    drop(watch);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "unwatched warmup does not poll"
+    );
+    let mut watch = service.handle.watch(query(7, "GRAM")).await.unwrap();
+    let ready = stage(&mut watch, PortfolioStage::Ready).await;
+    assert_eq!(ready.valuation.as_ref().unwrap().priced, 2);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        source.count(),
+        1,
+        "retries reuse the checked Telegram inventory"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "successful valuation retains the normal cooldown"
+    );
+    service.task.shutdown().await.unwrap();
+    runtime.shutdown().await;
+}
+#[tokio::test]
 async fn cached_reads_never_fetch_value_or_evict_a_checked_portfolio() {
     let config = PortfolioConfig {
         cached_users: 1,
@@ -431,7 +502,7 @@ async fn inventory_and_prices_replace_atomically_and_old_generation_is_cancelled
         source.clone(),
         quotes.clone(),
         PortfolioConfig {
-            refresh_interval: Duration::from_millis(10),
+            refresh_interval: Duration::from_millis(200),
             ..Default::default()
         },
         runtime.handle(),
@@ -445,7 +516,7 @@ async fn inventory_and_prices_replace_atomically_and_old_generation_is_cancelled
     assert!(watch.current().inventory.is_none());
     quotes.0.lock().unwrap().remove(0).send(()).unwrap();
     let first = stage(&mut watch, PortfolioStage::Ready).await;
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
     service.handle.refresh(query(7, "GRAM")).await.unwrap();
     calls(&source, 2).await;
     source.reply(1, Ok(page(&["2", "3"], None, 2)));
@@ -456,7 +527,7 @@ async fn inventory_and_prices_replace_atomically_and_old_generation_is_cancelled
         pending.valuation.as_ref().unwrap(),
         first.valuation.as_ref().unwrap()
     ));
-    tokio::time::sleep(Duration::from_millis(15)).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
     service.handle.refresh(query(7, "GRAM")).await.unwrap();
     calls(&source, 3).await;
     assert!(
@@ -464,7 +535,9 @@ async fn inventory_and_prices_replace_atomically_and_old_generation_is_cancelled
         "recheck cancels superseded valuation before downloading inventory"
     );
     source.reply(2, Ok(page(&["4", "5", "6"], None, 3)));
-    quote_calls(&quotes, 2).await;
+    tokio::time::timeout(Duration::from_millis(100), quote_calls(&quotes, 2))
+        .await
+        .expect("cancellation must not start a new full cooldown");
     assert!(
         quotes.0.lock().unwrap().remove(0).send(()).is_err(),
         "superseded valuation is dropped"

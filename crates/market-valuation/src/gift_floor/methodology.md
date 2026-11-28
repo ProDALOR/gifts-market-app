@@ -1,6 +1,6 @@
 # Gift floor valuation
 
-This strategy estimates a gift from current asking prices in the selected currency, across available venues. It adds model and backdrop premiums to the collection floor. A matching model-and-backdrop floor caps the estimate when available. Symbol floors are shown independently and do not enter this formula.
+This strategy estimates a gift from asking prices observed at least 60 seconds earlier in the selected currency, across available venues. It adds model and backdrop premiums to the collection floor. A matching model-and-backdrop floor caps the estimate when available. Symbol floors are shown independently and do not enter this formula.
 
 ## Floors and eligibility
 
@@ -73,6 +73,10 @@ Floors, premiums and `additive_estimate` retain available decimal precision. Onl
 Missing traits, absent required asks, invalid baselines and arithmetic overflow produce typed metric issues. Required-floor errors keep their original code and identify the failed floor in `dependency`. A multiplier overflow cannot block a valid additive estimate. If a nonnegative additive sum overflows but a finite pair floor exists, that floor safely caps the mark; without a pair cap, overflow remains explicit.
 
 ## Refresh and availability
+
+`gift_floor` uses a shared **60-second delayed snapshot**. Every collection/model/backdrop/pair input in a calculation uses that selected view. API, bot and portfolio estimates use the same strategy and reference cache. The reference is sampled at most once per minute, so 60 seconds is a minimum age: estimates age further until the next refresh. Best asks and best bids remain live references and can differ from these delayed floors.
+
+After startup or dataset replacement, the estimate waits for a sufficiently old snapshot. It does not fall back to live data. If retention removes the shared reference early, a new eligible delayed reference is selected immediately. Report renewal preserves that reference’s refresh deadline. Temporary history unavailability retries automatically; a portfolio waiting for history is not treated as a completed unpriced portfolio.
 
 Collection/currency observations refresh at most once per minute, on requested or watched work. Until then, collection, model, backdrop, symbol and newly requested pair floors all retain the previous observation generation, including its expiry cutoff. Changes, expirations and reconnect triggers are combined until the next refresh. Unchanged data can reuse the same observations without a rescan. The bounded trait cache retains shared partition/index references, not copied orders or a full replica snapshot; eviction releases them.
 

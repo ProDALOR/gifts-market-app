@@ -29,13 +29,18 @@ impl ValuationRead {
             previous.filter(|previous| previous.external_gift == input.external_gift)
         {
             let due = tokio::time::Instant::now() >= previous.deadline();
-            if !(due && transient(&previous.report.results)) && previous.reads.current(snapshot)? {
+            let deadline = if due && transient(&previous.report.results) {
+                None
+            } else {
+                previous.reads.current(snapshot)?
+            };
+            if let Some(deadline) = deadline {
                 if !due && previous.report.stale == stale {
                     return Ok(previous.clone());
                 }
                 let mut reads = previous.reads.clone();
                 if due {
-                    reads.renew();
+                    reads.renew(deadline);
                 }
                 let report = if previous.report.stale == stale {
                     previous.report.clone()

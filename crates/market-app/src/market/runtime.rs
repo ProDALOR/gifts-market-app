@@ -309,6 +309,14 @@ mod tests {
         let runtime = MarketRuntime::open(directory.path(), "test", 1, 1)
             .await
             .unwrap();
+        let duplicate = runtime
+            .reads
+            .handle()
+            .reader()
+            .snapshot_history(Default::default())
+            .err()
+            .expect("the delayed gift strategy starts exactly one history worker");
+        assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
         let handle = runtime.handle();
         runtime.shutdown().await.unwrap();
         assert!(runtime.replication.lock().unwrap().is_none());

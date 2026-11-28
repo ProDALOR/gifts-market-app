@@ -519,6 +519,7 @@ async fn tabs_dual_floors_pagination_and_refresh_share_reports_and_keep_view_sta
     writer
         .install_snapshot(snapshot.finish("ready").unwrap())
         .unwrap();
+    let history_fixture = snapshot_history::History::start(writer.reader()).await;
     let reads = market_replica::ReadRuntime::new(
         writer.reader(),
         4,
@@ -1095,6 +1096,7 @@ async fn tabs_dual_floors_pagination_and_refresh_share_reports_and_keep_view_sta
         parse::target(&query, 500, &[] as &[String], None).is_some(),
         "targets survive service shutdown"
     );
+    history_fixture.stop().await;
     reads.shutdown().await;
 }
 
@@ -1704,3 +1706,5 @@ fn malformed_explicit_targets_never_fall_back_to_gram_or_reply_context() {
         Some(Command::Gift(_))
     ));
 }
+#[path = "../../../market-replica/tests/support/history.rs"]
+mod snapshot_history;

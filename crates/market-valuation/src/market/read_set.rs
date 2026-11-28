@@ -123,9 +123,6 @@ impl Observations {
                 .map(|stats| stats.metadata_keys().saturating_sub(1))
                 .sum::<usize>()
     }
-    pub fn renew(&mut self) {
-        self.deadline = Instant::now() + REFRESH_INTERVAL;
-    }
     pub fn expires_at(&mut self, at: jiff::Timestamp) {
         self.expires_at = Some(self.expires_at.map_or(at, |previous| previous.min(at)));
     }
@@ -180,7 +177,7 @@ pub(super) struct ReadSet {
     frames: Vec<(
         crate::SnapshotPolicy,
         market_replica::SnapshotIdentity,
-        jiff::Timestamp,
+        Instant,
         Observations,
     )>,
     failed: bool,
@@ -208,7 +205,7 @@ impl ReadSet {
             self.frames.push((
                 policy,
                 snapshot.identity()?,
-                snapshot.observed_at(),
+                snapshot.observed(),
                 observations,
             ));
         }
@@ -253,38 +250,81 @@ impl ReadSet {
         }
         Ok(())
     }
-    pub fn renew(&mut self) {
-        self.deadline = Instant::now() + REFRESH_INTERVAL;
-        self.live.renew();
+    pub fn renew(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+        self.live.deadline = deadline;
         for (_, _, _, reads) in &mut self.frames {
-            reads.renew();
+            reads.deadline = deadline;
         }
     }
-    pub fn current(&self, snapshot: &ValuationSnapshot) -> Result<bool, ValuationError> {
+    /// Validate once and retain the earliest shared reference deadline on renewal.
+    pub fn current(&self, snapshot: &ValuationSnapshot) -> Result<Option<Instant>, ValuationError> {
         if !self.live.current(snapshot)? {
-            return Ok(false);
+            return Ok(None);
         }
         if Instant::now() < self.deadline {
-            return Ok(true);
+            return Ok(Some(self.deadline));
         }
         if self.failed {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut deadline = Instant::now() + REFRESH_INTERVAL;
         for (policy, identity, at, reads) in &self.frames {
             let selected = match snapshot.select(*policy) {
                 Ok(selected) => selected,
                 Err(_) => {
                     snapshot.check_cancelled()?;
-                    return Ok(false);
+                    return Ok(None);
                 }
             };
             if selected.identity()? != *identity
-                || selected.observed_at() != *at
+                || selected.observed() != *at
                 || !reads.current(&selected)?
             {
-                return Ok(false);
+                return Ok(None);
             }
+            deadline = deadline.min(selected.refresh_after);
         }
-        Ok(true)
+        Ok(Some(deadline))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn early_live_validation_cannot_extend_the_shared_delayed_reference_deadline() {
+        let (_dir, writer) = crate::gift_floor::tests::book();
+        let data = crate::test_support::MarketDataService::start(writer.reader(), 2, 1)
+            .await
+            .unwrap();
+        let snapshot = data.reader.snapshot().unwrap();
+        let selected = snapshot.select(crate::GiftFloor::SNAPSHOT).unwrap();
+        let currency = "GRAM".into();
+        let mut observations = Observations::new();
+        observations
+            .finish(&selected, vec![], &currency, None)
+            .unwrap();
+        let mut reads = ReadSet::new();
+        reads
+            .add(crate::GiftFloor::SNAPSHOT, &selected, observations)
+            .unwrap();
+        reads.finish(&snapshot, vec![], &currency, None).unwrap();
+        // A live dependency may become due before the shared delayed reference.
+        reads.deadline = Instant::now();
+        reads.live.deadline = Instant::now();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        tokio::time::resume();
+        let snapshot = data.reader.snapshot().unwrap();
+        let deadline = reads.current(&snapshot).unwrap().unwrap();
+        assert_eq!(deadline, selected.refresh_after);
+        assert!(deadline < Instant::now() + REFRESH_INTERVAL);
+        reads.renew(deadline);
+        assert_eq!(reads.deadline, selected.refresh_after);
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
     }
 }

@@ -149,8 +149,7 @@ impl Statistics {
         snapshot: &ValuationSnapshot,
     ) -> Result<bool, ValuationError> {
         Ok(snapshot.observed_at().as_millisecond() < self.expires_at_ms
-            && snapshot.dependencies_data_current(&self.dependencies)?
-            && snapshot.observed_at().as_millisecond() < self.expires_at_ms)
+            && snapshot.dependencies_data_current(&self.dependencies)?)
     }
     pub fn read(
         snapshot: &ValuationSnapshot,

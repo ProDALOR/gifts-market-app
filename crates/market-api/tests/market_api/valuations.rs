@@ -1,5 +1,86 @@
 use super::*;
 #[actix_web::test]
+async fn gift_floor_warms_up_without_live_fallback_and_rest_ws_keep_quotes_live() {
+    let (state, runtime, peer, stop) = setup().await;
+    let mut page = slug_page(3);
+    page.cursor = "delay-policy".into();
+    let mut bid = w::Order {
+        id: "live-bid".into(),
+        book: Some(book()),
+        mode: w::OrderMode::Bid as i32,
+        quantity: "3".into(),
+        price: "1".into(),
+        ..Default::default()
+    };
+    bid.observed_at_ms = 1800000000123;
+    page.entities.push(w::Entity {
+        entity: Some(w::entity::Entity::Order(bid)),
+    });
+    peer.page.send_replace(page);
+    checkpoint(&runtime, "delay-policy").await;
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(state))
+            .configure(configure),
+    )
+    .await;
+    let query = serde_json::json!({"target":{"kind":"gift_attributes","collection_id":"tg.gift.123","traits":{"model":"model","backdrop":"b"}},"currency_id":"GRAM","strategies":["gift_floor","ask_floor","best_bid"]});
+    let rest: serde_json::Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/valuations/query")
+            .set_json(&query)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest["results"][0]["error"]["code"], "not_enough_data");
+    assert!(rest["results"][1]["data"]["value"].is_string());
+    assert_eq!(rest["results"][2]["data"]["best"]["value"], "1");
+    let web_dir = peer._directory.path().join("web");
+    std::fs::create_dir_all(&web_dir).unwrap();
+    std::fs::write(web_dir.join("index.html"), "fixture").unwrap();
+    let server = api_server(&runtime, web_dir);
+    let address = server.local_addr().unwrap();
+    let api_stop = CancellationToken::new();
+    let job = tokio::spawn(server.run(api_stop.child_token()));
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+        .await
+        .unwrap();
+    bid_filters::send(
+        &mut socket,
+        serde_json::json!({"type":"request","id":"cold","method":"valuation.query","params":query}),
+    )
+    .await;
+    assert_eq!(
+        bid_filters::frame(&mut socket, "cold", "result").await["data"]["results"],
+        rest["results"]
+    );
+    advance_valuation_refresh().await;
+    let rest: serde_json::Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/valuations/query")
+            .set_json(&query)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(rest["results"][0]["data"]["final_mark"]["value"], "6");
+    bid_filters::send(
+        &mut socket,
+        serde_json::json!({"type":"request","id":"warm","method":"valuation.query","params":query}),
+    )
+    .await;
+    assert_eq!(
+        bid_filters::frame(&mut socket, "warm", "result").await["data"]["results"],
+        rest["results"]
+    );
+    socket.close(None).await.unwrap();
+    api_stop.cancel();
+    job.await.unwrap().unwrap();
+    stop.cancel();
+    runtime.shutdown().await.unwrap();
+}
+#[actix_web::test]
 async fn floor_reads_and_watches_share_collection_scoped_snapshots() {
     let (state, runtime, peer, stop) = setup().await;
     let app = test::init_service(
@@ -303,6 +384,7 @@ async fn unlisted_slug_facts_are_shared_by_rest_websocket_queries_and_watches() 
     }
     peer.page.send_replace(page);
     checkpoint(&runtime, "external-slugs").await;
+    advance_valuation_refresh().await;
     runtime
         .valuation
         .set_gift_resolver(Arc::new(SlugResolver))

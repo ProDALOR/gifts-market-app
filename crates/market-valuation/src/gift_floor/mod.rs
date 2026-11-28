@@ -1,4 +1,4 @@
-//! Individual-gift estimate from the shared current-ask statistics.
+//! Individual-gift estimate from shared delayed ask observations.
 mod calculation;
 mod display;
 mod result;

@@ -141,7 +141,7 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
             .load(std::sync::atomic::Ordering::Relaxed),
         3
     );
-    assert!(!reads.current(&refreshed).unwrap());
+    assert!(reads.current(&refreshed).unwrap().is_none());
     session.clear_group();
     assert_eq!(
         floor(

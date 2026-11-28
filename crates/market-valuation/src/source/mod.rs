@@ -29,6 +29,7 @@ pub struct ValuationSnapshot {
     aliases: std::sync::OnceLock<Result<Arc<market_gifts_hub::AliasCatalog>>>,
     policy: market_replica::SnapshotPolicy,
     observed_at: jiff::Timestamp,
+    observed: tokio::time::Instant,
     references: Arc<references::ReferenceCache>,
     reference: tokio::time::Instant,
     pub(crate) refresh_after: tokio::time::Instant,
@@ -45,16 +46,11 @@ impl ValuationSource {
         }
     }
     pub fn snapshot(&self) -> Result<ValuationSnapshot> {
-        Ok(ValuationSnapshot {
-            reader: self.executor.snapshot()?,
-            cancelled: self.executor.stop_token().child_token(),
-            aliases: Default::default(),
-            policy: Default::default(),
-            observed_at: jiff::Timestamp::now(),
-            references: self.references.clone(),
-            reference: tokio::time::Instant::now(),
-            refresh_after: tokio::time::Instant::now() + crate::floors::REFRESH_INTERVAL,
-        })
+        Ok(ValuationSnapshot::new(
+            self.executor.snapshot()?,
+            self.executor.stop_token().child_token(),
+            self.references.clone(),
+        ))
     }
     pub async fn prepare<T: Send + 'static>(
         &self,
@@ -63,24 +59,37 @@ impl ValuationSource {
         let references = self.references.clone();
         self.executor
             .prepare(move |reader, cancelled| {
-                work(ValuationSnapshot {
-                    reader,
-                    cancelled,
-                    aliases: Default::default(),
-                    policy: Default::default(),
-                    observed_at: jiff::Timestamp::now(),
-                    references,
-                    reference: tokio::time::Instant::now(),
-                    refresh_after: tokio::time::Instant::now() + crate::floors::REFRESH_INTERVAL,
-                })
+                work(ValuationSnapshot::new(reader, cancelled, references))
             })
             .await
     }
 }
 impl ValuationSnapshot {
+    fn new(
+        reader: ReplicaReader,
+        cancelled: CancellationToken,
+        references: Arc<references::ReferenceCache>,
+    ) -> Self {
+        let reference = tokio::time::Instant::now();
+        Self {
+            reader,
+            cancelled,
+            aliases: Default::default(),
+            policy: Default::default(),
+            observed_at: jiff::Timestamp::now(),
+            observed: reference,
+            references,
+            reference,
+            refresh_after: reference + crate::floors::REFRESH_INTERVAL,
+        }
+    }
     /// The eligibility clock belongs to the selected observation, including expirations.
     pub fn observed_at(&self) -> jiff::Timestamp {
         self.observed_at
+    }
+    /// Cache ordering uses monotonic capture time, independent of wall-clock corrections.
+    pub(crate) fn observed(&self) -> tokio::time::Instant {
+        self.observed
     }
     pub(crate) fn policy(&self) -> market_replica::SnapshotPolicy {
         self.policy

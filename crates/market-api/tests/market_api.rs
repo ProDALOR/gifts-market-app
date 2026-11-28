@@ -1,5 +1,7 @@
 #[path = "market_api/aliases.rs"]
 mod aliases;
+#[path = "../../market-replica/tests/support/history.rs"]
+mod history;
 use actix_web::{App, test, web};
 #[path = "market_api/portfolios.rs"]
 mod portfolios;
@@ -179,6 +181,7 @@ fn page(price: &str) -> w::Page {
     }
 }
 struct TestMarket {
+    history: history::History,
     reads: market_replica::ReadRuntime,
     data: MarketDataHandle,
     valuation: market_valuation::ValuationHandle,
@@ -192,6 +195,7 @@ impl TestMarket {
             .await
             .unwrap();
         let stop = CancellationToken::new();
+        let history = history::History::start(replica.reader.clone()).await;
         let reads =
             market_replica::ReadRuntime::new(replica.reader, 8, stop.child_token()).unwrap();
         let data = MarketDataService::start_with_shutdown(reads.handle(), 8, stop.child_token())
@@ -213,6 +217,7 @@ impl TestMarket {
             tokio::spawn(replica.replication.run(hub, stop.child_token())),
         ];
         Self {
+            history,
             data: data.handle,
             reads,
             valuation: registry,
@@ -223,6 +228,7 @@ impl TestMarket {
     }
     async fn shutdown(self) -> Result<(), Status> {
         self.stop.cancel();
+        self.history.stop().await;
         for job in self.jobs {
             job.await.unwrap()?;
         }
@@ -1592,27 +1598,31 @@ async fn checkpoint(runtime: &TestMarket, cursor: &str) {
     .unwrap();
 }
 async fn wait_slug(state: &MarketApi) -> std::sync::Arc<market_valuation::ValuationReport> {
+    let request =
+        serde_json::from_value(gift_query(serde_json::json!("Gift-123"), "GRAM")).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Ok(value) = state
+            if state
                 .valuation(
                     serde_json::from_value(gift_query(serde_json::json!("Gift-123"), "GRAM"))
                         .unwrap(),
                 )
                 .await
+                .is_ok()
             {
-                return value;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap()
+    .unwrap();
+    // Advance outside the lookup timeout so it does not expire with the fixture clock.
+    history::refresh().await;
+    state.valuation(request).await.unwrap()
 }
 async fn advance_valuation_refresh() {
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(60)).await;
-    tokio::time::resume();
+    history::refresh().await;
 }
 #[actix_web::test]
 async fn gift_queries_share_rest_and_websocket_reports_without_repeated_context() {
@@ -1686,6 +1696,10 @@ async fn gift_queries_share_rest_and_websocket_reports_without_repeated_context(
         .unwrap();
     assert_eq!(result["revision"], metadata["revision"]);
     assert_eq!(metadata["purpose"], "estimate");
+    assert_eq!(
+        metadata["snapshot"],
+        serde_json::json!({"type":"delayed","seconds":60})
+    );
     let reference = discovery
         .as_array()
         .unwrap()
@@ -1693,6 +1707,7 @@ async fn gift_queries_share_rest_and_websocket_reports_without_repeated_context(
         .find(|row| row["id"] == "ask_floor")
         .unwrap();
     assert_eq!(reference["purpose"], "reference");
+    assert_eq!(reference["snapshot"], serde_json::json!({"type":"live"}));
     assert_eq!(reference["display"]["fields"][0]["path"], "");
     assert_eq!(metadata["display"]["fields"].as_array().unwrap().len(), 10);
     assert_eq!(metadata["display"]["fields"][0]["id"], "final_mark");
