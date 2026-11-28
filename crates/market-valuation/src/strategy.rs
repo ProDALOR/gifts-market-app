@@ -22,6 +22,8 @@ pub trait Strategy {
     const DOCUMENTATION: &'static str;
     const DISPLAY: crate::DisplayDefinition;
     const PURPOSE: StrategyPurpose = StrategyPurpose::Estimate;
+    /// All observations used by this algorithm come from one selected view.
+    const SNAPSHOT: market_replica::SnapshotPolicy = market_replica::SnapshotPolicy::Live;
     fn evaluate(
         &self,
         input: &Self::Input,
@@ -47,6 +49,7 @@ pub struct StrategyMetadata {
     pub input: InputContract,
     pub display: crate::DisplayDefinition,
     pub purpose: StrategyPurpose,
+    pub snapshot: market_replica::SnapshotPolicy,
 }
 impl StrategyMetadata {
     const fn of<S: Strategy>() -> Self {
@@ -58,6 +61,7 @@ impl StrategyMetadata {
             input: S::Input::CONTRACT,
             display: S::DISPLAY,
             purpose: S::PURPOSE,
+            snapshot: S::SNAPSHOT,
         }
     }
 }
@@ -110,6 +114,20 @@ pub(crate) fn registration(id: &str) -> Option<&'static Registration> {
     REGISTRY.iter().find(|entry| entry.metadata.id == id)
 }
 impl Registration {
+    #[cfg(test)]
+    pub(crate) fn for_test<S: Strategy<Output = crate::FloorValuation>>() -> Self
+    where
+        S: Default,
+    {
+        Self {
+            metadata: StrategyMetadata::of::<S>(),
+            evaluate: |target, period, context| {
+                S::default()
+                    .evaluate(&S::Input::resolve(target, period)?, context)
+                    .map(StrategyValuation::AskFloor)
+            },
+        }
+    }
     pub(crate) fn metadata(&self) -> &StrategyMetadata {
         &self.metadata
     }
@@ -119,7 +137,9 @@ impl Registration {
         period: Option<ExecutionPeriod>,
         context: &ValuationContext<'_>,
     ) -> Result<StrategyValuation, ValuationError> {
-        (self.evaluate)(target, period, context)
+        context.with_snapshot(self.metadata.snapshot, &target, |selected| {
+            (self.evaluate)(target.clone(), period, selected)
+        })
     }
 }
 #[cfg(test)]

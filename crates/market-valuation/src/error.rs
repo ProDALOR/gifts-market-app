@@ -40,6 +40,9 @@ impl ValuationError {
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(ValuationErrorCode::InvalidQuery, message)
     }
+    pub fn not_enough_data(message: impl Into<String>) -> Self {
+        Self::new(ValuationErrorCode::NotEnoughData, message)
+    }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(ValuationErrorCode::Unavailable, message)
     }

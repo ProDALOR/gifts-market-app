@@ -89,7 +89,7 @@ impl Strategy for BestBid {
     ) -> Result<Self::Output, ValuationError> {
         let target = input.target();
         let orders = context.bid_orders(target.collection().expect("single selection"))?;
-        let now = jiff::Timestamp::now();
+        let now = context.snapshot().observed_at();
         let find = |accept: &dyn Fn(&GiftTarget) -> bool| -> Result<BidQuote, ValuationError> {
             for order in orders.iter() {
                 context.snapshot().check_cancelled()?;

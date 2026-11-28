@@ -2,6 +2,9 @@
 mod actor;
 mod batch;
 use batch::evaluate_strategies;
+#[cfg(test)]
+#[path = "../strategy_snapshot_tests.rs"]
+mod strategy_snapshot_tests;
 pub(crate) use batch::{BatchInput, evaluate_batch};
 pub use batch::{
     MAX_VALUATION_BATCH, ValuationBatchItem, ValuationBatchQuery, ValuationBatchReport,

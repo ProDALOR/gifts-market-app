@@ -148,9 +148,9 @@ impl Statistics {
         &self,
         snapshot: &ValuationSnapshot,
     ) -> Result<bool, ValuationError> {
-        Ok(jiff::Timestamp::now().as_millisecond() < self.expires_at_ms
+        Ok(snapshot.observed_at().as_millisecond() < self.expires_at_ms
             && snapshot.dependencies_data_current(&self.dependencies)?
-            && jiff::Timestamp::now().as_millisecond() < self.expires_at_ms)
+            && snapshot.observed_at().as_millisecond() < self.expires_at_ms)
     }
     pub fn read(
         snapshot: &ValuationSnapshot,
@@ -161,7 +161,7 @@ impl Statistics {
         snapshot.require_currency(&scope.currency)?;
         let mut stats = Self {
             scope: scope.clone(),
-            evaluated_at: jiff::Timestamp::now(),
+            evaluated_at: snapshot.observed_at(),
             known_models: if preparation == Preparation::Traits {
                 snapshot.model_ids(&scope.collection)?
             } else {

@@ -384,7 +384,7 @@ async fn summary_and_traits_have_one_owner_and_one_refresh_deadline() {
     assert_eq!(cache.lock().unwrap().books.len(), 1);
     assert!(Arc::ptr_eq(
         &summary.statistics,
-        &cache.lock().unwrap().books[&scope].summary
+        &cache.lock().unwrap().books[&(crate::SnapshotPolicy::Live, scope.clone())].summary
     ));
     writer
         .apply(w::Batch {
@@ -570,10 +570,16 @@ async fn trait_lru_eviction_keeps_summaries_and_ignores_summary_hits() {
                 let index = cache.lock().unwrap();
                 assert_eq!(index.books.len(), TRAIT_CACHE_LIMIT + 1);
                 assert!(
-                    index.books[&cache_scope(0)].traits.is_none(),
+                    index.books[&(crate::SnapshotPolicy::Live, cache_scope(0))]
+                        .traits
+                        .is_none(),
                     "Summary access cannot make unused traits recent"
                 );
-                assert!(index.books[&cache_scope(1)].traits.is_some());
+                assert!(
+                    index.books[&(crate::SnapshotPolicy::Live, cache_scope(1))]
+                        .traits
+                        .is_some()
+                );
                 assert_eq!(
                     index
                         .books
@@ -599,7 +605,7 @@ async fn trait_lru_eviction_keeps_summaries_and_ignores_summary_hits() {
                     .statistics
             ));
             assert!(
-                cache.lock().unwrap().books[&cache_scope(2)]
+                cache.lock().unwrap().books[&(crate::SnapshotPolicy::Live, cache_scope(2))]
                     .traits
                     .is_none()
             );
@@ -635,18 +641,32 @@ async fn summary_sweeps_preserve_loaded_traits_within_the_total_entry_budget() {
             }
             let index = cache.lock().unwrap();
             assert_eq!(index.books.len(), COLLECTION_CACHE_LIMIT);
-            assert!(!index.books.contains_key(&cache_scope(0)));
-            assert!(!index.books.contains_key(&cache_scope(1)));
             assert!(
-                index
+                !index
                     .books
-                    .contains_key(&cache_scope(COLLECTION_CACHE_LIMIT))
+                    .contains_key(&(crate::SnapshotPolicy::Live, cache_scope(0)))
             );
+            assert!(
+                !index
+                    .books
+                    .contains_key(&(crate::SnapshotPolicy::Live, cache_scope(1)))
+            );
+            assert!(index.books.contains_key(&(
+                crate::SnapshotPolicy::Live,
+                cache_scope(COLLECTION_CACHE_LIMIT)
+            )));
             assert!(Arc::ptr_eq(
                 &traits.statistics,
-                &index.books[&selected].traits.as_ref().unwrap().statistics
+                &index.books[&(crate::SnapshotPolicy::Live, selected.clone())]
+                    .traits
+                    .as_ref()
+                    .unwrap()
+                    .statistics
             ));
-            assert_eq!(traits.refresh_after, index.books[&selected].refresh_after);
+            assert_eq!(
+                traits.refresh_after,
+                index.books[&(crate::SnapshotPolicy::Live, selected.clone())].refresh_after
+            );
         })
         .await
         .unwrap();
@@ -696,7 +716,7 @@ async fn background_summary_refresh_does_not_promote_trait_recency() {
             cache.collection(&snapshot, &cache_scope(0)).unwrap();
             assert!(!Arc::ptr_eq(
                 &first,
-                &cache.lock().unwrap().books[&cache_scope(0)]
+                &cache.lock().unwrap().books[&(crate::SnapshotPolicy::Live, cache_scope(0))]
                     .traits
                     .as_ref()
                     .unwrap()
@@ -706,7 +726,7 @@ async fn background_summary_refresh_does_not_promote_trait_recency() {
                 .get(&snapshot, &cache_scope(TRAIT_CACHE_LIMIT))
                 .unwrap();
             assert!(
-                cache.lock().unwrap().books[&cache_scope(0)]
+                cache.lock().unwrap().books[&(crate::SnapshotPolicy::Live, cache_scope(0))]
                     .traits
                     .is_none(),
                 "A background rebuild does not count as selecting its traits"
@@ -797,7 +817,7 @@ async fn older_pinned_preparation_cannot_overwrite_a_newer_collection_generation
             assert_ne!(stale.collection.price.as_ref().unwrap().as_str(), "1");
             assert!(Arc::ptr_eq(
                 &fresh,
-                &cache.lock().unwrap().books[&scope]
+                &cache.lock().unwrap().books[&(crate::SnapshotPolicy::Live, scope.clone())]
                     .traits
                     .as_ref()
                     .unwrap()

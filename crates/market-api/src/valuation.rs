@@ -103,6 +103,21 @@ pub struct StrategyResponse {
     pub documentation_revision: String,
     pub input: InputRequirements,
     pub purpose: market_valuation::StrategyPurpose,
+    pub snapshot: StrategySnapshot,
+}
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StrategySnapshot {
+    Live,
+    Delayed { seconds: u32 },
+}
+impl From<market_valuation::SnapshotPolicy> for StrategySnapshot {
+    fn from(policy: market_valuation::SnapshotPolicy) -> Self {
+        match policy {
+            market_valuation::SnapshotPolicy::Live => Self::Live,
+            market_valuation::SnapshotPolicy::Delayed { seconds } => Self::Delayed { seconds },
+        }
+    }
 }
 impl From<&market_valuation::StrategyMetadata> for StrategyResponse {
     fn from(metadata: &market_valuation::StrategyMetadata) -> Self {
@@ -115,12 +130,14 @@ impl From<&market_valuation::StrategyMetadata> for StrategyResponse {
                     InputRequirements::from(metadata.input),
                     metadata.display,
                     metadata.purpose,
+                    metadata.snapshot,
                 ))
                 .expect("static strategy contract serializes"),
             ),
             display: metadata.display,
             input: metadata.input.into(),
             purpose: metadata.purpose,
+            snapshot: metadata.snapshot.into(),
             documentation_revision: content_revision(metadata.documentation.as_bytes()),
             documentation_url: format!("/valuations/strategies/{}/documentation", metadata.id),
         }
@@ -248,6 +265,7 @@ mod tests {
         fn entries(documentation: &'static str) -> [market_valuation::StrategyMetadata; 2] {
             [
                 market_valuation::StrategyMetadata {
+                    snapshot: Default::default(),
                     purpose: market_valuation::StrategyPurpose::Estimate,
                     id: "one",
                     name: "One",
@@ -257,6 +275,7 @@ mod tests {
                     display: market_valuation::strategy("ask_floor").unwrap().display,
                 },
                 market_valuation::StrategyMetadata {
+                    snapshot: Default::default(),
                     purpose: market_valuation::StrategyPurpose::Estimate,
                     id: "two",
                     name: "Two",

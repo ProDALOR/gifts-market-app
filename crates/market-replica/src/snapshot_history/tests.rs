@@ -1,0 +1,329 @@
+use super::*;
+use crate::{
+    ReplicaWriter, SyncState,
+    test_support::{catalog, entity, order, upsert},
+};
+use market_hub_protocol::wire as w;
+
+fn replica() -> (tempfile::TempDir, ReplicaWriter) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(dir.path(), "history-test").unwrap();
+    let mut snapshot = writer.begin_snapshot().unwrap();
+    snapshot.append(&catalog()).unwrap();
+    snapshot
+        .append(&[upsert(entity(w::entity::Entity::Order(order(
+            "one", "10", None,
+        ))))])
+        .unwrap();
+    writer
+        .install_snapshot(snapshot.finish("initial").unwrap())
+        .unwrap();
+    (dir, writer)
+}
+fn price(reader: &ReplicaReader) -> String {
+    let view = reader.view().unwrap();
+    let key = crate::state::entity_key(&entity(w::entity::Entity::Order(order("one", "0", None))))
+        .unwrap();
+    crate::state::order(view.state.entity(&key).unwrap())
+        .unwrap()
+        .price
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_selection_uses_cutoff_and_shares_immutable_roots_without_blocking_live() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 10 })
+            .is_err()
+    );
+    task.capture().unwrap();
+    let captured = reader.view().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    writer
+        .apply(w::Batch {
+            cursor: "new".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "one", "20", None,
+            ))))],
+        })
+        .unwrap();
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let old = reader
+        .snapshot_for(SnapshotPolicy::Delayed { seconds: 10 })
+        .unwrap();
+    assert_eq!(price(&old.reader), "10");
+    assert_eq!(
+        price(&reader.snapshot_for(SnapshotPolicy::Live).unwrap().reader),
+        "20"
+    );
+    assert!(Arc::ptr_eq(&old.reader.view().unwrap(), &captured));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        price(
+            &reader
+                .snapshot_for(SnapshotPolicy::Delayed { seconds: 10 })
+                .unwrap()
+                .reader
+        ),
+        "20"
+    );
+    assert_eq!(
+        price(&old.reader),
+        "10",
+        "a calculation keeps its pinned view"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_enforces_count_age_and_bytes_and_dropped_owner_releases_views() {
+    let (_dir, writer) = replica();
+    let reader = writer.reader();
+    let weight = reader.view().unwrap().history_weight();
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_snapshots: 3,
+            max_bytes: weight * 2,
+            retention: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .unwrap();
+    for _ in 0..4 {
+        task.capture().unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    {
+        let retained = reader.0.history.retained.lock().unwrap();
+        assert_eq!(retained.entries.len(), 2);
+        assert_eq!(retained.bytes, weight * 2);
+    }
+    tokio::time::advance(Duration::from_secs(15)).await;
+    task.capture().unwrap();
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 1);
+    drop(task);
+    assert_eq!(reader.0.history.retained.lock().unwrap().bytes, 0);
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes: weight - 1,
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    assert!(reader.0.history.retained.lock().unwrap().entries.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_rejects_old_dataset_but_failed_publication_does_not_clear_history() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    writer.fail_publish_once = true;
+    assert!(
+        writer
+            .apply(w::Batch {
+                cursor: "retry".into(),
+                changes: vec![]
+            })
+            .is_err()
+    );
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 5 })
+            .is_ok()
+    );
+    writer.resume_cursor().unwrap();
+    let mut replacement = writer.begin_snapshot().unwrap();
+    replacement.append(&catalog()).unwrap();
+    writer
+        .install_snapshot(replacement.finish("replacement").unwrap())
+        .unwrap();
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 5 })
+            .is_err()
+    );
+    task.capture().unwrap();
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 1);
+}
+
+#[tokio::test]
+async fn worker_is_single_owned_cancelled_and_drained() {
+    let (_dir, writer) = replica();
+    let reader = writer.reader();
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    assert!(reader.snapshot_history(Default::default()).is_err());
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(task.run(stop.clone()));
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    assert!(reader.0.history.retained.lock().unwrap().entries.is_empty());
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    reader.1.cancel();
+    task.run(CancellationToken::new()).await.unwrap();
+    assert_eq!(reader.status().state, SyncState::Live);
+    assert!(reader.snapshot_for(SnapshotPolicy::Live).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_execution_reads_stay_at_the_same_checkpoint_as_active_orders() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let task = reader.snapshot_history(Default::default()).unwrap();
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    writer
+        .apply(w::Batch {
+            cursor: "sale".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "one",
+                "20",
+                Some(1000),
+            ))))],
+        })
+        .unwrap();
+    let previous = reader
+        .snapshot_for(SnapshotPolicy::Delayed { seconds: 5 })
+        .unwrap();
+    let history = crate::test_support::read(w::ReadMode::Live as i32, true);
+    assert!(
+        previous
+            .reader
+            .read(history.clone())
+            .unwrap()
+            .page
+            .entities
+            .is_empty()
+    );
+    assert_eq!(price(&previous.reader), "10");
+    assert_eq!(reader.read(history).unwrap().page.entities.len(), 1);
+    assert!(
+        reader
+            .view()
+            .unwrap()
+            .state
+            .entity(
+                &crate::state::entity_key(&entity(w::entity::Entity::Order(order(
+                    "one", "0", None
+                ))))
+                .unwrap()
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_and_disconnected_history_expires_without_recording_stale_observations() {
+    let (_dir, writer) = replica();
+    let reader = writer.reader();
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_snapshots: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    for _ in 0..4 {
+        task.capture().unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 2);
+    writer.mark(SyncState::Stale);
+    tokio::time::advance(Duration::from_secs(301)).await;
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 1 })
+            .is_err(),
+        "expired history is rejected even before cleanup runs"
+    );
+    task.capture().unwrap();
+    assert_eq!(reader.0.history.retained.lock().unwrap().bytes, 0);
+    writer.mark(SyncState::Live);
+    task.capture().unwrap();
+    assert!(
+        reader
+            .snapshot_for(SnapshotPolicy::Delayed { seconds: 1 })
+            .is_err(),
+        "reconnecting does not manufacture old observations"
+    );
+    drop(task);
+    for invalid in [
+        SnapshotHistoryConfig {
+            interval: Duration::ZERO,
+            ..Default::default()
+        },
+        SnapshotHistoryConfig {
+            retention: Duration::ZERO,
+            ..Default::default()
+        },
+        SnapshotHistoryConfig {
+            max_snapshots: 0,
+            ..Default::default()
+        },
+        SnapshotHistoryConfig {
+            max_bytes: 0,
+            ..Default::default()
+        },
+        SnapshotHistoryConfig {
+            retention: Duration::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(reader.snapshot_history(invalid).is_err());
+    }
+    assert!(
+        reader.snapshot_history(Default::default()).is_ok(),
+        "invalid configuration does not claim the worker lease"
+    );
+}
+
+#[test]
+fn memory_accounting_follows_replacement_terminal_orders_and_restore() {
+    let (dir, mut writer) = replica();
+    let before = writer.reader().view().unwrap().state.history_weight();
+    for cursor in ["same-one", "same-two"] {
+        writer
+            .apply(w::Batch {
+                cursor: cursor.into(),
+                changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                    "one", "10", None,
+                ))))],
+            })
+            .unwrap();
+        assert_eq!(
+            writer.reader().view().unwrap().state.history_weight(),
+            before
+        );
+    }
+    writer
+        .apply(w::Batch {
+            cursor: "larger".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "one", "10000", None,
+            ))))],
+        })
+        .unwrap();
+    assert!(writer.reader().view().unwrap().state.history_weight() > before);
+    writer
+        .apply(w::Batch {
+            cursor: "executed".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "one",
+                "10000",
+                Some(1000),
+            ))))],
+        })
+        .unwrap();
+    let final_weight = writer.reader().view().unwrap().state.history_weight();
+    assert!(final_weight < before);
+    drop(writer);
+    let restored = ReplicaWriter::open(dir.path(), "history-test").unwrap();
+    assert_eq!(
+        restored.reader().view().unwrap().state.history_weight(),
+        final_weight
+    );
+}

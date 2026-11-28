@@ -57,6 +57,16 @@ impl MarketRuntime {
         let reads = market_replica::ReadRuntime::new(market.reader, query_limit, stop.clone())?;
         let services = async {
             ensure!(!supervisor.is_stopping(), "Application is stopping");
+            let history = reads
+                .handle()
+                .reader()
+                .snapshot_history(Default::default())?;
+            let history_stop = supervisor.token();
+            supervisor.spawn_critical(TaskKind::SnapshotHistory, async move {
+                history.run(history_stop).await.map_err(|error| {
+                    tracing::error!(%error, "snapshot history stopped");
+                })
+            })?;
             let starting = std::time::Instant::now();
             tracing::info!("starting market data actors");
             let data = market_actors::MarketDataService::start_with_shutdown(

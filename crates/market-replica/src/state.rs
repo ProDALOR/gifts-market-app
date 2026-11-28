@@ -3,6 +3,7 @@ pub use crate::types::Key;
 use crate::types::{EntityKind, OrderMode};
 use im::OrdMap;
 use market_hub_protocol::wire as w;
+use prost::Message;
 use rust_decimal::Decimal;
 use std::{
     borrow::Cow,
@@ -58,8 +59,15 @@ pub fn decimal(value: &str) -> Result<Decimal, Status> {
 pub struct State {
     metadata: OrdMap<Key, Arc<w::Entity>>,
     books: BookIndex,
+    history_weight: usize,
 }
 impl State {
+    pub(crate) fn history_weight(&self) -> usize {
+        self.history_weight
+    }
+    fn entity_weight(entity: &w::Entity) -> usize {
+        entity.encoded_len().saturating_mul(4).saturating_add(1024)
+    }
     pub fn apply<'a>(
         &mut self,
         changes: impl IntoIterator<Item = &'a w::Change>,
@@ -139,13 +147,17 @@ impl State {
             return Ok(());
         }
         let entity = Arc::new(entity);
+        let weight = Self::entity_weight(&entity);
         if key.kind == EntityKind::Order {
-            return self.books.insert_restored(key, &entity);
+            self.books.insert_restored(key, &entity)?;
+            self.history_weight = self.history_weight.saturating_add(weight);
+            return Ok(());
         }
         if let Some(w::entity::Entity::Feed(feed)) = &entity.entity {
             self.books.upsert_feed(&key, feed);
         }
         self.metadata.insert(key, entity);
+        self.history_weight = self.history_weight.saturating_add(weight);
         Ok(())
     }
     fn upsert_entity(&mut self, entity: Cow<'_, w::Entity>) -> Result<(), Status> {
@@ -157,30 +169,45 @@ impl State {
         {
             return self.remove(&key);
         }
-        if self
-            .entity(&key)
-            .is_some_and(|old| old.as_ref() == entity.as_ref())
-        {
+        let previous = self.entity(&key);
+        if previous.is_some_and(|old| old.as_ref() == entity.as_ref()) {
             return Ok(());
         }
+        let old_weight = previous.map_or(0, |old| Self::entity_weight(old));
         let entity = Arc::new(entity.into_owned());
+        let weight = Self::entity_weight(&entity);
         if key.kind == EntityKind::Order {
-            return self.books.upsert_order(key, &entity);
+            self.books.upsert_order(key, &entity)?;
+            self.history_weight = self
+                .history_weight
+                .saturating_sub(old_weight)
+                .saturating_add(weight);
+            return Ok(());
         }
         if let Some(w::entity::Entity::Feed(feed)) = &entity.entity {
             self.books.upsert_feed(&key, feed);
         }
         self.metadata.insert(key, entity);
+        self.history_weight = self
+            .history_weight
+            .saturating_sub(old_weight)
+            .saturating_add(weight);
         Ok(())
     }
     pub fn remove(&mut self, key: &Key) -> Result<(), Status> {
+        let weight = self
+            .entity(key)
+            .map_or(0, |entity| Self::entity_weight(entity));
         if key.kind == EntityKind::Order {
-            return self.books.remove(key);
+            self.books.remove(key)?;
+            self.history_weight = self.history_weight.saturating_sub(weight);
+            return Ok(());
         }
         if key.kind == EntityKind::Feed {
             self.books.remove_feed(key);
         }
         self.metadata.remove(key);
+        self.history_weight = self.history_weight.saturating_sub(weight);
         Ok(())
     }
 }

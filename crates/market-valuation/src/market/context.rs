@@ -7,6 +7,7 @@ use crate::{
 };
 use market_gifts::{CollectionId, CurrencyId, GiftOrder, OrderSource, ResolvedGiftOrderQuery};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -28,7 +29,7 @@ type PairFloorCache = BTreeMap<
     Result<crate::FloorValuation, ValuationError>,
 >;
 pub struct ValuationContext<'a> {
-    snapshot: &'a ValuationSnapshot,
+    snapshot: Cow<'a, ValuationSnapshot>,
     currency: &'a CurrencyId,
     books: &'a BookCache,
     executions: RefCell<ExecutionCache>,
@@ -37,10 +38,19 @@ pub struct ValuationContext<'a> {
     matching_floors: RefCell<MatchingFloorCache>,
     bids: RefCell<BTreeMap<CollectionId, Result<Arc<Vec<GiftOrder>>, ValuationError>>>,
     pub(super) reads: RefCell<super::read_set::ReadSet>,
+    delayed:
+        RefCell<BTreeMap<crate::SnapshotPolicy, Result<Box<ValuationContext<'a>>, ValuationError>>>,
 }
 impl<'a> ValuationContext<'a> {
     pub(crate) fn new(
         snapshot: &'a ValuationSnapshot,
+        currency: &'a CurrencyId,
+        books: &'a BookCache,
+    ) -> Self {
+        Self::from_snapshot(Cow::Borrowed(snapshot), currency, books)
+    }
+    fn from_snapshot(
+        snapshot: Cow<'a, ValuationSnapshot>,
         currency: &'a CurrencyId,
         books: &'a BookCache,
     ) -> Self {
@@ -54,10 +64,57 @@ impl<'a> ValuationContext<'a> {
             matching_floors: Default::default(),
             bids: Default::default(),
             reads: RefCell::new(super::read_set::ReadSet::new()),
+            delayed: Default::default(),
         }
     }
     pub fn snapshot(&self) -> &ValuationSnapshot {
-        self.snapshot
+        &self.snapshot
+    }
+    pub(crate) fn with_snapshot<T>(
+        &self,
+        policy: crate::SnapshotPolicy,
+        target: &super::ResolvedTarget,
+        work: impl FnOnce(&ValuationContext<'_>) -> Result<T, ValuationError>,
+    ) -> Result<T, ValuationError> {
+        if policy == self.snapshot.policy() {
+            return work(self);
+        }
+        let mut contexts = self.delayed.borrow_mut();
+        let context = contexts
+            .entry(policy)
+            .or_insert_with(|| {
+                let snapshot = self.snapshot.select(policy)?;
+                Ok(Box::new(Self::from_snapshot(
+                    Cow::Owned(snapshot),
+                    self.currency,
+                    self.books,
+                )))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let result = work(context);
+        let collections = match target {
+            super::ResolvedTarget::Catalog(selection) => selection.collection_ids.clone(),
+            target => vec![target.collection().expect("single selection").clone()],
+        };
+        context
+            .reads
+            .borrow_mut()
+            .finish(context.snapshot(), collections, self.currency, None)?;
+        result
+    }
+    pub(super) fn into_reads(self) -> Result<super::read_set::ReadSet, ValuationError> {
+        let mut reads = self.reads.into_inner();
+        for (policy, context) in self.delayed.into_inner() {
+            match context {
+                Ok(context) => {
+                    let identity = context.snapshot.identity()?;
+                    reads.delayed(policy, identity, context.into_reads()?);
+                }
+                Err(_) => reads.missing_history(),
+            }
+        }
+        Ok(reads)
     }
     pub fn currency(&self) -> &CurrencyId {
         self.currency
@@ -82,7 +139,7 @@ impl<'a> ValuationContext<'a> {
             return Ok(stats.clone());
         }
         let result = self.books.get(
-            self.snapshot,
+            &self.snapshot,
             &BookScope {
                 collection: collection.clone(),
                 currency: self.currency.clone(),
@@ -121,7 +178,7 @@ impl<'a> ValuationContext<'a> {
         }
         let value = self
             .floor_statistics(collection)?
-            .pair_floor(self.snapshot, model, backdrop);
+            .pair_floor(&self.snapshot, model, backdrop);
         self.pairs.borrow_mut().insert(key, value.clone());
         value
     }
@@ -141,7 +198,7 @@ impl<'a> ValuationContext<'a> {
             return Ok(stats.clone());
         }
         let stats = self.books.collection(
-            self.snapshot,
+            &self.snapshot,
             &BookScope {
                 collection: collection.clone(),
                 currency: self.currency.clone(),
@@ -160,7 +217,7 @@ impl<'a> ValuationContext<'a> {
         self.observe(query)?;
         let page = self.snapshot.valuation_orders(query, continuation)?;
         if query.source != OrderSource::History {
-            let now = jiff::Timestamp::now();
+            let now = self.snapshot.observed_at();
             if let Some(expiry) = page
                 .data
                 .iter()
@@ -176,7 +233,7 @@ impl<'a> ValuationContext<'a> {
     }
 
     fn observe(&self, query: &ResolvedGiftOrderQuery) -> Result<(), ValuationError> {
-        self.reads.borrow_mut().observe(self.snapshot, query)
+        self.reads.borrow_mut().observe(&self.snapshot, query)
     }
 
     /// Batches and all reference scopes share one bounded bid projection per collection.
@@ -223,7 +280,7 @@ impl<'a> ValuationContext<'a> {
                 }
                 token = page.next_page_token;
             }
-            let now = jiff::Timestamp::now();
+            let now = self.snapshot.observed_at();
             rows.retain(|order| {
                 order.quantity > 0
                     && order.price.decimal() > rust_decimal::Decimal::ZERO

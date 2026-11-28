@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 const TRAIT_CACHE_LIMIT: usize = 8;
 const COLLECTION_CACHE_LIMIT: usize = 512;
+type CacheKey = (crate::SnapshotPolicy, BookScope);
 
 pub(crate) struct StatisticsRead {
     pub statistics: Arc<Statistics>,
@@ -26,6 +27,7 @@ struct CachedTraits {
 #[derive(Clone)]
 struct CachedBook {
     generation: u64,
+    identity: market_replica::SnapshotIdentity,
     summary: Arc<Statistics>,
     traits: Option<CachedTraits>,
     refresh_after: Instant,
@@ -50,17 +52,17 @@ impl CachedBook {
 }
 #[derive(Default)]
 struct Index {
-    books: HashMap<BookScope, CachedBook>,
+    books: HashMap<CacheKey, CachedBook>,
     clock: u64,
-    gates: HashMap<BookScope, Weak<Mutex<()>>>,
+    gates: HashMap<CacheKey, Weak<Mutex<()>>>,
 }
 impl Index {
-    fn active(&self, scope: &BookScope) -> bool {
+    fn active(&self, scope: &CacheKey) -> bool {
         self.gates
             .get(scope)
             .is_some_and(|gate| gate.strong_count() > 0)
     }
-    fn gate(&mut self, scope: &BookScope) -> Arc<Mutex<()>> {
+    fn gate(&mut self, scope: &CacheKey) -> Arc<Mutex<()>> {
         if self.gates.len() > COLLECTION_CACHE_LIMIT {
             self.gates.retain(|_, gate| gate.strong_count() > 0);
         }
@@ -76,7 +78,7 @@ impl Index {
         self.clock += 1;
         self.clock
     }
-    fn insert(&mut self, scope: BookScope, entry: CachedBook) {
+    fn insert(&mut self, scope: CacheKey, entry: CachedBook) {
         let has_traits = entry.traits.is_some();
         self.books.insert(scope, entry);
         while has_traits
@@ -143,16 +145,18 @@ impl BookCache {
         scope: &BookScope,
         requested: Preparation,
     ) -> Result<StatisticsRead, ValuationError> {
-        let gate = self.lock()?.gate(scope);
+        let key = (snapshot.policy(), scope.clone());
+        let gate = self.lock()?.gate(&key);
         let _preparation = gate
             .lock()
             .map_err(|_| ValuationError::unavailable("Valuation preparation failed"))?;
         snapshot.check_cancelled()?;
         let generation = snapshot.generation()?;
+        let identity = snapshot.identity()?;
         let previous = {
             let mut index = self.lock()?;
             let used = index.touch();
-            index.books.get_mut(scope).map(|entry| {
+            index.books.get_mut(&key).map(|entry| {
                 entry.used = used;
                 if requested == Preparation::Traits
                     && let Some(traits) = &mut entry.traits
@@ -167,19 +171,21 @@ impl BookCache {
         let publish = previous
             .as_ref()
             .is_none_or(|entry| entry.generation <= generation);
-        let previous = previous.filter(|_| publish);
+        let previous = previous.filter(|entry| publish && entry.identity.same_dataset(identity));
         if let Some(entry) = &previous
             && let Some(mut read) = entry.read(requested)
         {
             let due = Instant::now() >= entry.refresh_after;
-            if !due || entry.prepared().data_current(snapshot)? {
+            let same_observation = snapshot.policy() == crate::SnapshotPolicy::Live;
+            if (!due && same_observation) || entry.prepared().data_current(snapshot)? {
                 if due {
                     snapshot.check_cancelled()?;
                     read.refresh_after = Instant::now() + REFRESH_INTERVAL;
                     let mut index = self.lock()?;
-                    let entry = index.books.get_mut(scope).expect("validated book");
+                    let entry = index.books.get_mut(&key).expect("validated book");
                     entry.refresh_after = read.refresh_after;
                     entry.generation = generation;
+                    entry.identity = identity;
                 }
                 return Ok(read);
             }
@@ -224,6 +230,7 @@ impl BookCache {
         });
         let entry = CachedBook {
             generation,
+            identity,
             summary,
             traits,
             refresh_after: Instant::now() + REFRESH_INTERVAL,
@@ -231,7 +238,7 @@ impl BookCache {
         };
         let read = entry.read(requested).expect("prepared projection");
         if publish {
-            index.insert(scope.clone(), entry);
+            index.insert(key, entry);
         }
         Ok(read)
     }

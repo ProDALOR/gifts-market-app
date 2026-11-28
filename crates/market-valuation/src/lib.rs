@@ -9,6 +9,7 @@ pub use gift_floor::{GiftFloor, GiftFloorBasis, GiftFloorValuation};
 mod best_bid;
 mod strategy;
 pub use best_bid::{BestBid, BestBidValuation, BidOrder, BidQuote, BidReferences};
+pub use market_replica::SnapshotPolicy;
 pub use strategy::{
     Strategy, StrategyMetadata, StrategyPurpose, strategies, strategies_for, strategy,
 };

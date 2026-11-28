@@ -64,7 +64,7 @@ pub(crate) fn matching_ask_floor(
             context.snapshot().check_cancelled()?;
             if order
                 .expires_at
-                .is_some_and(|expiry| expiry <= jiff::Timestamp::now())
+                .is_some_and(|expiry| expiry <= context.snapshot().observed_at())
                 || !eligible(&order, target)
             {
                 continue;

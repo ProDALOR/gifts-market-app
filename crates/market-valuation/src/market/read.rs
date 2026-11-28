@@ -60,7 +60,7 @@ impl ValuationRead {
         let results =
             evaluate_strategies(target.clone(), &input.strategies, input.period, &context)?;
         snapshot.check_cancelled()?;
-        let mut reads = context.reads.into_inner();
+        let mut reads = context.into_reads()?;
         reads.finish(
             snapshot,
             collections,

@@ -9,6 +9,13 @@ use std::sync::Arc;
 use tokio::time::Instant;
 #[derive(Clone)]
 pub(super) struct ReadSet {
+    dataset: Option<market_replica::SnapshotIdentity>,
+    delayed: Vec<(
+        crate::SnapshotPolicy,
+        market_replica::SnapshotIdentity,
+        ReadSet,
+    )>,
+    missing_history: bool,
     metadata: Option<ReadDependencies>,
     aliases: Option<market_replica::MetadataRevision>,
     pub(super) statistics: Vec<Arc<Statistics>>,
@@ -19,6 +26,9 @@ pub(super) struct ReadSet {
 impl ReadSet {
     pub fn new() -> Self {
         Self {
+            dataset: None,
+            delayed: vec![],
+            missing_history: false,
             metadata: None,
             aliases: None,
             statistics: vec![],
@@ -70,6 +80,7 @@ impl ReadSet {
         currency: &CurrencyId,
         lookup: Option<&market_gifts_hub::input::GiftLookupInput>,
     ) -> Result<(), ValuationError> {
+        self.dataset = Some(snapshot.identity()?);
         if snapshot.used_aliases() {
             self.aliases = Some(snapshot.alias_revision()?);
         }
@@ -122,14 +133,51 @@ impl ReadSet {
     pub fn renew(&mut self) {
         self.deadline = Instant::now() + REFRESH_INTERVAL;
     }
+    pub fn delayed(
+        &mut self,
+        policy: crate::SnapshotPolicy,
+        identity: market_replica::SnapshotIdentity,
+        reads: Self,
+    ) {
+        self.deadline = self.deadline.min(reads.deadline);
+        self.delayed.push((policy, identity, reads));
+    }
+    pub fn missing_history(&mut self) {
+        self.missing_history = true;
+        self.deadline = self
+            .deadline
+            .min(Instant::now() + std::time::Duration::from_secs(5));
+    }
     pub fn expires_at(&mut self, at: jiff::Timestamp) {
         self.expires_at = Some(self.expires_at.map_or(at, |previous| previous.min(at)));
     }
     pub fn current(&self, snapshot: &ValuationSnapshot) -> Result<bool, ValuationError> {
         snapshot.check_cancelled()?;
+        let identity = snapshot.identity()?;
+        if self
+            .dataset
+            .is_some_and(|dataset| !dataset.same_dataset(identity))
+        {
+            return Ok(false);
+        }
         // Changes and expirations are intentionally sampled at most once a minute.
         if Instant::now() < self.deadline {
             return Ok(true);
+        }
+        if self.missing_history {
+            return Ok(false);
+        }
+        for (policy, identity, reads) in &self.delayed {
+            let selected = match snapshot.select(*policy) {
+                Ok(selected) => selected,
+                Err(error) if error.code() == ValuationErrorCode::NotEnoughData => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
+            if selected.identity()? != *identity || !reads.current(&selected)? {
+                return Ok(false);
+            }
         }
         if let Some(previous) = self.aliases
             && snapshot.alias_revision()? != previous
@@ -138,7 +186,7 @@ impl ReadSet {
         }
         if self
             .expires_at
-            .is_some_and(|at| at <= jiff::Timestamp::now())
+            .is_some_and(|at| at <= snapshot.observed_at())
         {
             return Ok(false);
         }
