@@ -160,6 +160,40 @@ fn local_manifest_reuses_failed_attempt_work_until_the_replica_advances() {
 }
 
 #[test]
+fn restored_current_manifest_skips_a_rescan_and_is_invalidated_by_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let row = ask("listing", "1");
+    let mut writer = ReplicaWriter::open(directory.path(), "manifest-restore").unwrap();
+    seed(&mut writer, &[row.clone(), execution("sale", 1)], "before");
+    drop(writer);
+    let mut writer = ReplicaWriter::open(directory.path(), "manifest-restore").unwrap();
+    let calls = std::cell::Cell::new(0);
+    let actual = writer
+        .local_sync_manifest(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+    // One check for the execution day, one for its first row. An extra check
+    // would mean reopening the current-row scan as well.
+    assert_eq!(calls.get(), 2);
+    let expected = manifest(&[row, execution("sale", 1)]);
+    assert_eq!(actual.as_ref(), expected.blocks);
+    writer
+        .apply(w::Batch {
+            cursor: "after".into(),
+            changes: vec![upsert(ask("listing", "2"))],
+        })
+        .unwrap();
+    writer.resume_cursor().unwrap();
+    let actual = writer.local_sync_manifest(|| Ok(())).unwrap();
+    assert_eq!(
+        actual.as_ref(),
+        manifest(&[ask("listing", "2"), execution("sale", 1)]).blocks
+    );
+}
+
+#[test]
 fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = ReplicaWriter::open(dir.path(), "blocks").unwrap();

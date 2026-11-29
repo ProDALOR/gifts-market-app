@@ -5,13 +5,22 @@ use crate::{
     types::{ActiveMode, RankKey, Sort},
 };
 use im::{OrdMap, OrdSet};
-use market_hub_protocol::wire as w;
+use market_hub_protocol::{
+    sync_blocks::{BlockDigest, BlockId},
+    wire as w,
+};
 use rust_decimal::Decimal;
-use std::{cmp::Reverse, collections::BinaryHeap, ops::Bound, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+    hash::{BuildHasher, RandomState},
+    ops::Bound,
+    sync::Arc,
+};
 use tonic::Status;
 mod attributes;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct Book {
     venue_id: String,
     item_type_id: String,
@@ -22,8 +31,8 @@ struct BookGroup {
     item_type_id: String,
     currency_id: String,
 }
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct BookPartition {
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BookPartition {
     book: Book,
     mode: ActiveMode,
 }
@@ -131,17 +140,66 @@ struct OrderPlacement {
 impl OrderPlacement {
     fn new(order: &w::Order) -> Result<Self, Status> {
         Ok(Self {
-            partition: BookPartition {
-                book: Book::from(
-                    order
-                        .book
-                        .as_ref()
-                        .ok_or_else(|| Status::data_loss("missing book"))?,
-                ),
-                mode: ActiveMode::try_from(order.mode)?,
-            },
+            partition: BookPartition::for_order(order)?,
             ranks: ranks(order)?,
         })
+    }
+}
+
+impl BookPartition {
+    pub(crate) fn for_order(order: &w::Order) -> Result<Self, Status> {
+        Ok(Self {
+            book: Book::from(
+                order
+                    .book
+                    .as_ref()
+                    .ok_or_else(|| Status::data_loss("missing book"))?,
+            ),
+            mode: ActiveMode::try_from(order.mode)?,
+        })
+    }
+
+    pub(crate) fn block_id(&self) -> BlockId {
+        BlockId::Book {
+            venue: self.book.venue_id.clone(),
+            collection: self.book.item_type_id.clone(),
+            currency: self.book.currency_id.clone(),
+            side: match self.mode {
+                ActiveMode::Ask => w::OrderMode::Ask,
+                ActiveMode::Bid => w::OrderMode::Bid,
+            },
+        }
+    }
+}
+
+pub(crate) struct RestoredOrder {
+    location: Arc<BookPartition>,
+    key: Arc<Key>,
+    entity: Arc<w::Entity>,
+}
+
+impl RestoredOrder {
+    pub(crate) fn worker(&self, hash: &RandomState, workers: usize) -> usize {
+        (hash.hash_one(&self.location) % workers as u64) as usize
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RestoredBooks(BTreeMap<Arc<BookPartition>, (PartitionState, BlockDigest)>);
+
+impl RestoredBooks {
+    pub(crate) fn push(
+        &mut self,
+        row: RestoredOrder,
+        payload: Option<&[u8]>,
+    ) -> Result<(), Status> {
+        let ranks = ranks(order(&row.entity).expect("registered order"))?;
+        let (partition, digest) = self.0.entry(row.location).or_default();
+        partition.insert(&row.key, ranks, &row.entity);
+        if let Some(payload) = payload {
+            digest.push(payload);
+        }
+        Ok(())
     }
 }
 
@@ -334,6 +392,11 @@ impl BookIndex {
                 )
             })
     }
+    pub(crate) fn locations(&self) -> impl Iterator<Item = (&Key, &BookPartition)> {
+        self.locations
+            .iter()
+            .map(|(key, partition)| (key.as_ref(), partition.as_ref()))
+    }
     pub fn upsert_order(&mut self, key: Key, entity: &Arc<w::Entity>) -> Result<(), Status> {
         let value = order(entity).ok_or_else(|| Status::data_loss("missing order"))?;
         let next = OrderPlacement::new(value)?;
@@ -373,11 +436,51 @@ impl BookIndex {
         self.insert_placed(Arc::new(key), entity, next);
         Ok(())
     }
+    /// Register the global identity in storage order while a worker builds the
+    /// partition's independent indexes. This BookIndex stays unpublished.
+    pub(crate) fn reserve_restored(
+        &mut self,
+        key: Key,
+        entity: w::Entity,
+    ) -> Result<RestoredOrder, Status> {
+        let partition = BookPartition::for_order(
+            order(&entity).ok_or_else(|| Status::data_loss("missing order"))?,
+        )?;
+        let location = self.locate(partition);
+        let key = Arc::new(key);
+        self.locations.insert(key.clone(), location.clone());
+        Ok(RestoredOrder {
+            location,
+            key,
+            entity: Arc::new(entity),
+        })
+    }
+    pub(crate) fn install_restored(
+        &mut self,
+        books: RestoredBooks,
+        mut blocks: Option<&mut Vec<w::SnapshotBlock>>,
+    ) {
+        for (key, (partition, digest)) in books.0 {
+            if let Some(blocks) = blocks.as_mut() {
+                blocks.push(digest.finish(key.block_id()));
+            }
+            self.partitions.insert(key, Arc::new(partition));
+        }
+    }
     fn insert_placed(&mut self, key: Arc<Key>, entity: &Arc<w::Entity>, next: OrderPlacement) {
-        let location = if let Some((location, _)) = self.partitions.get_key_value(&next.partition) {
+        let location = self.locate(next.partition);
+        let partition = self
+            .partitions
+            .get_mut(&location)
+            .expect("registered partition");
+        Arc::make_mut(partition).insert(&key, next.ranks, entity);
+        self.locations.insert(key, location);
+    }
+    fn locate(&mut self, partition: BookPartition) -> Arc<BookPartition> {
+        if let Some((location, _)) = self.partitions.get_key_value(&partition) {
             Arc::clone(location)
         } else {
-            let book = &next.partition.book;
+            let book = &partition.book;
             if !self.active(book) {
                 self.add_book(book.clone());
                 self.groups
@@ -385,11 +488,10 @@ impl BookIndex {
                     .or_default()
                     .insert(book.clone());
             }
-            Arc::new(next.partition)
-        };
-        let partition = self.partitions.entry(Arc::clone(&location)).or_default();
-        Arc::make_mut(partition).insert(&key, next.ranks, entity);
-        self.locations.insert(key, location);
+            let location = Arc::new(partition);
+            self.partitions.insert(location.clone(), Arc::default());
+            location
+        }
     }
     pub fn upsert_feed(&mut self, key: &Key, feed: &w::Feed) {
         self.remove_feed(key);

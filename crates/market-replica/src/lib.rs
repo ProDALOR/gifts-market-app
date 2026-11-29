@@ -149,7 +149,11 @@ pub struct ReplicaWriter {
 }
 struct CachedManifest {
     change_sequence: Option<u64>,
-    blocks: Arc<[w::SnapshotBlock]>,
+    blocks: ManifestBlocks,
+}
+enum ManifestBlocks {
+    Current(Vec<w::SnapshotBlock>),
+    Complete(Arc<[w::SnapshotBlock]>),
 }
 impl ReplicaWriter {
     pub fn open(directory: &Path, source: &str) -> Result<Self, Status> {
@@ -182,10 +186,16 @@ impl ReplicaWriter {
         staging::discard_interrupted(directory, check)?;
         let history = store.snapshot()?;
         let storage::Checkpoint { cursor, updated_at } = history.checkpoint()?;
+        let mut sync_manifest = None;
         let published = if cursor.is_empty() {
             None
         } else {
-            let state = history.state_checked(check)?;
+            let restored = history.restore_with_manifest(check)?;
+            let state = restored.state;
+            sync_manifest = restored.current_blocks.map(|blocks| CachedManifest {
+                change_sequence: Some(0),
+                blocks: ManifestBlocks::Current(blocks),
+            });
             let started = std::time::Instant::now();
             tracing::info!("rebuilding replica revision indexes");
             let revisions = revisions::Revisions::replaced_checked(None, &state, check)?;
@@ -238,7 +248,7 @@ impl ReplicaWriter {
             reader: replica,
             publication: PublicationState::Current,
             activity_observation: ActivityObservation::Live,
-            sync_manifest: None,
+            sync_manifest,
             persistence: None,
             #[cfg(test)]
             fail_publish_once: false,
@@ -451,19 +461,26 @@ impl ReplicaWriter {
     ) -> Result<Arc<[w::SnapshotBlock]>, Status> {
         let view = self.reader.complete_view()?;
         let change_sequence = view.as_ref().map(|view| view.change_sequence);
-        if let Some(cached) = &self.sync_manifest
-            && cached.change_sequence == change_sequence
-        {
-            return Ok(cached.blocks.clone());
-        }
-        let blocks: Arc<[w::SnapshotBlock]> = self
-            .store
-            .snapshot()?
-            .blocks_with_state(view.as_deref().map(|view| &view.state), check)?
-            .into();
+        let cached = self
+            .sync_manifest
+            .as_ref()
+            .filter(|cached| cached.change_sequence == change_sequence);
+        let blocks: Arc<[w::SnapshotBlock]> = match cached.map(|cached| &cached.blocks) {
+            Some(ManifestBlocks::Complete(blocks)) => return Ok(blocks.clone()),
+            Some(ManifestBlocks::Current(blocks)) => {
+                let mut blocks = blocks.clone();
+                blocks.extend(self.store.snapshot()?.execution_blocks(true, check)?);
+                blocks.into()
+            }
+            None => self
+                .store
+                .snapshot()?
+                .blocks_with_state(view.as_deref().map(|view| &view.state), check)?
+                .into(),
+        };
         self.sync_manifest = Some(CachedManifest {
             change_sequence,
-            blocks: blocks.clone(),
+            blocks: ManifestBlocks::Complete(blocks.clone()),
         });
         Ok(blocks)
     }

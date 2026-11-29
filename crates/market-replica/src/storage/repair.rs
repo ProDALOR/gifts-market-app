@@ -1,9 +1,14 @@
 //! Repair the canonical store from verified blocks under a durable rollback savepoint.
 use super::*;
+use crate::book_index::BookPartition;
 use market_hub_protocol::sync_blocks::{
     BlockDigest, BlockId, DAY_MS, DayCacheRow, ManifestBuilder, cached_day, day, day_cache_row,
 };
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ops::Bound::{Excluded, Included, Unbounded},
+};
 
 impl Snapshot {
     pub(crate) fn blocks(
@@ -27,19 +32,75 @@ impl Snapshot {
         cache: bool,
         check: impl Fn() -> Result<(), Status>,
     ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        let mut builder = ManifestBuilder::default();
+        let mut blocks = self.current_manifest(state, &check)?;
+        blocks.extend(self.execution_blocks(cache, check)?);
+        Ok(blocks)
+    }
+
+    pub(super) fn current_manifest(
+        &self,
+        state: Option<&State>,
+        check: impl Fn() -> Result<(), Status>,
+    ) -> Result<Vec<w::SnapshotBlock>, Status> {
+        let mut other = ManifestBuilder::default();
+        let mut books = HashMap::<Cow<'_, BookPartition>, BlockDigest>::new();
         let current = self.read.open_table(CURRENT).map_err(failure)?;
-        let mut block_for = current_blocks(state);
+        let mut locations = state
+            .into_iter()
+            .flat_map(State::current_locations)
+            .peekable();
         for (i, entry) in current.iter().map_err(failure)?.enumerate() {
             if i.is_multiple_of(512) {
                 check()?;
             }
             let (key, payload) = entry.map_err(failure)?;
-            let id = block_for(key.value(), payload.value())?;
-            builder.push(id, payload.value());
+            let key = key.value();
+            while locations
+                .peek()
+                .is_some_and(|(known, _)| known.stored() < key)
+            {
+                locations.next();
+            }
+            if let Some((_, partition)) = locations.next_if(|(known, _)| known.stored() == key) {
+                match partition {
+                    Some(partition) => books
+                        .entry(Cow::Borrowed(partition))
+                        .or_default()
+                        .push(payload.value()),
+                    None => other.push(BlockId::Catalog, payload.value()),
+                }
+                continue;
+            }
+            let entity = w::Entity::decode(payload.value()).map_err(failure)?;
+            if let Some(order) = state::order(&entity)
+                && order.mode != w::OrderMode::Executed as i32
+            {
+                let partition = BookPartition::for_order(order)?;
+                books
+                    .entry(Cow::Owned(partition))
+                    .or_default()
+                    .push(payload.value());
+            } else {
+                other.push(
+                    BlockId::of_entity(&entity).map_err(Status::data_loss)?,
+                    payload.value(),
+                );
+            }
         }
-        let mut blocks = builder.finish();
-        blocks.extend(self.execution_blocks(cache, check)?);
+        let mut books: Vec<_> = books.into_iter().collect();
+        books.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut blocks = other.finish();
+        let start = usize::from(blocks.first().is_some_and(|row| {
+            row.id
+                .as_ref()
+                .is_some_and(|id| matches!(id.kind, Some(w::snapshot_block_id::Kind::Catalog(_))))
+        }));
+        blocks.splice(
+            start..start,
+            books
+                .into_iter()
+                .map(|(book, digest)| digest.finish(book.block_id())),
+        );
         Ok(blocks)
     }
 
@@ -97,7 +158,7 @@ impl Snapshot {
 }
 
 /// Both current tables and in-memory state use the same identity order.
-fn current_blocks(
+pub(super) fn current_blocks(
     state: Option<&State>,
 ) -> impl FnMut(Identity<'_>, &[u8]) -> Result<BlockId, Status> + '_ {
     let mut rows = state

@@ -110,7 +110,7 @@ impl TryFrom<i32> for OrderMode {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ActiveMode {
     Ask,
     Bid,

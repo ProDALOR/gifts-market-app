@@ -1,4 +1,4 @@
-use crate::book_index::BookIndex;
+use crate::book_index::{BookIndex, BookPartition};
 pub use crate::types::Key;
 use crate::types::{EntityKind, OrderMode};
 use im::OrdMap;
@@ -107,6 +107,16 @@ impl State {
     }
     pub fn books(&self) -> &BookIndex {
         &self.books
+    }
+    pub(crate) fn books_for_restore(&mut self) -> &mut BookIndex {
+        &mut self.books
+    }
+    pub(crate) fn current_locations(&self) -> impl Iterator<Item = (&Key, Option<&BookPartition>)> {
+        self.metadata.keys().map(|key| (key, None)).chain(
+            self.books
+                .locations()
+                .map(|(key, partition)| (key, Some(partition))),
+        )
     }
     pub fn entity(&self, key: &Key) -> Option<&Arc<w::Entity>> {
         if key.kind == EntityKind::Order {

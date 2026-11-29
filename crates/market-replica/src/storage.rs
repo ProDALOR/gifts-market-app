@@ -15,7 +15,10 @@ use tonic::Status;
 
 mod day_hashes;
 mod repair;
+mod restore;
 pub(crate) use repair::SnapshotRepair;
+#[cfg(test)]
+use restore::{RESTORE_SAMPLE_STRIDE, RestoreTimings};
 
 pub use crate::types::Position;
 type Identity<'a> = (i32, &'a str, &'a str);
@@ -53,51 +56,6 @@ pub(crate) struct WriteTimings {
     pub commit: Duration,
     pub history_payload: Duration,
     pub history_indexes: Duration,
-}
-
-const RESTORE_SAMPLE_STRIDE: usize = 64;
-
-#[derive(Default)]
-struct RestoreTimings {
-    restored: usize,
-    payload_bytes: u64,
-    samples: usize,
-    table_open: Duration,
-    read: Duration,
-    decode: Duration,
-    identity: Duration,
-    indexes: Duration,
-}
-
-impl RestoreTimings {
-    fn split(sample: &mut Option<Instant>, phase: &mut Duration) {
-        if let Some(started) = sample {
-            let now = Instant::now();
-            *phase += now.duration_since(*started);
-            *started = now;
-        }
-    }
-
-    fn estimate_ms(&self, sampled: Duration) -> u128 {
-        sampled.as_nanos() * self.restored as u128 / self.samples.max(1) as u128 / 1_000_000
-    }
-
-    fn log(&self, rows: u64, elapsed: Duration, message: &'static str) {
-        tracing::info!(
-            rows,
-            restored = self.restored,
-            payload_bytes = self.payload_bytes,
-            elapsed_ms = elapsed.as_millis(),
-            table_open_ms = self.table_open.as_millis(),
-            samples = self.samples,
-            sample_stride = RESTORE_SAMPLE_STRIDE,
-            row_read_estimated_ms = self.estimate_ms(self.read),
-            protobuf_decode_estimated_ms = self.estimate_ms(self.decode),
-            identity_check_estimated_ms = self.estimate_ms(self.identity),
-            index_build_estimated_ms = self.estimate_ms(self.indexes),
-            "{message}"
-        );
-    }
 }
 
 #[derive(Debug)]
@@ -801,65 +759,6 @@ impl Snapshot {
             _ => None,
         };
         Ok(Checkpoint { cursor, updated_at })
-    }
-    pub fn state(&self) -> Result<State, Status> {
-        self.state_checked(&|| Ok(()))
-    }
-    pub(crate) fn state_checked(
-        &self,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<State, Status> {
-        self.restore_state(check).map(|(state, _)| state)
-    }
-    fn restore_state(
-        &self,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<(State, RestoreTimings), Status> {
-        check()?;
-        let started = Instant::now();
-        let table = self.read.open_table(CURRENT).map_err(failure)?;
-        let rows = table.len().map_err(failure)?;
-        let mut entries = table.iter().map_err(failure)?;
-        let mut timings = RestoreTimings {
-            table_open: started.elapsed(),
-            ..Default::default()
-        };
-        let mut progress = Instant::now();
-        tracing::info!(rows, "restoring replica state and order indexes");
-        let mut state = State::default();
-        loop {
-            let mut sample = timings
-                .restored
-                .is_multiple_of(RESTORE_SAMPLE_STRIDE)
-                .then(Instant::now);
-            let Some(row) = entries.next() else { break };
-            check()?;
-            let (stored, payload) = row.map_err(failure)?;
-            let payload = payload.value();
-            RestoreTimings::split(&mut sample, &mut timings.read);
-            let entity = w::Entity::decode(payload).map_err(failure)?;
-            RestoreTimings::split(&mut sample, &mut timings.decode);
-            let key = state::entity_key(&entity)?;
-            if key.stored() != stored.value() {
-                return Err(Status::data_loss(
-                    "stored entity identity does not match payload",
-                ));
-            }
-            RestoreTimings::split(&mut sample, &mut timings.identity);
-            state.insert_restored(key, entity)?;
-            RestoreTimings::split(&mut sample, &mut timings.indexes);
-            timings.samples += usize::from(sample.is_some());
-            timings.restored += 1;
-            timings.payload_bytes += payload.len() as u64;
-            if timings.restored.is_multiple_of(10_000)
-                && progress.elapsed() >= Duration::from_secs(5)
-            {
-                timings.log(rows, started.elapsed(), "replica state restore progress");
-                progress = Instant::now();
-            }
-        }
-        timings.log(rows, started.elapsed(), "replica state restored");
-        Ok((state, timings))
     }
     pub fn ranked_history(
         &self,

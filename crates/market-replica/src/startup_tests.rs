@@ -426,11 +426,24 @@ fn restore_uses_one_pinned_transaction_for_rows_and_checkpoint() {
     })
     .join()
     .unwrap();
-    let old = pinned.state().unwrap();
+    let old = pinned.restore(&|| Ok(()), true, Some(2)).unwrap();
+    let old_blocks = pinned.current_manifest(None, || Ok(())).unwrap();
+    assert_eq!(old.current_blocks.as_ref(), Some(&old_blocks));
+    assert_ne!(
+        store
+            .snapshot()
+            .unwrap()
+            .current_manifest(None, || Ok(()))
+            .unwrap(),
+        old_blocks
+    );
     let current = store.state().unwrap();
     let key = state::Key::order("venue".into(), "active".into());
     assert_eq!(pinned.checkpoint().unwrap().cursor, "before");
-    assert_eq!(state::order(old.entity(&key).unwrap()).unwrap().price, "2");
+    assert_eq!(
+        state::order(old.state.entity(&key).unwrap()).unwrap().price,
+        "2"
+    );
     assert_eq!(store.cursor().unwrap(), "after");
     assert_eq!(
         state::order(current.entity(&key).unwrap()).unwrap().price,
@@ -566,20 +579,27 @@ fn cancelled_rank_rebuild_rolls_back_and_can_be_retried() {
 fn cancelled_state_restore_discards_partial_indexes_without_changing_storage() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(&directory.path().join("replica.redb"), "source").unwrap();
-    let rows = crate::benchmarks::fixture(128);
+    let rows = crate::benchmarks::fixture(2_048);
     store.apply(&rows, Some("saved")).unwrap();
     let snapshot = store.snapshot().unwrap();
     let calls = std::cell::Cell::new(0);
-    let result = snapshot.state_checked(&|| {
-        let n = calls.get();
-        calls.set(n + 1);
-        if n == 40 {
-            Err(Status::cancelled("test cancellation"))
-        } else {
-            Ok(())
-        }
-    });
-    assert_eq!(result.err().unwrap().code(), tonic::Code::Cancelled);
+    for workers in [1, 3] {
+        calls.set(0);
+        let result = snapshot.restore(
+            &|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 1200 {
+                    Err(Status::cancelled("test cancellation"))
+                } else {
+                    Ok(())
+                }
+            },
+            true,
+            Some(workers),
+        );
+        assert_eq!(result.err().unwrap().code(), tonic::Code::Cancelled);
+    }
     assert_eq!(snapshot.checkpoint().unwrap().cursor, "saved");
     assert_eq!(
         snapshot.state().unwrap().range(None, None).count(),
@@ -594,7 +614,8 @@ fn restore_samples_timing_phases_and_keeps_exact_row_and_payload_totals() {
     let rows = crate::benchmarks::fixture(2 * RESTORE_SAMPLE_STRIDE + 1);
     store.apply(&rows, Some("saved")).unwrap();
     let snapshot = store.snapshot().unwrap();
-    let (state, timings) = snapshot.restore_state(&|| Ok(())).unwrap();
+    let restored = snapshot.restore(&|| Ok(()), true, Some(3)).unwrap();
+    let (state, timings) = (restored.state, restored.timings);
     let bytes = snapshot
         .read
         .open_table(CURRENT)
@@ -608,4 +629,86 @@ fn restore_samples_timing_phases_and_keeps_exact_row_and_payload_totals() {
     assert_eq!(timings.payload_bytes, bytes);
     assert_eq!(timings.samples, rows.len().div_ceil(RESTORE_SAMPLE_STRIDE));
     assert_eq!(RestoreTimings::default().estimate_ms(Duration::ZERO), 0);
+}
+
+#[test]
+fn parallel_restore_keeps_ranks_book_directory_and_exact_current_digests() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("replica.redb"), "parallel").unwrap();
+    let mut rows = crate::benchmarks::fixture(4096);
+    rows.push(upsert(entity(E::Feed(w::Feed {
+        id: "feed".into(),
+        books: vec![w::BookKey {
+            venue_id: "v0".into(),
+            item_type_id: "declared".into(),
+            currency_id: "GRAM".into(),
+        }],
+        ..Default::default()
+    }))));
+    store.apply(&rows, Some("saved")).unwrap();
+    let snapshot = store.snapshot().unwrap();
+
+    let serial = snapshot.restore(&|| Ok(()), true, Some(1)).unwrap();
+    let parallel = snapshot.restore(&|| Ok(()), true, Some(3)).unwrap();
+    assert!(
+        serial
+            .state
+            .range(None, None)
+            .eq(parallel.state.range(None, None))
+    );
+    let digests = snapshot.current_manifest(None, || Ok(())).unwrap();
+    assert_eq!(serial.current_blocks.as_ref(), Some(&digests));
+    assert_eq!(parallel.current_blocks.as_ref(), Some(&digests));
+    assert_eq!(
+        snapshot
+            .current_manifest(Some(&parallel.state), || Ok(()))
+            .unwrap(),
+        digests
+    );
+    let serial = serial.state.books();
+    let parallel = parallel.state.books();
+    assert_eq!(serial.page(None, 500), parallel.page(None, 500));
+    for mode in [w::OrderMode::Ask, w::OrderMode::Bid] {
+        for currency in ["GRAM", "XTR"] {
+            let scope = crate::query::Scope::try_from(w::Scope {
+                item_type_id: Some("gift0".into()),
+                currency_id: Some(currency.into()),
+                modes: vec![mode as i32],
+                ..Default::default()
+            })
+            .unwrap();
+            for sort in [Sort::PriceAsc, Sort::TimeDesc, Sort::NumberAsc] {
+                assert!(
+                    serial
+                        .ranked(&scope, None, sort)
+                        .eq(parallel.ranked(&scope, None, sort))
+                );
+            }
+        }
+    }
+    assert_eq!(snapshot.checkpoint().unwrap().cursor, "saved");
+}
+
+#[test]
+fn parallel_restore_surfaces_worker_validation_and_leaves_the_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("replica.redb"), "parallel").unwrap();
+    store
+        .apply(&crate::benchmarks::fixture(1024), Some("saved"))
+        .unwrap();
+    let tx = store.0.begin_write().unwrap();
+    tx.open_table(CURRENT)
+        .unwrap()
+        .insert(
+            (crate::types::EntityKind::Order as i32, "venue", "bad-rank"),
+            entity(E::Order(order("bad-rank", "invalid", None)))
+                .encode_to_vec()
+                .as_slice(),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let error = snapshot.restore(&|| Ok(()), true, Some(3)).err().unwrap();
+    assert_eq!(error.message(), "invalid exact decimal");
+    assert_eq!(snapshot.checkpoint().unwrap().cursor, "saved");
 }

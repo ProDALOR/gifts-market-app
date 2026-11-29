@@ -2,6 +2,10 @@
 
 Startup reads `CURRENT` once and decodes each row once. The persisted identity must match the decoded payload before an insert-only restore builds the active-order indexes. The fast path relies on the database's unique identity keys and a new, empty state; live updates continue to use validated replacement logic. Legacy executed rows in `CURRENT` stay excluded from active books.
 
+For large restores, the coordinator builds global identity locations while up to six short-lived workers build the price, time, number and attribute indexes. Each order-book partition belongs to one worker. The worker count scales with the row count and available CPUs. Each queue holds two batches, and a batch flushes at 256 rows or 256 KiB of encoded payload. Queued records borrow their original database bytes, and workers join before startup can publish the view or release the database lock.
+
+Startup hashes stored current rows during restore. The hashes use the same per-block row order and bytes as the ordinary manifest scan. If recovery needs a manifest before the replica changes, it can reuse those hashes and fetch local execution-day digests. Without restored hashes, the current scan joins stored rows directly to the order-location index.
+
 Order locations, all three ranked indexes and attribute memberships share one `Arc<Key>` per order. Comparisons and pagination still use identity values. Attribute updates compare borrowed facts, without temporary sets or cloned attribute/value keys on membership lookups. New orders reuse existing partition keys before checking the book directory. Payloads and pinned snapshots keep their existing copy-on-write behavior.
 
 Clean database opens validate source identity, schema types and the execution-rank marker in a read transaction. They perform no application write transaction and do not rescan execution history. redb still opens the database and performs its own recovery when necessary. Only an empty database uses transactional initialization. Saved databases with missing service identity or required data tables fail without altering their checkpoint. Missing execution-rank tables are rebuilt even if the marker remains; missing staging journals are recreated without rescanning history. Rank rebuilds atomically replace the whole derived table, remove stale ranks and verify each execution payload against its stored identity. Invalid history rolls the entire repair back. Checkpoints, journal replay, snapshot replacement and crash recovery retain their existing formats and lifecycle. No storage reset is required.
@@ -13,11 +17,27 @@ CARGO_INCREMENTAL=0 cargo test -p market-replica --lib --locked --offline \
   storage::startup_benchmark::startup_restore_benchmark -- --ignored --exact --nocapture --test-threads=1
 CARGO_INCREMENTAL=0 cargo test -p market-replica --lib --features profile-allocations --locked --offline \
   storage::startup_benchmark::startup_restore_benchmark -- --ignored --exact --nocapture --test-threads=1
+MARKET_RESTORE_BENCH_ORDERS=200000 CARGO_INCREMENTAL=0 cargo test --release -p market-replica --lib --locked --offline \
+  storage::startup_benchmark::startup_restore_benchmark -- --ignored --exact --nocapture --test-threads=1
 MARKET_BENCH_ITERATIONS=4 CARGO_INCREMENTAL=0 cargo test -p market-replica --lib --locked --offline \
   benchmarks::orderbooks_benchmark -- --ignored --exact --nocapture --test-threads=1
 ```
 
 Run allocation measurements separately from latency measurements. Both benchmarks use disposable databases and need no hub, Telegram configuration or existing data directory. The orderbook harness uses typed internal read options for time/number sorts, preserving the generic upstream protocol.
+
+## Parallel restore and current manifest
+
+Local release medians from three runs with 200,000 active orders on an Apple M1 Pro. Decode-only traversal warmed the database pages before each sample. The harness verified identical current-block digests across the serial scan, borrowed-location scan and partition workers.
+
+| Phase | Median |
+| --- | ---: |
+| Serial restore | 606.1 ms |
+| Previous separate current-manifest scan | 191.0 ms |
+| Current-manifest scan using order locations | 128.2 ms |
+| Six-worker restore including current hashes | 331.7 ms |
+| Reuse restored hashes with an empty archive | 12.5 µs |
+
+Combined restore and current-manifest work fell from 797.1 ms to 331.7 ms, a 58% reduction. Restored hash reuse avoids current-row reads. A nonempty archive still needs its execution-day digests, and hub transfer and repair time are outside these measurements.
 
 ## Initial optimization measurements
 
@@ -61,7 +81,7 @@ Reads varied between -3.4% and +6.3% in these debug runs; this is not evidence o
 
 The review added regression coverage for missing service identity/data tables, stale ranks, invalid execution identities, repair rollback, journal-only repairs, incompatible table types and a pinned restore across a concurrent commit. The clean-validation writer-contention test now has a timeout and releases its writer before asserting, so a regression cannot hang the suite.
 
-Restore continues to read current records and checkpoint metadata from the same pinned read transaction. `ReplicaWriter` acquires its directory lock before opening storage; the database is not exposed until schema inspection/repair completes. No additional startup worker or lock is needed for consistency.
+Restore continues to read current records and checkpoint metadata from the same pinned read transaction. `ReplicaWriter` acquires its directory lock before opening storage; the database is not exposed until schema inspection/repair completes.
 
 Option-group revision restore now allocates a group name only when that group is first encountered. Trait indexing walks borrowed attributes directly, avoiding a second map lookup for each fact. The data format and insert-only restore's unique, identity-checked input contract are unchanged.
 
