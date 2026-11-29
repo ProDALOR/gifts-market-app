@@ -626,6 +626,43 @@ test("a successful status-only connection resets reconnect backoff", (t) => {
   stop();
 });
 
+test("asks and bids keep their own availability through history recovery and reconnect", (t) => {
+  const { Socket, live } = setup(t);
+  const history: string[] = [];
+  const orders: string[] = [];
+  const stopHistory = live.watchStatus((status) => history.push(status));
+  const stopOrders = live.watchStatus(
+    (status) => orders.push(status),
+    "orders",
+  );
+  const socket = Socket.all[0];
+  socket.open();
+  socket.receive({ type: "market.status", status: "delayed" });
+  socket.receive({
+    type: "market.status",
+    status: "delayed",
+    orders: "available",
+  });
+  assert.equal(history.at(-1), "delayed");
+  assert.equal(orders.at(-1), "available");
+  socket.receive({ type: "market.status", status: "available" });
+  socket.close();
+  assert.deepEqual(history, [
+    "unavailable",
+    "delayed",
+    "available",
+    "unavailable",
+  ]);
+  assert.deepEqual(orders, [
+    "unavailable",
+    "delayed",
+    "available",
+    "unavailable",
+  ]);
+  stopHistory();
+  stopOrders();
+});
+
 test("a market interruption invalidates old estimates through recovery without extra requests", async (t) => {
   const { estimateIsStale } = await import("../src/valuation/freshness.ts");
   const { Socket, live } = setup(t);

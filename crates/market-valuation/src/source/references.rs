@@ -92,8 +92,9 @@ impl ReferenceCache {
         );
         if cached.is_none()
             && cache.1.get(&policy).is_none_or(|previous| {
-                selected_identity.generation() >= previous.identity.generation()
-                    && read.observed_at >= previous.observed_at
+                read.observed_at >= previous.observed_at
+                    && (!selected_identity.same_dataset(previous.identity)
+                        || selected_identity.generation() >= previous.identity.generation())
             })
         {
             if cache.1.len() >= LIMIT && !cache.1.contains_key(&policy) {
@@ -154,7 +155,7 @@ fn history_error(error: SnapshotError) -> crate::ValuationError {
             crate::ValuationError::not_enough_data("Delayed valuation is warming up")
                 .retry_in(std::time::Duration::from_secs(5))
         }
-        SnapshotError::Evicted => crate::ValuationError::not_enough_data(
+        SnapshotError::Evicted => crate::ValuationError::unavailable(
             "Delayed market observations are temporarily unavailable",
         )
         .retry_in(std::time::Duration::from_secs(5)),
@@ -171,9 +172,12 @@ mod tests {
     #[test]
     fn history_errors_preserve_storage_causes_and_only_retry_recoverable_failures() {
         use std::error::Error;
-        for error in [SnapshotError::WarmingUp, SnapshotError::Evicted] {
+        for (error, code) in [
+            (SnapshotError::WarmingUp, ValuationErrorCode::NotEnoughData),
+            (SnapshotError::Evicted, ValuationErrorCode::Unavailable),
+        ] {
             let error = history_error(error);
-            assert_eq!(error.code(), ValuationErrorCode::NotEnoughData);
+            assert_eq!(error.code(), code);
             assert_eq!(error.retry_after(), Some(Duration::from_secs(5)));
         }
         for error in [SnapshotError::Disabled, SnapshotError::DelayOutOfRange] {

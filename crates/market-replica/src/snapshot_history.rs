@@ -1,5 +1,6 @@
 //! Process-local temporal views. Persistent roots and database read transactions are shared.
 use crate::{ReplicaReader, ReplicaView};
+use im::{OrdMap, ordmap::DiffItem};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -10,10 +11,55 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 const FRAME_BYTES: usize = 4096;
-/// An intentionally conservative allowance for copied index paths per mutation.
-/// Counts intermediate allocations too; capture itself never walks the trees.
+const SMALL_DELTA_BYTES: u128 = 128 * 1024;
+// Allow for retained index leaves alongside payloads in a sampled root.
+// Multiple mutations share those leaves, and intermediate roots are discarded.
+const INDEX_BYTES_PER_ROW: usize = 8 * 1024;
+const DENSE_INDEX_BYTES_PER_ROW: usize = 2 * 1024;
+/// A conservative fast-path allowance for copied index paths per mutation.
+/// Large intervals account for the retained versions instead.
 pub(crate) fn allocation_charge(payload: usize) -> u128 {
     (payload as u128).saturating_add(32 * 1024)
+}
+
+pub(crate) fn retained_map_bytes<K, V>(
+    previous: &OrdMap<K, V>,
+    next: &OrdMap<K, V>,
+    payload_bytes: impl Fn(&V) -> usize,
+    budget: usize,
+) -> usize
+where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    if previous.ptr_eq(next) {
+        return 0;
+    }
+    // Dense changes reuse the same node paths. Charge no more index overhead
+    // than an estimate for retaining the entire old index.
+    let index_cap = previous
+        .len()
+        .saturating_mul(DENSE_INDEX_BYTES_PER_ROW)
+        .saturating_add(INDEX_BYTES_PER_ROW);
+    let mut index_bytes = INDEX_BYTES_PER_ROW;
+    let mut payload = 0usize;
+    for change in previous.diff(next) {
+        let retained = match change {
+            DiffItem::Remove(_, value)
+            | DiffItem::Update {
+                old: (_, value), ..
+            } => payload_bytes(value),
+            DiffItem::Add(..) => 0,
+        };
+        payload = payload.saturating_add(retained);
+        index_bytes = index_bytes
+            .saturating_add(INDEX_BYTES_PER_ROW)
+            .min(index_cap);
+        if payload.saturating_add(index_bytes) > budget {
+            break;
+        }
+    }
+    payload.saturating_add(index_bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +135,25 @@ impl ReplicaView {
         self.state
             .retention_watermark()
             .saturating_add(self.history.pending.retention_watermark())
+    }
+    fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
+        let allocated = next
+            .retention_watermark()
+            .saturating_sub(self.retention_watermark());
+        if allocated <= SMALL_DELTA_BYTES {
+            return allocated as usize;
+        }
+        // Under churn, compare sampled roots. Ordered-map diffs skip shared subtrees;
+        // only versions retained across captures count against the history budget.
+        let state = self.state.retained_bytes(&next.state, budget);
+        if state > budget {
+            return state;
+        }
+        state.saturating_add(
+            self.history
+                .pending
+                .retained_bytes(&next.history.pending, budget - state),
+        )
     }
 }
 
@@ -271,16 +336,35 @@ pub struct SnapshotHistoryTask {
 impl SnapshotHistoryTask {
     fn capture(&self) -> Result<(), Status> {
         self.reader.check_cancelled()?;
-        // Admit an Arc and evict under short locks; no scans, writes or tree copies.
-        let published = self
+        // Pin the roots under short locks. Any retention comparison runs outside them.
+        let (view, at, observed_at_ms, live) = {
+            let published = self
+                .reader
+                .0
+                .published
+                .read()
+                .map_err(crate::storage::failure)?;
+            let Some(view) = published.visible() else {
+                return Ok(());
+            };
+            let live =
+                published.active.is_none() && self.reader.status().state == crate::SyncState::Live;
+            (view.clone(), Instant::now(), crate::now(), live)
+        };
+        let previous = self
             .reader
             .0
-            .published
-            .read()
-            .map_err(crate::storage::failure)?;
-        let Some(view) = published.as_ref() else {
-            return Ok(());
-        };
+            .history
+            .retained
+            .lock()
+            .map_err(crate::storage::failure)?
+            .entries
+            .back()
+            .filter(|entry| entry.view.identity().same_dataset(view.identity()))
+            .map(|entry| (entry.view.clone(), entry.watermark));
+        let watermark = previous.as_ref().map_or(0, |(previous, watermark)| {
+            watermark.saturating_add(previous.retained_bytes(&view, self.config.max_bytes) as u128)
+        });
         let mut retired = Vec::new();
         let mut retained = self
             .reader
@@ -298,30 +382,32 @@ impl SnapshotHistoryTask {
             retained.epoch_started = None;
         }
         retained.dataset = Some(view.identity());
-        if self.reader.status().state == crate::SyncState::Live {
-            let at = Instant::now();
+        if live {
             let entry = Entry {
                 at,
                 expires: at
                     .checked_add(self.config.retention)
                     .ok_or_else(|| Status::invalid_argument("snapshot retention is too large"))?,
-                observed_at_ms: crate::now(),
-                watermark: view.retention_watermark(),
-                view: view.clone(),
+                observed_at_ms,
+                watermark,
+                view,
             };
             retained.epoch_started.get_or_insert(at);
             retained.entries.push_back(entry);
         }
-        retired.extend(retained.trim(self.config, view.retention_watermark()));
+        retired.extend(retained.trim(self.config, watermark));
         tracing::debug!(
             snapshots = retained.entries.len(),
             accounted_bytes = retained.bytes,
+            oldest_ms = retained
+                .entries
+                .front()
+                .map(|entry| entry.at.elapsed().as_millis()),
             retired = retired.len(),
             "replica observation history captured"
         );
         drop(retained);
-        drop(published);
-        // Potentially expensive root/transaction destruction stays outside both locks.
+        // Potentially expensive root/transaction destruction stays outside the locks.
         drop(retired);
         Ok(())
     }

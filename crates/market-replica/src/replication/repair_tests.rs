@@ -515,7 +515,9 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         let mut changes = market.reader.entity_changes();
         let task = tokio::spawn(market.replication.run(hub, stop.clone()));
         tokio::time::timeout(Duration::from_secs(8), async {
-            while market.reader.cursor().unwrap_or_default() != "live" {
+            while market.reader.cursor().unwrap_or_default() != "live"
+                || market.reader.status().state != crate::SyncState::Live
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -523,7 +525,10 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         .unwrap();
         assert_eq!(*requested.lock().unwrap(), expected);
         assert!(matches!(
-            changes.try_recv().unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), changes.recv())
+                .await
+                .unwrap()
+                .unwrap(),
             crate::EntityChanges::Reset { .. }
         ));
         let mut query = crate::test_support::read(0, true);
@@ -631,4 +636,284 @@ fn history_repair_comparison() {
         plan.read_rows,
         start.elapsed()
     );
+}
+
+#[tokio::test]
+async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked() {
+    use crate::{ReplicaRuntime, SyncState};
+    use futures_util::{Stream, StreamExt, stream};
+    use std::{
+        pin::Pin,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::sync::{Notify, mpsc};
+    use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+    use tokio_util::sync::CancellationToken;
+    use tonic::{Request, Response, transport::Server};
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct Hub {
+        blocks: BTreeMap<BlockId, Vec<w::Entity>>,
+        manifest: w::SnapshotManifest,
+        archive_started: Arc<Notify>,
+        archive_release: Arc<Notify>,
+        batches: Mutex<Option<mpsc::Receiver<Result<w::Batch, Status>>>>,
+    }
+    #[tonic::async_trait]
+    impl w::market_read_server::MarketRead for Hub {
+        type WatchStream = ReceiverStream<Result<w::Batch, Status>>;
+        async fn watch(
+            &self,
+            request: Request<w::WatchRequest>,
+        ) -> Result<Response<Self::WatchStream>, Status> {
+            if request.into_inner().after_cursor == "before" {
+                return Err(Status::failed_precondition("checkpoint expired"));
+            }
+            Ok(Response::new(ReceiverStream::new(
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one Watch for both lanes"),
+            )))
+        }
+
+        async fn open_snapshot(
+            &self,
+            _: Request<w::Empty>,
+        ) -> Result<Response<w::SnapshotSession>, Status> {
+            Ok(Response::new(w::SnapshotSession {
+                token: "snapshot".into(),
+                cursor: "pinned".into(),
+            }))
+        }
+
+        type GetSnapshotManifestStream = BoxStream<w::SnapshotManifest>;
+        async fn get_snapshot_manifest(
+            &self,
+            _: Request<w::SnapshotToken>,
+        ) -> Result<Response<Self::GetSnapshotManifestStream>, Status> {
+            Ok(Response::new(Box::pin(stream::iter([Ok(self
+                .manifest
+                .clone())]))))
+        }
+
+        type ReadSnapshotBlocksStream = BoxStream<w::SnapshotRows>;
+        async fn read_snapshot_blocks(
+            &self,
+            request: Request<w::SnapshotBlocksRequest>,
+        ) -> Result<Response<Self::ReadSnapshotBlocksStream>, Status> {
+            let pages: Vec<_> = request
+                .into_inner()
+                .blocks
+                .into_iter()
+                .map(|id| {
+                    let key = BlockId::try_from(&id).unwrap();
+                    Ok(w::SnapshotRows {
+                        block: Some(id),
+                        entities: self.blocks[&key].clone(),
+                        complete: true,
+                    })
+                })
+                .collect();
+            let history = pages.iter().any(|page| {
+                let page = page.as_ref().unwrap();
+                matches!(
+                    BlockId::try_from(page.block.as_ref().unwrap()).unwrap(),
+                    BlockId::Executions(_)
+                )
+            });
+            if history {
+                self.archive_started.notify_one();
+                let release = self.archive_release.clone();
+                Ok(Response::new(Box::pin(
+                    stream::once(async move {
+                        release.notified().await;
+                        stream::iter(pages)
+                    })
+                    .flatten(),
+                )))
+            } else {
+                Ok(Response::new(Box::pin(stream::iter(pages))))
+            }
+        }
+
+        async fn close_snapshot(
+            &self,
+            _: Request<w::SnapshotToken>,
+        ) -> Result<Response<w::Empty>, Status> {
+            Ok(Response::new(w::Empty {}))
+        }
+        type ReadStream = BoxStream<w::Page>;
+        async fn read(
+            &self,
+            _: Request<w::ReadRequest>,
+        ) -> Result<Response<Self::ReadStream>, Status> {
+            panic!("block recovery uses one snapshot session")
+        }
+        async fn books(
+            &self,
+            _: Request<w::BooksRequest>,
+        ) -> Result<Response<w::BooksPage>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let replica = ReplicaRuntime::open(dir.path(), "partial").await.unwrap();
+        let key = crate::state::entity_key(&ask("listing", "1")).unwrap();
+        seed(
+            &mut replica.replication.writer.lock().unwrap(),
+            &[ask("listing", "1"), execution("old-history", 1)],
+            "before",
+        );
+        let reader = replica.reader;
+        let original = reader.view().unwrap();
+        let mut events = reader.entity_changes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = market_hub_client::HubClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test.private-test-token".into(),
+        )
+        .unwrap();
+        let archive_started = Arc::new(Notify::new());
+        let archive_release = Arc::new(Notify::new());
+        let (send, batches) = mpsc::channel(8);
+        let pinned = [
+            ask("listing", "2"),
+            bid("bid", "1"),
+            execution("archive", 2),
+        ];
+        let mut blocks = BTreeMap::<BlockId, Vec<_>>::new();
+        for row in &pinned {
+            blocks
+                .entry(BlockId::of_entity(row).unwrap())
+                .or_default()
+                .push(row.clone());
+        }
+        let server_stop = CancellationToken::new();
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(w::market_read_server::MarketReadServer::new(Hub {
+                    blocks,
+                    manifest: manifest(&pinned),
+                    archive_started: archive_started.clone(),
+                    archive_release: archive_release.clone(),
+                    batches: Mutex::new(Some(batches)),
+                }))
+                .serve_with_incoming_shutdown(
+                    TcpListenerStream::new(listener),
+                    server_stop.clone().cancelled_owned(),
+                ),
+        );
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn(replica.replication.run(hub, stop.clone()));
+        let mut status = reader.status_updates();
+        let mut changes = reader.changes();
+        let wait = Duration::from_secs(10);
+        tokio::time::timeout(wait, archive_started.notified())
+            .await
+            .unwrap();
+        assert!(status.borrow().active_live);
+        assert_eq!(status.borrow().state, SyncState::Syncing);
+        let repaired = reader.view().unwrap();
+        assert_eq!(repaired.cursor, "pinned");
+        assert_eq!(
+            order_entity(repaired.state.entity(&key).unwrap())
+                .unwrap()
+                .price,
+            "2"
+        );
+        let mut sale = order("listing", "3", Some(3 * DAY_MS));
+        sale.observed_at_ms = 3 * DAY_MS;
+        send.send(Ok(w::Batch {
+            cursor: "watch-sale".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(sale)))],
+        }))
+        .await
+        .unwrap();
+        tokio::time::timeout(wait, async {
+            while reader.cursor().unwrap() != "watch-sale" {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let tail = reader.view().unwrap();
+        assert!(
+            tail.state.entity(&key).is_none(),
+            "sale removes the active order"
+        );
+        let found = |view: &crate::ReplicaView, id: &str, day| {
+            view.history
+                .execution(&crate::types::Position {
+                    executed_at_ms: day * DAY_MS,
+                    venue_id: "venue".into(),
+                    order_id: id.into(),
+                })
+                .unwrap()
+                .is_some()
+        };
+        assert!(found(&tail, "listing", 3));
+        assert!(found(&tail, "old-history", 1));
+        assert!(!found(&tail, "archive", 2));
+        assert!(
+            events.try_recv().is_err(),
+            "activity remains on the complete baseline"
+        );
+
+        if !cancel {
+            archive_release.notify_one();
+            tokio::time::timeout(
+                wait,
+                status.wait_for(|status| status.state == SyncState::Live),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let live = reader.view().unwrap();
+            assert_eq!(live.cursor, "watch-sale");
+            assert!(live.state.entity(&key).is_none());
+            assert!(found(&live, "listing", 3));
+            assert!(found(&live, "archive", 2));
+            assert!(!found(&live, "old-history", 1));
+            assert!(tail.identity().same_dataset(live.identity()));
+            assert!(found(&original, "old-history", 1));
+            assert!(matches!(
+                tokio::time::timeout(wait, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                crate::EntityChanges::Reset { .. }
+            ));
+            assert!(events.try_recv().is_err(), "one complete activity baseline");
+        }
+        stop.cancel();
+        tokio::time::timeout(wait, worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(send);
+        server_stop.cancel();
+        tokio::time::timeout(wait, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        drop((reader, original, repaired, tail));
+        let reopened = ReplicaWriter::open(dir.path(), "partial").unwrap();
+        assert_eq!(
+            reopened.cursor().unwrap(),
+            if cancel { "before" } else { "watch-sale" }
+        );
+        let durable = reopened.reader().view().unwrap();
+        assert_eq!(durable.state.entity(&key).is_some(), cancel);
+        assert_eq!(found(&durable, "old-history", 1), cancel);
+        assert_eq!(found(&durable, "archive", 2), !cancel);
+        assert_eq!(found(&durable, "listing", 3), !cancel);
+    }
 }

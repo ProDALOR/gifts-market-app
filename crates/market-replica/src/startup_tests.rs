@@ -586,3 +586,26 @@ fn cancelled_state_restore_discards_partial_indexes_without_changing_storage() {
         rows.len()
     );
 }
+
+#[test]
+fn restore_samples_timing_phases_and_keeps_exact_row_and_payload_totals() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("replica.redb"), "timings").unwrap();
+    let rows = crate::benchmarks::fixture(2 * RESTORE_SAMPLE_STRIDE + 1);
+    store.apply(&rows, Some("saved")).unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let (state, timings) = snapshot.restore_state(&|| Ok(())).unwrap();
+    let bytes = snapshot
+        .read
+        .open_table(CURRENT)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|row| row.unwrap().1.value().len() as u64)
+        .sum::<u64>();
+    assert_eq!(state.range(None, None).count(), rows.len());
+    assert_eq!(timings.restored, rows.len());
+    assert_eq!(timings.payload_bytes, bytes);
+    assert_eq!(timings.samples, rows.len().div_ceil(RESTORE_SAMPLE_STRIDE));
+    assert_eq!(RestoreTimings::default().estimate_ms(Duration::ZERO), 0);
+}

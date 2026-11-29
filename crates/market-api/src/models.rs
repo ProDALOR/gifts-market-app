@@ -157,7 +157,8 @@ pub enum ServerFrame<'a> {
     },
     #[serde(rename = "market.status")]
     MarketStatus {
-        status: MarketStatus,
+        #[serde(flatten)]
+        availability: crate::status::MarketAvailability,
     },
     /// Compact opaque content tokens matching unquoted catalog HTTP ETags.
     #[serde(rename = "catalog.versions")]

@@ -1,5 +1,5 @@
-//! Best-effort committed transitions. Bounded independently of replication and snapshot history.
-use crate::{ReplicaReader, SnapshotIdentity, state::State};
+//! Best-effort committed order and collection transitions used by activity consumers.
+use crate::{ReplicaReader, SnapshotIdentity, state::State, types::EntityKind};
 use market_hub_protocol::wire as w;
 use prost::Message;
 use std::sync::Arc;
@@ -8,6 +8,14 @@ use tokio::sync::broadcast;
 const CAPACITY: usize = 16;
 const MAX_CHANGES: usize = 2048;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn warn_overflow() {
+    tracing::warn!(
+        max_changes = MAX_CHANGES,
+        max_encoded_bytes = MAX_BYTES,
+        "entity change observation budget exceeded; resetting consumers"
+    );
+}
 
 #[derive(Clone, Debug)]
 pub struct EntityChange {
@@ -65,13 +73,6 @@ pub(crate) struct Changes {
 }
 impl Changes {
     pub fn apply(&mut self, state: &mut State, change: &w::Change) -> Result<(), tonic::Status> {
-        if !self.overflow
-            && (self.rows.len() >= MAX_CHANGES
-                || matches!(&change.change, Some(w::change::Change::Upsert(entity)) if entity.encoded_len() > MAX_BYTES.saturating_sub(self.bytes)))
-        {
-            self.rows.clear();
-            self.overflow = true;
-        }
         if self.overflow {
             return state.apply(std::iter::once(change));
         }
@@ -85,27 +86,44 @@ impl Changes {
             )?,
             None => return Err(tonic::Status::data_loss("empty change")),
         };
-        let before = state.entity(&key).cloned();
+        if !matches!(key.kind, EntityKind::Order | EntityKind::ItemType) {
+            return state.apply(std::iter::once(change));
+        }
+        let before = state.entity(&key);
+        let unchanged = match &change.change {
+            Some(w::change::Change::Upsert(entity)) => before.is_some_and(|old| {
+                let orders = crate::state::order(old).zip(crate::state::order(entity));
+                orders.map_or_else(
+                    || old.as_ref() == entity,
+                    |(old, new)| same_active_order(old, new),
+                )
+            }),
+            Some(w::change::Change::Remove(_)) => before.is_none(),
+            None => false,
+        };
+        if unchanged {
+            return state.apply(std::iter::once(change));
+        }
+        let before = before.cloned();
         state.apply(std::iter::once(change))?;
-        let after = state.entity(&key).cloned().or_else(|| {
+        let current = state.entity(&key);
+        let after = current.map(|row| row.as_ref()).or_else(|| {
             // Only terminal orders live outside active State. Metadata/removal misses stay empty.
             match &change.change {
                 Some(w::change::Change::Upsert(entity))
                     if crate::state::order(entity)
                         .is_some_and(|order| order.mode == w::OrderMode::Executed as i32) =>
                 {
-                    Some(Arc::new(entity.clone()))
+                    Some(entity)
                 }
                 _ => None,
             }
         });
-        if before == after {
-            return Ok(());
-        }
         self.bytes = self.bytes.saturating_add(
             before
-                .iter()
-                .chain(after.iter())
+                .as_deref()
+                .into_iter()
+                .chain(after)
                 .map(|row| row.encoded_len())
                 .sum::<usize>(),
         );
@@ -113,17 +131,15 @@ impl Changes {
             self.rows.clear();
             self.overflow = true;
         } else {
+            let after = current
+                .cloned()
+                .or_else(|| after.map(|row| Arc::new(row.clone())));
             self.rows.push(EntityChange { before, after });
         }
         Ok(())
     }
     pub fn finish(self, checkpoint: ChangeCheckpoint) -> Option<EntityChanges> {
         if self.overflow {
-            tracing::warn!(
-                max_changes = MAX_CHANGES,
-                max_encoded_bytes = MAX_BYTES,
-                "entity change observation budget exceeded; resetting consumers"
-            );
             Some(EntityChanges::Reset { checkpoint })
         } else if self.rows.is_empty() {
             None
@@ -136,6 +152,19 @@ impl Changes {
             })
         }
     }
+}
+
+/// Observation timestamps and link metadata can refresh without an activity event.
+fn same_active_order(old: &w::Order, new: &w::Order) -> bool {
+    old.mode != w::OrderMode::Executed as i32
+        && old.mode == new.mode
+        && old.id == new.id
+        && old.book == new.book
+        && old.price == new.price
+        && old.quantity == new.quantity
+        && old.item_id == new.item_id
+        && old.attributes == new.attributes
+        && old.expires_at_ms == new.expires_at_ms
 }
 
 #[cfg(test)]
@@ -268,6 +297,49 @@ mod tests {
         );
         assert!(changes.try_recv().is_err());
     }
+
+    #[test]
+    fn timestamp_and_metadata_refreshes_leave_room_for_real_activity() {
+        let (_dir, mut writer) = setup();
+        let reader = writer.reader();
+        let mut offer = order("one", "1", None);
+        writer
+            .apply(w::Batch {
+                cursor: "listing".into(),
+                changes: vec![upsert(entity(w::entity::Entity::Order(offer.clone())))],
+            })
+            .unwrap();
+        let mut observed = reader.entity_changes();
+        let mut changes: Vec<_> = (0..MAX_CHANGES + 1)
+            .map(|index| {
+                offer.observed_at_ms += 1;
+                offer
+                    .meta
+                    .insert("link".into(), format!("https://example.com/{index}"));
+                upsert(entity(w::entity::Entity::Order(offer.clone())))
+            })
+            .collect();
+        changes.push(upsert(entity(w::entity::Entity::Venue(w::Venue {
+            id: "venue".into(),
+            name: "x".repeat(MAX_BYTES),
+        }))));
+        offer.price = "2".into();
+        changes.push(upsert(entity(w::entity::Entity::Order(offer))));
+        writer
+            .apply(w::Batch {
+                cursor: "refreshed".into(),
+                changes,
+            })
+            .unwrap();
+        let EntityChanges::Batch { changes, .. } = observed.try_recv().unwrap() else {
+            panic!("refreshes must not reset the feed")
+        };
+        assert_eq!(changes.len(), 1);
+        let after = changes[0].after.as_ref().unwrap();
+        assert_eq!(crate::state::order(after).unwrap().price, "2");
+        assert!(observed.try_recv().is_err());
+        assert_eq!(reader.cursor().unwrap(), "refreshed");
+    }
     #[test]
     fn bootstrap_and_oversized_publications_emit_resets_and_lag_never_blocks_replication() {
         let (_dir, mut writer) = setup();
@@ -320,5 +392,99 @@ mod tests {
             writer.reader().view().unwrap().cursor,
             (CAPACITY + 1).to_string()
         );
+    }
+
+    fn catch_up_batch(cursor: &str, price: &str, count: usize) -> w::Batch {
+        w::Batch {
+            cursor: cursor.into(),
+            changes: (0..count)
+                .map(|n| {
+                    upsert(entity(w::entity::Entity::Order(order(
+                        &n.to_string(),
+                        price,
+                        None,
+                    ))))
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn watch_catch_up_coalesces_overflow_without_holding_back_market_updates() {
+        let (_dir, mut writer) = setup();
+        let reader = writer.reader();
+        let mut activity = reader.entity_changes();
+        writer.begin_watch_catch_up();
+        writer
+            .apply_upstream(vec![catch_up_batch("small", "1", 1)])
+            .unwrap();
+        writer.finish_watch_catch_up().unwrap();
+        assert!(matches!(
+            activity.try_recv().unwrap(),
+            EntityChanges::Batch { .. }
+        ));
+        assert!(activity.try_recv().is_err());
+
+        writer.begin_watch_catch_up();
+        for (cursor, price) in [
+            ("first-overflow", "2"),
+            ("second-overflow", "3"),
+            ("third-overflow", "4"),
+        ] {
+            writer
+                .apply_upstream(vec![catch_up_batch(cursor, price, MAX_CHANGES + 1)])
+                .unwrap();
+            assert_eq!(reader.cursor().unwrap(), cursor);
+            assert!(activity.try_recv().is_err());
+        }
+        writer
+            .apply_upstream(vec![catch_up_batch("tail", "5", 1)])
+            .unwrap();
+        writer.finish_persistence().unwrap();
+        assert_eq!(writer.cursor().unwrap(), "tail");
+        assert!(activity.try_recv().is_err());
+        writer.finish_watch_catch_up().unwrap();
+        let EntityChanges::Reset { checkpoint } = activity.try_recv().unwrap() else {
+            panic!("expected one deferred reset")
+        };
+        assert_eq!(checkpoint, reader.change_checkpoint().unwrap());
+        writer.finish_watch_catch_up().unwrap();
+        assert!(activity.try_recv().is_err());
+
+        writer
+            .apply_upstream(vec![catch_up_batch("live", "6", 1)])
+            .unwrap();
+        let EntityChanges::Batch { changes, .. } = activity.try_recv().unwrap() else {
+            panic!("expected live observations")
+        };
+        assert_eq!(
+            crate::state::order(changes[0].before.as_deref().unwrap())
+                .unwrap()
+                .price,
+            "5"
+        );
+    }
+
+    #[test]
+    fn interrupted_watch_catch_up_resets_after_pending_publication_is_reconciled() {
+        let (_dir, mut writer) = setup();
+        let reader = writer.reader();
+        let mut activity = reader.entity_changes();
+        writer.begin_watch_catch_up();
+        writer.fail_publish_once = true;
+        assert!(
+            writer
+                .apply_upstream(vec![catch_up_batch("accepted", "1", MAX_CHANGES + 1)])
+                .is_err()
+        );
+        assert!(activity.try_recv().is_err());
+        assert_eq!(writer.resume_cursor().unwrap(), "accepted");
+        assert!(activity.try_recv().is_err());
+        writer.finish_watch_catch_up().unwrap();
+        let EntityChanges::Reset { checkpoint } = activity.try_recv().unwrap() else {
+            panic!("expected reconciled reset")
+        };
+        assert_eq!(checkpoint, reader.change_checkpoint().unwrap());
+        assert!(activity.try_recv().is_err());
     }
 }

@@ -346,12 +346,15 @@ async fn setup() -> (MarketApi, TestMarket, Peer, CancellationToken) {
     let runtime = TestMarket::open(peer._directory.path(), node).await;
     let api = MarketApi::new(runtime.data.clone(), runtime.valuation.clone())
         .with_feed(runtime.feed.clone());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while api.ready().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    // These fixtures start from a fully caught-up market. HTTP readiness can
+    // be earlier, while the replica is still replaying the Watch journal.
+    let mut status = runtime.data.status_updates();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        status.wait_for(|status| status.ready && status.state == market_gifts::SyncState::Live),
+    )
     .await
+    .unwrap()
     .unwrap();
     (api, runtime, peer, stop)
 }

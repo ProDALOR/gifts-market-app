@@ -144,6 +144,7 @@ impl ValuationSnapshot {
         let status = self.reader.status();
         Ok(market_gifts::SyncStatus {
             ready: status.ready,
+            active_live: status.active_live,
             state: match status.state {
                 market_replica::SyncState::Starting => market_gifts::SyncState::Starting,
                 market_replica::SyncState::Syncing => market_gifts::SyncState::Syncing,

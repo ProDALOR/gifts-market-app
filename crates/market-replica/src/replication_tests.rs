@@ -120,6 +120,35 @@ async fn live_grouping_preserves_bounds_pending_frames_and_terminal_errors() {
 }
 
 #[tokio::test]
+async fn live_grouping_keeps_the_first_live_batch_after_the_catch_up_boundary() {
+    use super::{WatchEvent, live_deliveries};
+    let frame = |cursor: &str| {
+        WatchEvent::Batch(w::Batch {
+            cursor: cursor.into(),
+            changes: vec![],
+        })
+    };
+    let mut stream = futures_util::stream::iter([
+        Ok(frame("old")),
+        Ok(WatchEvent::CaughtUp(1)),
+        Ok(frame("live")),
+    ]);
+    let mut pending = None;
+    let replay = live_deliveries(&mut stream, &mut pending, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(replay.caught_up, Some(1));
+    assert_eq!(replay.batches.len(), 1);
+    assert_eq!(replay.batches[0].cursor, "old");
+    let live = live_deliveries(&mut stream, &mut pending, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(live.caught_up, None);
+    assert_eq!(live.batches.len(), 1);
+    assert_eq!(live.batches[0].cursor, "live");
+}
+
+#[tokio::test]
 async fn live_grouping_does_not_wait_for_another_delivery() {
     use super::live_deliveries;
     use futures_util::FutureExt;

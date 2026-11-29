@@ -39,6 +39,16 @@ impl Snapshot {
             builder.push(id, payload.value());
         }
         let mut blocks = builder.finish();
+        blocks.extend(self.execution_blocks(cache, check)?);
+        Ok(blocks)
+    }
+
+    pub(crate) fn execution_blocks(
+        &self,
+        cache: bool,
+        check: impl Fn() -> Result<(), Status>,
+    ) -> Result<Vec<w::SnapshotBlock>, Status> {
+        let mut blocks = Vec::new();
         let versions = if cache {
             day_hashes::read(&self.read)?
         } else {
@@ -110,6 +120,12 @@ const REPAIR_MARKER: &str = "history_repair_savepoint";
 const REPAIR_BATCH_ROWS: usize = 4_000;
 const REPAIR_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
+pub(crate) struct SnapshotRepair {
+    pub previous: Snapshot,
+    pub state: State,
+    savepoint: u64,
+}
+
 impl Store {
     pub(crate) fn recover_repair(&self) -> Result<(), Status> {
         rollback_repair(&self.0)
@@ -120,16 +136,46 @@ impl Store {
         staged: &Snapshot,
         replace: &BTreeSet<BlockId>,
         cursor: &str,
-        mut state: State,
+        state: State,
         verified_days: &[(i64, DayCacheRow)],
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<State, Status> {
+        let repair = self.begin_snapshot_repair(staged, replace, state, check)?;
+        self.finish_snapshot_repair(repair, staged, replace, cursor, verified_days, check)
+    }
+
+    pub(crate) fn begin_snapshot_repair(
+        &self,
+        staged: &Snapshot,
+        replace: &BTreeSet<BlockId>,
+        mut state: State,
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<SnapshotRepair, Status> {
         check()?;
         let previous = self.snapshot()?;
         let savepoint = self.begin_repair()?;
+        if let Err(error) = self.repair_current(&previous, staged, replace, &mut state, check) {
+            self.recover_repair()?;
+            return Err(error);
+        }
+        Ok(SnapshotRepair {
+            previous,
+            state,
+            savepoint,
+        })
+    }
+
+    pub(crate) fn finish_snapshot_repair(
+        &self,
+        repair: SnapshotRepair,
+        staged: &Snapshot,
+        replace: &BTreeSet<BlockId>,
+        cursor: &str,
+        verified_days: &[(i64, DayCacheRow)],
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<State, Status> {
         let result = (|| {
-            self.repair_current(&previous, staged, replace, &mut state, check)?;
-            self.repair_executions(&previous, staged, replace, check)?;
+            self.repair_executions(&repair.previous, staged, replace, check)?;
             check()?;
             let tx = self.0.begin_write().map_err(failure)?;
             checkpoint(&tx, cursor)?;
@@ -138,11 +184,14 @@ impl Store {
                 .map_err(failure)?
                 .remove(REPAIR_MARKER)
                 .map_err(failure)?;
-            if !tx.delete_persistent_savepoint(savepoint).map_err(failure)? {
+            if !tx
+                .delete_persistent_savepoint(repair.savepoint)
+                .map_err(failure)?
+            {
                 return Err(Status::data_loss("repair savepoint missing"));
             }
             tx.commit().map_err(failure)?;
-            Ok(state)
+            Ok(repair.state)
         })();
         if result.is_err() {
             // A failed final commit may already have taken effect. The marker

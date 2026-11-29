@@ -413,6 +413,44 @@ async fn large_unchanged_payloads_share_retention_while_churn_is_bounded() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn repeated_refreshes_keep_a_minute_of_sampled_versions_within_budget() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let budget = 512 * 1024;
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes: budget,
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
+    for tick in 1..=18 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let changes = (0..256)
+            .map(|refresh| {
+                let mut row = order("one", &(10 + tick).to_string(), None);
+                row.observed_at_ms += tick * 1000 + refresh;
+                upsert(entity(w::entity::Entity::Order(row)))
+            })
+            .collect();
+        writer
+            .apply(w::Batch {
+                cursor: format!("tick-{tick}"),
+                changes,
+            })
+            .unwrap();
+        task.capture().unwrap();
+        assert!(reader.0.history.retained.lock().unwrap().bytes <= budget);
+        if tick >= 12 {
+            let old = reader.snapshot_for(policy).unwrap();
+            assert_eq!(price(&old.reader), (tick - 2).to_string());
+            assert!(old.observed_at.elapsed() >= Duration::from_secs(60));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn history_failures_distinguish_disabled_warmup_eviction_and_unsupported_delays() {
     let (_dir, mut writer) = replica();
     let reader = writer.reader();

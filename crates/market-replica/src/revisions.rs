@@ -103,6 +103,12 @@ fn affected<'a>(entity: &'a w::Entity, books: &mut BTreeMap<Book<'a>, bool>) {
     }
 }
 impl Revisions {
+    pub(crate) fn archive_repaired(&self) -> Self {
+        let mut next = self.clone();
+        next.sequence += 1;
+        next.history = next.sequence;
+        next
+    }
     pub fn reset_dataset(&self) -> Self {
         let mut next = self.clone();
         next.sequence += 1;

@@ -108,10 +108,13 @@ export class RangeController implements FeedController {
     return { anchor: this.anchor, cache: this.cache };
   }
   start() {
-    this.unwatchStatus = liveSocket.watchStatus((status) => {
-      this.availability = status;
-      this.emit();
-    });
+    this.unwatchStatus = liveSocket.watchStatus(
+      (status) => {
+        this.availability = status;
+        this.emit();
+      },
+      this.selection.source === "history" ? undefined : "orders",
+    );
     this.source.watch(this.query(this.initialRange(), WATCH_SIZE));
   }
   close() {

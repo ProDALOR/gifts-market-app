@@ -146,7 +146,7 @@ fn summary(name: &str) -> &'static str {
             "Compact opaque catalog content tokens. Compare with unquoted HTTP ETags to revalidate changed entries."
         }
         "market.status" => {
-            "Market availability: available, delayed or unavailable, independent of query lifetimes."
+            "Market availability: available, delayed or unavailable. The optional orders field overrides status for asks and bids during history recovery."
         }
         "error" => "A terminal request or subscription error, correlated by operation ID.",
         _ => "Protocol message.",
@@ -242,7 +242,10 @@ fn examples(name: &str) -> serde_json::Result<Vec<Value>> {
             }),
         })?,
         "market.status" => serde_json::to_value(ServerFrame::MarketStatus {
-            status: MarketStatus::Available,
+            availability: crate::status::MarketAvailability {
+                status: MarketStatus::Delayed,
+                orders: Some(MarketStatus::Available),
+            },
         })?,
         "command_error" => serde_json::to_value(ServerFrame::CommandError {
             id: Some(&"offers".into()),

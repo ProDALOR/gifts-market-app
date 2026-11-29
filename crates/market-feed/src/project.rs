@@ -20,30 +20,6 @@ pub(crate) fn activity(
     at: tokio::time::Instant,
     observed_at_ms: i64,
 ) -> Option<Activity> {
-    if let (Some(w::entity::Entity::Order(old)), Some(w::entity::Entity::Order(new))) = (
-        change
-            .before
-            .as_ref()
-            .and_then(|entity| entity.entity.as_ref()),
-        change
-            .after
-            .as_ref()
-            .and_then(|entity| entity.entity.as_ref()),
-    ) {
-        // Frequent timestamp-only observations need no owned gift projection or decimal parsing.
-        if old.mode != w::OrderMode::Executed as i32
-            && old.mode == new.mode
-            && old.id == new.id
-            && old.book == new.book
-            && old.price == new.price
-            && old.quantity == new.quantity
-            && old.item_id == new.item_id
-            && old.attributes == new.attributes
-            && old.expires_at_ms == new.expires_at_ms
-        {
-            return None;
-        }
-    }
     let before = project(change.before.as_ref());
     let after = project(change.after.as_ref());
     if after.is_none()

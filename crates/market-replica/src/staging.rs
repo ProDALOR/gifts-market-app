@@ -180,6 +180,9 @@ impl SnapshotBuilder {
     pub(crate) fn timings(&self) -> BuildTimings {
         self.timings
     }
+    pub(crate) fn staged(&self) -> Result<storage::Snapshot, Status> {
+        self.store.snapshot()
+    }
     fn append_changes<'a>(
         &mut self,
         changes: impl IntoIterator<Item = &'a w::Change> + Clone,

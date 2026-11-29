@@ -48,7 +48,17 @@ fn startup_restore_benchmark() {
             }
             assert_eq!(count, rows.len());
         });
-        let state = measure("restore_state", || snapshot.state().unwrap());
+        let (state, timings) = measure("restore_state", || {
+            snapshot.restore_state(&|| Ok(())).unwrap()
+        });
+        println!(
+            "startup restore phases: samples={} read_estimated_ms={} protobuf_estimated_ms={} identity_estimated_ms={} indexes_estimated_ms={}",
+            timings.samples,
+            timings.estimate_ms(timings.read),
+            timings.estimate_ms(timings.decode),
+            timings.estimate_ms(timings.identity),
+            timings.estimate_ms(timings.indexes),
+        );
         let revisions = measure("revision_indexes", || {
             crate::revisions::Revisions::replaced(None, &state)
         });

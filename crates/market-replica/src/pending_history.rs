@@ -16,7 +16,7 @@ use tonic::Status;
 
 type Rank = (u8, String, String, Vec<u8>, Position);
 type Ranked = ([u8; 58], Position);
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Execution {
     sequence: u64,
     order: Arc<w::Order>,
@@ -34,17 +34,24 @@ impl Snapshot {
         sequence: u64,
         changes: impl Iterator<Item = &'a w::Change>,
     ) -> Result<(Self, bool), Status> {
+        self.stage_orders(
+            sequence,
+            changes.filter_map(|change| {
+                let Some(w::change::Change::Upsert(entity)) = &change.change else {
+                    return None;
+                };
+                state::order(entity).filter(|order| order.mode == w::OrderMode::Executed as i32)
+            }),
+        )
+    }
+    pub(crate) fn stage_orders<'a>(
+        &self,
+        sequence: u64,
+        orders: impl Iterator<Item = &'a w::Order>,
+    ) -> Result<(Self, bool), Status> {
         let mut next = self.clone();
         let mut changed = false;
-        for change in changes {
-            let Some(w::change::Change::Upsert(entity)) = &change.change else {
-                continue;
-            };
-            let Some(order) =
-                state::order(entity).filter(|order| order.mode == w::OrderMode::Executed as i32)
-            else {
-                continue;
-            };
+        for order in orders {
             let book = order
                 .book
                 .as_ref()
@@ -161,6 +168,20 @@ impl Snapshot {
     }
 }
 impl Pending {
+    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
+        crate::snapshot_history::retained_map_bytes(
+            &self.orders,
+            &next.orders,
+            |execution| {
+                execution
+                    .order
+                    .encoded_len()
+                    .saturating_mul(4)
+                    .saturating_add(1024)
+            },
+            budget,
+        )
+    }
     pub(crate) fn retention_watermark(&self) -> u128 {
         self.retention_watermark
     }

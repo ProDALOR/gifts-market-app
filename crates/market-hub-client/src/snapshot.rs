@@ -1,7 +1,7 @@
 //! Selective block downloads from one authenticated, pinned hub view.
 use super::*;
 use market_hub_protocol::sync_blocks::{self, BLOCKS_PER_REQUEST, BlockId};
-use std::{collections::VecDeque, future::Future, pin::Pin};
+use std::{collections::VecDeque, future::Future, pin::Pin, sync::Arc};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 impl HubClient {
@@ -13,36 +13,40 @@ impl HubClient {
         .await
         .map_err(|_| Status::deadline_exceeded("snapshot session setup timed out"))??
         .into_inner();
-        let pinned = SnapshotSession {
+        let pinned = SnapshotSession(Arc::new(PinnedSnapshot {
             hub: self.clone(),
             token: session.token,
             cursor: session.cursor,
-        };
-        if pinned.cursor.is_empty() || pinned.token.is_empty() {
+        }));
+        if pinned.0.cursor.is_empty() || pinned.0.token.is_empty() {
             return Err(Status::data_loss("invalid snapshot session"));
         }
         Ok(pinned)
     }
 }
 
-pub struct SnapshotSession {
+#[derive(Clone)]
+pub struct SnapshotSession(Arc<PinnedSnapshot>);
+
+struct PinnedSnapshot {
     hub: HubClient,
     token: String,
     cursor: String,
 }
 impl SnapshotSession {
     pub fn cursor(&self) -> &str {
-        &self.cursor
+        &self.0.cursor
     }
 
     pub async fn manifest(&self) -> Result<w::SnapshotManifest, Status> {
         let mut stream = timeout(
             Duration::from_secs(10),
-            self.hub
+            self.0
+                .hub
                 .history_rpc()
                 .max_decoding_message_size(sync_blocks::MANIFEST_FRAME_BYTES)
-                .get_snapshot_manifest(self.hub.request(w::SnapshotToken {
-                    token: self.token.clone(),
+                .get_snapshot_manifest(self.0.hub.request(w::SnapshotToken {
+                    token: self.0.token.clone(),
                 })),
         )
         .await
@@ -59,7 +63,7 @@ impl SnapshotSession {
             if complete {
                 return Err(Status::data_loss("invalid snapshot manifest frames"));
             }
-            if frame.cursor != self.cursor {
+            if frame.cursor != self.0.cursor {
                 return Err(Status::data_loss("snapshot manifest checkpoint changed"));
             }
             if frame.version != sync_blocks::VERSION {
@@ -88,7 +92,7 @@ impl SnapshotSession {
             return Err(Status::data_loss("snapshot manifest ended early"));
         }
         Ok(w::SnapshotManifest {
-            cursor: self.cursor.clone(),
+            cursor: self.0.cursor.clone(),
             version: sync_blocks::VERSION,
             blocks,
             complete,
@@ -108,7 +112,7 @@ impl SnapshotSession {
         }
     }
 }
-impl Drop for SnapshotSession {
+impl Drop for PinnedSnapshot {
     fn drop(&mut self) {
         if !self.token.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
@@ -138,8 +142,8 @@ impl Snapshot {
         self.resume_deadlines(Instant::now());
         while !self.current.ended || !self.history.ended {
             let page = tokio::select! {
-                page = self.current.next(&self.session), if !self.current.ended => page?,
-                page = self.history.next(&self.session), if !self.history.ended => page?,
+                page = self.current.next(&self.session.0), if !self.current.ended => page?,
+                page = self.history.next(&self.session.0), if !self.history.ended => page?,
             };
             if page.is_some() {
                 self.paused_at = Some(Instant::now());
@@ -192,7 +196,7 @@ impl Lane {
         }
     }
 
-    async fn next(&mut self, session: &SnapshotSession) -> Result<Option<w::SnapshotRows>, Status> {
+    async fn next(&mut self, session: &PinnedSnapshot) -> Result<Option<w::SnapshotRows>, Status> {
         loop {
             if let Some(stream) = &mut self.stream {
                 let deadline = *self
@@ -324,11 +328,11 @@ mod tests {
     async fn staging_backpressure_pauses_read_deadlines_but_not_retry_backoff() {
         let hub =
             HubClient::new("http://127.0.0.1:50051".into(), "test.private-token".into()).unwrap();
-        let session = SnapshotSession {
+        let session = SnapshotSession(Arc::new(PinnedSnapshot {
             hub,
             token: String::new(),
             cursor: "pinned".into(),
-        };
+        }));
         let mut snapshot = session.read(vec![BlockId::Catalog, BlockId::Executions(1)]);
         let paused_at = Instant::now();
         let pending_deadline = paused_at + Duration::from_secs(1);

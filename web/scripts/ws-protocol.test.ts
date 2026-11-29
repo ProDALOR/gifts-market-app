@@ -181,10 +181,17 @@ test("market status has an app-facing contract and valuation results reject oper
     const frame = { type: "market.status", status };
     assert.deepEqual(parseFrame(JSON.stringify(frame)), frame);
   }
+  const partial = {
+    type: "market.status",
+    status: "delayed",
+    orders: "available",
+  };
+  assert.deepEqual(parseFrame(JSON.stringify(partial)), partial);
   for (const frame of [
     { type: "replica.status", sync },
     { type: "market.status", status: "live" },
     { type: "market.status", id: "op.1", status: "available" },
+    { type: "market.status", status: "delayed", orders: "syncing" },
     { ...result, data: { ...result.data, revision: "private-hub-checkpoint" } },
     { ...result, data: { ...result.data, sync } },
     { ...result, data: { ...result.data, stale: undefined } },

@@ -6,9 +6,11 @@ A saved replica restores its local state and resumes Watch from its durable chec
 
 1. `OpenSnapshot` pins catalog, current orders and the logical execution archive at one Watch checkpoint. The replica starts Watch at that cursor before verifying any blocks. Watch intake and its disk journal run independently of snapshot reads and repair writes.
 2. `GetSnapshotManifest` streams versioned SHA-256 fingerprints, row counts and encoded byte counts in frames of up to 512 KiB. Catalog and current books are sent before the execution archive. Both stores persist execution-day digests and seek past days whose generation still matches. Execution inserts and repair changes invalidate the affected days in the same transaction. The hub hashes pending executions into their day instead of reusing a durable digest. The first scan warms the cache on existing databases. A pinned scan can save a digest only while its generation still matches the current day.
-3. `ReadSnapshotBlocks` streams missing or changed blocks over separate current and execution channels. A transient failure requests unfinished blocks in that lane from the pinned view. In the first unfinished block, the hub validates the last accepted row and seeks strictly after it. Staging groups nonempty frames into batches of up to 4,000 rows or 4 MiB. A matching manifest advances the checkpoint directly and keeps the existing state and indexes, including when recovery confirms an uncertain checkpoint commit.
-4. A repair verifies the staged block hashes, then compares rows by storage identity and payload. Identical rows keep their indexes. Old execution identities are removed before inserting replacements so an execution can move between days. A persistent rollback savepoint protects bounded writes of up to 4,000 entries or 4 MiB of encoded inputs per batch. The final transaction commits the verified execution hashes and new checkpoint, then clears the rollback marker. Existing readers keep their pinned view until publication. After a failed sync attempt, the replica reuses its local manifest as long as the same view remains published.
-5. The ordinary live path applies the journal in order. It waits for persistence capacity on the storage worker while new Watch deliveries keep journaling. Intake switches to direct application once the consumer reaches the journal end. Activity consumers receive a reset because block sync cannot recover events outside upstream replay retention.
+3. `ReadSnapshotBlocks` fetches changed catalog and active books first. A repair verifies their staged hashes, then compares rows by storage identity and payload. Identical rows keep their indexes. When archive blocks also need repair, the journal catches the verified catalog and books up to its committed end. Asks and bids become live together, and subsequent journal writes update both sides atomically. A matching manifest advances the checkpoint directly and keeps the existing state and indexes.
+4. Changed execution blocks then stream over the history channel. A transient failure in either lane requests unfinished blocks from the pinned view. In the first unfinished block, the hub validates the last accepted row and seeks strictly after it. Staging groups frames into batches of up to 4,000 rows or 4 MiB. History reports delayed when saved data is available, otherwise unavailable until archive recovery completes. History readers can see saved executions and new Watch sales from a bounded tail. Activity feed and delayed valuation snapshots wait for a complete view.
+5. A persistent rollback savepoint protects both the early current-row writes and the archive repair. Old execution identities are removed before inserting replacements so an execution can move between days. The final transaction commits the verified execution hashes and pinned checkpoint together, then clears the rollback marker. The normal persistence path catches the complete view up to the same journal position as the live books before the reader switches to it. Activity consumers receive one reset at that boundary. Pinned readers keep their selected view.
+
+If recovery is interrupted before the final transaction, the saved checkpoint and its rows are restored together. A failed attempt withdraws the partial view and reports delayed availability while recovery retries. An archive failure can reuse the local manifest when the saved view has not changed.
 
 The paged bootstrap fallback and history-specific export have been retired. Upgrade the hub and app together. The hub's ordinary `Read` API remains available for market queries. Existing replica files can be reused.
 
@@ -34,7 +36,7 @@ Publication recovery retains current, uncertain and prepared states. A prepared 
 
 The live cursor and view timestamp can run ahead of the database checkpoint. Published success acknowledges memory visibility, not fsync. A hard crash may lose the unflushed tail, which upstream replay or a replacement snapshot repairs. Graceful shutdown drains pending writes. Block repair drains accepted live writes before updating the canonical database under a rollback savepoint.
 
-Checkpoint timestamps remain attached to immutable views: pinned reads retain the selected time. Availability remains connection status. Wire contracts and stored formats do not change.
+Checkpoint timestamps remain attached to immutable views. The hub protocol and stored formats stay compatible. The public WebSocket status can carry a separate availability value for active books.
 
 An isolated 10,000-order debug benchmark, without network or credentials:
 
@@ -48,6 +50,8 @@ One local run measured 1,000 repeated acknowledgements in 0.30 ms, 256 individua
 
 The canonical `replica.redb` is authoritative. Startup validates source identity, rolls back an interrupted repair when its savepoint marker is present, then restores state, history and the durable checkpoint from one transaction. The final repair commit removes the marker and publishes the new checkpoint atomically. Temporary staging and journal files left by a stopped process are discarded.
 
+Restore progress and completion report exact elapsed time, table-open time, row count and encoded payload bytes. They also report estimated time spent reading rows, decoding protobuf, checking stored identities and building the in-memory indexes. The phase estimates sample one row in 64 and include the sample count.
+
 ## Cancellation and memory ownership
 
 Writer admission uses an OS lock on the stable `replica.lock` file, acquired before opening the database or cleaning staging files. The lock is released after the writer’s database and publication handles, or automatically on process exit. Readers retain consistent read transactions while the canonical database changes. Temporary staging and journal databases use unique names, and the next opener cleans up files left by a crash.
@@ -60,7 +64,13 @@ Journal closure on abandonment is atomic and an admitted append keeps the build 
 
 ## Timing logs
 
-INFO logs report local and hub manifest durations, the number of reused rows and requested blocks, staging and download durations, and the time spent installing the repair. Download and staging overlap. The reported durations describe separate activities and are useful for finding a bottleneck. Catch-up logs show the backlog and retained journal bytes until live application reaches the end of the journal.
+INFO logs report local and hub manifest durations, the number of reused rows and requested blocks, staging and download durations, and the time spent installing the repair. The active-books and archive catch-up messages show when each part becomes live. Download and staging overlap. Catch-up logs show the backlog and retained journal bytes until live application reaches the end of the journal.
+
+A published repair establishes an activity baseline. During journal catch-up, a batch that exceeds the activity observation budget schedules one reset and stops further activity capture for that replay. Market state, persistence and revision notifications continue through the backlog. The reset establishes a new activity baseline after the final replayed delivery and before the first live delivery. If the connection fails first, the next session reconciles publication before emitting the deferred reset. Small replay batches continue to produce activities while the feed can keep up.
+
+The activity budget counts order transitions and collection changes. Timestamp-only quote refreshes and unrelated catalog metadata still update the replica without consuming activity capacity.
+
+For large update bursts, delayed snapshots charge retained versions across sample boundaries. The comparison runs outside the read and retention locks and skips shared subtrees. The count, age and byte limits still apply, and delayed valuations use observations at or before their cutoff.
 
 ## Local replay benchmark
 

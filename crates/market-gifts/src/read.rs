@@ -19,6 +19,7 @@ pub struct SyncStatus {
     pub state: SyncState,
     #[cfg_attr(feature = "schema", schema(value_type = Option<String>, format = DateTime))]
     pub updated_at: Option<Timestamp>,
+    pub active_live: bool,
 }
 
 /// Opaque ordering position, reusable across filters with the same sort/source.

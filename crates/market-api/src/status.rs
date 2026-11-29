@@ -19,6 +19,23 @@ impl From<&market_gifts::SyncStatus> for MarketStatus {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MarketAvailability {
+    pub status: MarketStatus,
+    /// Present when asks and bids have different availability from history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = MarketStatus, required = false)]
+    pub orders: Option<MarketStatus>,
+}
+impl From<&market_gifts::SyncStatus> for MarketAvailability {
+    fn from(status: &market_gifts::SyncStatus) -> Self {
+        Self {
+            status: status.into(),
+            orders: status.active_live.then_some(MarketStatus::Available),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +53,7 @@ mod tests {
                     ready,
                     state,
                     updated_at: Some("2026-11-19T00:00:00Z".parse().unwrap()),
+                    active_live: false,
                 };
                 let expected = if !ready {
                     "unavailable"

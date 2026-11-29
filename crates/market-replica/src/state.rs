@@ -70,8 +70,20 @@ impl State {
             .retention_watermark
             .saturating_add(crate::snapshot_history::allocation_charge(payload));
     }
-    fn entity_weight(entity: &w::Entity) -> usize {
+    pub(crate) fn entity_weight(entity: &w::Entity) -> usize {
         entity.encoded_len().saturating_mul(4).saturating_add(1024)
+    }
+    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
+        let metadata = crate::snapshot_history::retained_map_bytes(
+            &self.metadata,
+            &next.metadata,
+            |entity| Self::entity_weight(entity),
+            budget,
+        );
+        if metadata > budget {
+            return metadata;
+        }
+        metadata.saturating_add(self.books.retained_bytes(&next.books, budget - metadata))
     }
     pub fn apply<'a>(
         &mut self,

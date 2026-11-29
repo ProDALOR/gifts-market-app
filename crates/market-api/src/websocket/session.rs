@@ -88,7 +88,7 @@ async fn drive_with_writer(
     let (tx, mut rx) = queue::channel(&limits);
     let mut last_status = None;
     if let Some(status) = &mut status {
-        let value = crate::models::MarketStatus::from(&*status.borrow_and_update());
+        let value = crate::status::MarketAvailability::from(&*status.borrow_and_update());
         last_status = Some(value);
         if tx.status(value).is_err() {
             return;
@@ -104,7 +104,7 @@ async fn drive_with_writer(
             _=stop.cancelled()=>break CloseCode::Away,
             result=async {status.as_mut().expect("guarded status").changed().await},if status.is_some()=>{
                 if result.is_err(){break CloseCode::Away;}
-                let value=crate::models::MarketStatus::from(&*status.as_mut().expect("status present").borrow_and_update());
+                let value=crate::status::MarketAvailability::from(&*status.as_mut().expect("status present").borrow_and_update());
                 if last_status!=Some(value) {
                     last_status=Some(value);
                     if tx.status(value).is_err(){break CloseCode::Again;}

@@ -6,7 +6,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub(super) enum Payload {
     Encoded(actix_web::web::Bytes),
-    MarketStatus(crate::models::MarketStatus),
+    MarketStatus(crate::status::MarketAvailability),
     Catalog(market_actors::input::CatalogVersions),
     Error(ApiError),
     CommandError(ApiError),
@@ -19,8 +19,8 @@ impl Payload {
     pub fn into_bytes(self, id: Option<&OperationId>) -> actix_web::web::Bytes {
         let text = match self {
             Self::Encoded(encoded) => return encoded,
-            Self::MarketStatus(status) => {
-                serde_json::to_string(&ServerFrame::MarketStatus { status })
+            Self::MarketStatus(availability) => {
+                serde_json::to_string(&ServerFrame::MarketStatus { availability })
                     .expect("market status serializes")
             }
             Self::Catalog(versions) => serde_json::to_string(&ServerFrame::Catalog {
@@ -92,7 +92,7 @@ pub(super) fn channel(limits: &WebSocketLimits) -> (Sender, mpsc::Receiver<Frame
     )
 }
 impl Sender {
-    pub fn status(&self, status: crate::models::MarketStatus) -> Result<(), QueueError> {
+    pub fn status(&self, status: crate::status::MarketAvailability) -> Result<(), QueueError> {
         self.try_payload(Scope::Global, Payload::MarketStatus(status))
     }
     pub async fn send(
@@ -180,7 +180,11 @@ mod tests {
             serde_json::json!({"type":"command_error","id":"","error":{"code":"invalid_query","message":"invalid API message"}})
         );
         let frame: serde_json::Value = serde_json::from_slice(
-            &Payload::MarketStatus(crate::models::MarketStatus::Available).into_bytes(None),
+            &Payload::MarketStatus(crate::status::MarketAvailability {
+                status: crate::models::MarketStatus::Available,
+                orders: None,
+            })
+            .into_bytes(None),
         )
         .unwrap();
         assert_eq!(

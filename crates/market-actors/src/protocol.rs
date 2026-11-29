@@ -21,6 +21,7 @@ pub(crate) fn sync(value: market_replica::SyncStatus) -> Result<SyncStatus> {
             market_replica::SyncState::Stale => SyncState::Stale,
         },
         updated_at: value.updated_at.map(time).transpose()?,
+        active_live: value.active_live,
     })
 }
 pub(crate) fn order_result(result: market_replica::ReadBatch) -> Result<crate::OrderRead> {

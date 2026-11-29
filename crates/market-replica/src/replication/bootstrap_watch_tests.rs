@@ -624,10 +624,10 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
     }
     until(|| journal.stats().unwrap().deliveries == 600).await;
     for n in 0..600 {
-        assert_eq!(
-            stream.next().await.unwrap().unwrap().cursor,
-            format!("c{n}")
-        );
+        let WatchEvent::Batch(batch) = stream.next().await.unwrap().unwrap() else {
+            panic!("caught-up marker before the journal drained");
+        };
+        assert_eq!(batch.cursor, format!("c{n}"));
     }
     let stats = journal.stats().unwrap();
     assert!(stats.discarded >= 256);
@@ -635,6 +635,10 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
     assert_eq!(stats.deliveries, 600);
     // The temporary journal is released once caught up even if the source idles.
     drop(journal);
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        WatchEvent::CaughtUp(600)
+    ));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), stream.next())
             .await
@@ -651,7 +655,10 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
     })
     .await;
     send.send(Ok(frame(600))).await.unwrap();
-    assert_eq!(stream.next().await.unwrap().unwrap().cursor, "c600");
+    let WatchEvent::Batch(batch) = stream.next().await.unwrap().unwrap() else {
+        panic!("unexpected second caught-up marker");
+    };
+    assert_eq!(batch.cursor, "c600");
     drop(stream);
     jobs.shutdown().await;
 }

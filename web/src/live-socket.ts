@@ -39,34 +39,44 @@ type Pending = {
   finish: (error?: unknown, result?: Results[keyof Results]) => void;
 };
 type Operation = Subscription | Pending;
+type MarketStatus = components["schemas"]["MarketStatus"];
 /** One bounded connection: persistent subscriptions reconnect; one-shot requests fail once. */
 export class LiveSocket {
-  private statusListeners = new Set<
-    (status: components["schemas"]["MarketStatus"]) => void
-  >();
+  private statusListeners = new Set<() => void>();
+  private orderStatus: MarketStatus = "unavailable";
   private availability: Readonly<{
-    status: components["schemas"]["MarketStatus"];
+    status: MarketStatus;
     generation: number;
   }> = { status: "unavailable", generation: 0 };
   readonly statusSnapshot = () => this.availability;
-  private publishStatus(status: components["schemas"]["MarketStatus"]) {
-    if (status === this.availability.status) return;
-    const generation =
-      this.availability.generation +
-      Number(
-        this.availability.status === "available" && status !== "available",
-      );
-    this.availability = { status, generation };
-    for (const callback of this.statusListeners) callback(status);
+  private publishStatus(status: MarketStatus, orders = status) {
+    if (status === this.availability.status && orders === this.orderStatus)
+      return;
+    if (status !== this.availability.status) {
+      const generation =
+        this.availability.generation +
+        Number(
+          this.availability.status === "available" && status !== "available",
+        );
+      this.availability = { status, generation };
+    }
+    this.orderStatus = orders;
+    for (const callback of this.statusListeners) callback();
   }
-  watchStatus(
-    callback: (status: components["schemas"]["MarketStatus"]) => void,
-  ) {
-    this.statusListeners.add(callback);
-    callback(this.availability.status);
+  watchStatus(callback: (status: MarketStatus) => void, scope?: "orders") {
+    let previous: MarketStatus | undefined;
+    const notify = () => {
+      const status =
+        scope === "orders" ? this.orderStatus : this.availability.status;
+      if (status === previous) return;
+      previous = status;
+      callback(status);
+    };
+    this.statusListeners.add(notify);
+    notify();
     this.ensureConnected();
     return () => {
-      this.statusListeners.delete(callback);
+      this.statusListeners.delete(notify);
       this.closeIdle();
     };
   }
@@ -336,7 +346,7 @@ export class LiveSocket {
       }
       if (value.type === "market.status") {
         this.failures = 0;
-        this.publishStatus(value.status);
+        this.publishStatus(value.status, value.orders ?? value.status);
         return;
       }
       if (value.type === "command_error") {

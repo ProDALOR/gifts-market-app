@@ -205,6 +205,31 @@ pub struct BookIndex {
     declared: OrdMap<Key, OrdSet<Book>>,
     references: OrdMap<Book, usize>,
 }
+impl BookIndex {
+    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
+        if self.partitions.ptr_eq(&next.partitions) {
+            return 0;
+        }
+        let empty = OrdMap::new();
+        let mut bytes = 0usize;
+        for (key, partition) in &self.partitions {
+            let next_orders = next
+                .partitions
+                .get(key)
+                .map_or(&empty, |partition| &partition.orders);
+            bytes = bytes.saturating_add(crate::snapshot_history::retained_map_bytes(
+                &partition.orders,
+                next_orders,
+                |entity| crate::state::State::entity_weight(entity),
+                budget - bytes,
+            ));
+            if bytes > budget {
+                break;
+            }
+        }
+        bytes
+    }
+}
 /// A scoped immutable active-order view. Only the selected partitions are retained;
 /// history, metadata and unrelated books are not pinned. Callers bound traversal work.
 #[derive(Clone)]

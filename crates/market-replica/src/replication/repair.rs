@@ -65,7 +65,32 @@ impl RepairPlan {
         snapshot: &crate::storage::Snapshot,
         check: impl Fn() -> Result<(), Status>,
     ) -> Result<Vec<(i64, DayCacheRow)>, Status> {
-        if !snapshot.blocks(check)?.iter().eq(self.incoming.values()) {
+        self.verify_blocks(snapshot.blocks(check)?)
+    }
+
+    pub(super) fn split_history(&mut self) -> Self {
+        let first_day = BlockId::Executions(i64::MIN);
+        let history = self.incoming.split_off(&first_day);
+        let replace = self.replace.split_off(&first_day);
+        // Both sums are subsets of the already checked totals.
+        let read_rows = history.values().map(|block| block.rows).sum();
+        let read_bytes = history.values().map(|block| block.bytes).sum();
+        self.read_rows -= read_rows;
+        self.read_bytes -= read_bytes;
+        Self {
+            incoming: history,
+            replace,
+            reused: 0,
+            read_rows,
+            read_bytes,
+        }
+    }
+
+    pub(super) fn verify_blocks(
+        &self,
+        blocks: Vec<w::SnapshotBlock>,
+    ) -> Result<Vec<(i64, DayCacheRow)>, Status> {
+        if !blocks.iter().eq(self.incoming.values()) {
             return Err(Status::data_loss(
                 "downloaded rows differ from snapshot manifest",
             ));

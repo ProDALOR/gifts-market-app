@@ -112,7 +112,8 @@ impl MarketApi {
         self.encoder.shutdown().await;
     }
     pub async fn ready(&self) -> Result<()> {
-        if self.data.status().await?.ready {
+        let status = self.data.status().await?;
+        if status.ready || status.active_live {
             Ok(())
         } else {
             Err(market_actors::error::DataError::unavailable("Market data is loading").into())
