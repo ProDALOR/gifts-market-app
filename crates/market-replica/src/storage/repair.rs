@@ -1,24 +1,108 @@
-//! Repair the canonical store from a verified partial snapshot using one transaction.
+//! Repair the canonical store from verified blocks under a durable rollback savepoint.
 use super::*;
-use market_hub_protocol::execution_blocks::{DAY_MS, ManifestBuilder};
+use market_hub_protocol::sync_blocks::{
+    BlockDigest, BlockId, DAY_MS, DayCacheRow, ManifestBuilder, cached_day, day, day_cache_row,
+};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 
 impl Snapshot {
-    pub(crate) fn execution_blocks(
+    pub(crate) fn blocks(
         &self,
         check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<w::ExecutionBlock>, Status> {
+    ) -> Result<Vec<w::SnapshotBlock>, Status> {
+        self.read_blocks(None, false, check)
+    }
+
+    pub(crate) fn blocks_with_state(
+        &self,
+        state: Option<&State>,
+        check: impl Fn() -> Result<(), Status>,
+    ) -> Result<Vec<w::SnapshotBlock>, Status> {
+        self.read_blocks(state, true, check)
+    }
+
+    fn read_blocks(
+        &self,
+        state: Option<&State>,
+        cache: bool,
+        check: impl Fn() -> Result<(), Status>,
+    ) -> Result<Vec<w::SnapshotBlock>, Status> {
         let mut builder = ManifestBuilder::default();
-        let executions = self.read.open_table(EXECUTIONS).map_err(failure)?;
-        for (i, entry) in executions.iter().map_err(failure)?.enumerate() {
+        let current = self.read.open_table(CURRENT).map_err(failure)?;
+        let mut block_for = current_blocks(state);
+        for (i, entry) in current.iter().map_err(failure)?.enumerate() {
             if i.is_multiple_of(512) {
                 check()?;
             }
             let (key, payload) = entry.map_err(failure)?;
-            if !builder.push(key.value().0, payload.value()) {
-                return Err(Status::out_of_range("execution manifest exceeds day limit"));
-            }
+            let id = block_for(key.value(), payload.value())?;
+            builder.push(id, payload.value());
         }
-        Ok(builder.finish())
+        let mut blocks = builder.finish();
+        let versions = if cache {
+            day_hashes::read(&self.read)?
+        } else {
+            None
+        };
+        let executions = self.read.open_table(EXECUTIONS).map_err(failure)?;
+        let mut start = Unbounded;
+        let mut computed = Vec::new();
+        while let Some(entry) = executions
+            .range((start, Unbounded))
+            .map_err(failure)?
+            .next()
+        {
+            check()?;
+            let (key, _) = entry.map_err(failure)?;
+            let day = day(key.value().0);
+            let from = day.checked_mul(DAY_MS).ok_or_else(invalid_day)?;
+            let until = from.checked_add(DAY_MS).ok_or_else(invalid_day)?;
+            start = Included((until, "", ""));
+            let version = day_hashes::get(versions.as_ref(), day)?;
+            if let Some(block) = version.and_then(|row| cached_day(day, row, row.0)) {
+                blocks.push(block);
+                continue;
+            }
+            let mut digest = BlockDigest::default();
+            for (i, entry) in executions
+                .range((Included((from, "", "")), Excluded((until, "", ""))))
+                .map_err(failure)?
+                .enumerate()
+            {
+                if i.is_multiple_of(512) {
+                    check()?;
+                }
+                let (_, payload) = entry.map_err(failure)?;
+                digest.push(payload.value());
+            }
+            let block = digest.finish(BlockId::Executions(day));
+            if cache {
+                computed.push((day, day_cache_row(version.map_or(0, |row| row.0), &block)));
+            }
+            blocks.push(block);
+        }
+        day_hashes::save(&self._store.0, computed);
+        Ok(blocks)
+    }
+}
+
+/// Both current tables and in-memory state use the same identity order.
+fn current_blocks(
+    state: Option<&State>,
+) -> impl FnMut(Identity<'_>, &[u8]) -> Result<BlockId, Status> + '_ {
+    let mut rows = state
+        .into_iter()
+        .flat_map(|state| state.range(None, None))
+        .peekable();
+    move |key, payload| {
+        while rows.peek().is_some_and(|(known, _)| known.stored() < key) {
+            rows.next();
+        }
+        if let Some((_, row)) = rows.next_if(|(known, _)| known.stored() == key) {
+            return BlockId::of_entity(row).map_err(Status::data_loss);
+        }
+        let entity = w::Entity::decode(payload).map_err(failure)?;
+        BlockId::of_entity(&entity).map_err(Status::data_loss)
     }
 }
 
@@ -34,19 +118,22 @@ impl Store {
     pub(crate) fn repair_snapshot(
         &self,
         staged: &Snapshot,
-        remove_days: &[i64],
+        replace: &BTreeSet<BlockId>,
         cursor: &str,
+        mut state: State,
+        verified_days: &[(i64, DayCacheRow)],
         check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<(), Status> {
+    ) -> Result<State, Status> {
         check()?;
         let previous = self.snapshot()?;
         let savepoint = self.begin_repair()?;
         let result = (|| {
-            self.repair_current(&previous, staged, check)?;
-            self.repair_executions(&previous, staged, remove_days, check)?;
+            self.repair_current(&previous, staged, replace, &mut state, check)?;
+            self.repair_executions(&previous, staged, replace, check)?;
             check()?;
             let tx = self.0.begin_write().map_err(failure)?;
             checkpoint(&tx, cursor)?;
+            day_hashes::install_verified(&tx, verified_days)?;
             tx.open_table(META)
                 .map_err(failure)?
                 .remove(REPAIR_MARKER)
@@ -54,7 +141,8 @@ impl Store {
             if !tx.delete_persistent_savepoint(savepoint).map_err(failure)? {
                 return Err(Status::data_loss("repair savepoint missing"));
             }
-            tx.commit().map_err(failure)
+            tx.commit().map_err(failure)?;
+            Ok(state)
         })();
         if result.is_err() {
             // A failed final commit may already have taken effect. The marker
@@ -71,7 +159,7 @@ impl Store {
             let mut meta = tx.open_table(META).map_err(failure)?;
             if meta.get(REPAIR_MARKER).map_err(failure)?.is_some() {
                 return Err(Status::failed_precondition(
-                    "a history repair is already pending",
+                    "a snapshot repair is already pending",
                 ));
             }
             meta.insert(REPAIR_MARKER, savepoint.to_be_bytes().as_slice())
@@ -85,10 +173,21 @@ impl Store {
         &self,
         previous: &Snapshot,
         staged: &Snapshot,
+        replace: &BTreeSet<BlockId>,
+        state: &mut State,
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<(), Status> {
         let before = previous.read.open_table(CURRENT).map_err(failure)?;
         let after = staged.read.open_table(CURRENT).map_err(failure)?;
+        if after.is_empty().map_err(failure)?
+            && replace
+                .iter()
+                .all(|id| matches!(id, BlockId::Executions(_)))
+        {
+            return Ok(());
+        }
+        let base = state.clone();
+        let mut block_for = current_blocks(Some(&base));
         let mut before = before.iter().map_err(failure)?.peekable();
         let mut after = after.iter().map_err(failure)?.peekable();
         let mut compared = 0usize;
@@ -112,10 +211,15 @@ impl Store {
                 match order {
                     Ordering::Less => {
                         let row = before.next().expect("previous current row");
-                        return Some(
-                            row.map(|(key, value)| (value.value().len(), (key, None)))
-                                .map_err(failure),
-                        );
+                        let removed = row.map_err(failure).and_then(|(key, value)| {
+                            Ok(replace
+                                .contains(&block_for(key.value(), value.value())?)
+                                .then(|| (value.value().len(), (key, None))))
+                        });
+                        match removed {
+                            Ok(None) => continue,
+                            item => return item.transpose(),
+                        }
                     }
                     Ordering::Greater => {
                         let row = after.next().expect("new current row");
@@ -132,7 +236,17 @@ impl Store {
                         let (key, value) =
                             after.next().expect("new current row").expect("peeked row");
                         if old.value() != value.value() {
-                            return Some(Ok((value.value().len(), (key, Some(value)))));
+                            match block_for(key.value(), old.value()) {
+                                Ok(id) if replace.contains(&id) => {
+                                    return Some(Ok((value.value().len(), (key, Some(value)))));
+                                }
+                                Ok(_) => {
+                                    return Some(Err(Status::data_loss(
+                                        "snapshot order conflicts with a retained block",
+                                    )));
+                                }
+                                Err(error) => return Some(Err(error)),
+                            }
                         }
                     }
                 }
@@ -143,8 +257,23 @@ impl Store {
             for (key, value) in batch {
                 if let Some(value) = value {
                     table.insert(key.value(), value.value()).map_err(failure)?;
+                    let entity = w::Entity::decode(value.value()).map_err(failure)?;
+                    state.apply([&w::Change {
+                        change: Some(w::change::Change::Upsert(entity)),
+                    }])?;
                 } else {
-                    table.remove(key.value()).map_err(failure)?;
+                    let (kind, venue_id, id) = key.value();
+                    table.remove((kind, venue_id, id)).map_err(failure)?;
+                    state.apply([&w::Change {
+                        change: Some(w::change::Change::Remove(w::Removal {
+                            key: Some(w::Key {
+                                kind,
+                                venue_id: venue_id.into(),
+                                id: id.into(),
+                            }),
+                            ..Default::default()
+                        })),
+                    }])?;
                 }
             }
             Ok(())
@@ -155,13 +284,16 @@ impl Store {
         &self,
         previous: &Snapshot,
         staged: &Snapshot,
-        remove_days: &[i64],
+        replace: &BTreeSet<BlockId>,
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<(), Status> {
         let previous = previous.read.open_table(EXECUTIONS).map_err(failure)?;
-        let staged_rows = staged.read.open_table(EXECUTIONS).map_err(failure)?;
-        let mut ranges = Vec::with_capacity(remove_days.len());
-        for &day in remove_days {
+        let staged = staged.read.open_table(EXECUTIONS).map_err(failure)?;
+        let mut ranges = Vec::new();
+        for block in replace {
+            let BlockId::Executions(day) = block else {
+                continue;
+            };
             let from = day.checked_mul(DAY_MS).ok_or_else(invalid_day)?;
             let until = from.checked_add(DAY_MS).ok_or_else(invalid_day)?;
             ranges.push(
@@ -170,71 +302,29 @@ impl Store {
                     .map_err(failure)?,
             );
         }
-        // Remove all old identities before inserting replacements. A
-        // corrected execution can move across day boundaries.
-        let removals = ranges.into_iter().flatten().map(|row| {
-            row.map(|(key, value)| (value.value().len(), (key, value)))
-                .map_err(failure)
-        });
+        // Remove every changed identity before inserting new rows. Moves
+        // across days may otherwise collide with their old identity.
+        let removals = differing_executions(ranges.into_iter().flatten(), &staged, check);
         self.write_repair_batches("history.remove", removals, check, |tx, batch| {
             let mut tables = ExecutionTables::open(tx)?;
-            for (key, payload) in batch {
-                tables.remove(key.value(), payload.value())?;
-            }
-            Ok(())
-        })?;
-        let updates = staged_rows.iter().map_err(failure)?.map(|row| {
-            row.map(|(key, value)| (value.value().len(), (key, value)))
-                .map_err(failure)
-        });
-        self.write_repair_batches("history.upsert", updates, check, |tx, batch| {
-            let mut executions = tx.open_table(EXECUTIONS).map_err(failure)?;
-            let mut identities = tx.open_table(IDENTITIES).map_err(failure)?;
+            let mut changed_days = BTreeSet::new();
             for (key, payload) in batch {
                 let key = key.value();
-                if identities.get((key.1, key.2)).map_err(failure)?.is_some() {
-                    return Err(Status::data_loss(
-                        "execution repair conflicts with a retained identity",
-                    ));
-                }
-                identities.insert((key.1, key.2), key.0).map_err(failure)?;
-                executions.insert(key, payload.value()).map_err(failure)?;
+                tables.remove(key, payload.value())?;
+                changed_days.insert(day(key.0));
             }
-            Ok(())
+            day_hashes::invalidate(tx, changed_days)
         })?;
-
-        let indexes = staged.read.open_table(INDEX).map_err(failure)?;
-        let filters = indexes.iter().map_err(failure)?.map(|row| {
-            row.map(|(key, _)| {
-                let (_, path, value, (_, venue, id)) = key.value();
-                (path.len() + value.len() + venue.len() + id.len(), key)
-            })
-            .map_err(failure)
-        });
-        self.write_repair_batches("history.filters", filters, check, |tx, batch| {
-            let mut table = tx.open_table(INDEX).map_err(failure)?;
-            for key in batch {
-                table.insert(key.value(), ()).map_err(failure)?;
+        let updates = differing_executions(staged.iter().map_err(failure)?, &previous, check);
+        self.write_repair_batches("history.upsert", updates, check, |tx, batch| {
+            let mut tables = ExecutionTables::open(tx)?;
+            let mut changed_days = BTreeSet::new();
+            for (key, payload) in batch {
+                let key = key.value();
+                tables.insert(key, payload.value())?;
+                changed_days.insert(day(key.0));
             }
-            Ok(())
-        })?;
-        let indexes = staged.read.open_table(SORTED).map_err(failure)?;
-        let ranks = indexes.iter().map_err(failure)?.map(|row| {
-            row.map(|(key, _)| {
-                let (_, item_type, currency, rank, (_, venue, id)) = key.value();
-                (
-                    item_type.len() + currency.len() + rank.len() + venue.len() + id.len(),
-                    key,
-                )
-            })
-            .map_err(failure)
-        });
-        self.write_repair_batches("history.ranks", ranks, check, |tx, batch| {
-            let mut table = tx.open_table(SORTED).map_err(failure)?;
-            for key in batch {
-                table.insert(key.value(), ()).map_err(failure)?;
-            }
-            Ok(())
+            day_hashes::invalidate(tx, changed_days)
         })
     }
 
@@ -282,6 +372,32 @@ impl Store {
     }
 }
 
+type ExecutionRow<'a> = (
+    redb::AccessGuard<'a, TimeKey<'static>>,
+    redb::AccessGuard<'a, &'static [u8]>,
+);
+
+fn differing_executions<'a>(
+    rows: impl Iterator<Item = Result<ExecutionRow<'a>, redb::StorageError>> + 'a,
+    other: &'a redb::ReadOnlyTable<TimeKey<'static>, &'static [u8]>,
+    check: &'a impl Fn() -> Result<(), Status>,
+) -> impl Iterator<Item = Result<(usize, ExecutionRow<'a>), Status>> + 'a {
+    rows.enumerate().filter_map(move |(n, row)| {
+        let compare = || {
+            if n.is_multiple_of(REPAIR_BATCH_ROWS) {
+                check()?;
+            }
+            let (key, value) = row.map_err(failure)?;
+            let same = other
+                .get(key.value())
+                .map_err(failure)?
+                .is_some_and(|old| old.value() == value.value());
+            Ok((!same).then(|| (value.value().len(), (key, value))))
+        };
+        compare().transpose()
+    })
+}
+
 struct ExecutionTables<'tx> {
     executions: redb::Table<'tx, TimeKey<'static>, &'static [u8]>,
     identities: redb::Table<'tx, (&'static str, &'static str), i64>,
@@ -296,6 +412,30 @@ impl<'tx> ExecutionTables<'tx> {
             index: tx.open_table(INDEX).map_err(failure)?,
             ranked: tx.open_table(SORTED).map_err(failure)?,
         })
+    }
+    fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
+        if self
+            .identities
+            .get((key.1, key.2))
+            .map_err(failure)?
+            .is_some()
+        {
+            return Err(Status::data_loss(
+                "snapshot execution conflicts with a retained identity",
+            ));
+        }
+        let order = w::Order::decode(payload).map_err(failure)?;
+        insert_ranks(&mut self.ranked, &order)?;
+        for IndexTerm { kind, path, value } in execution_indexes(&order)? {
+            self.index
+                .insert((kind as u8, path.as_slice(), value.as_slice(), key), ())
+                .map_err(failure)?;
+        }
+        self.identities
+            .insert((key.1, key.2), key.0)
+            .map_err(failure)?;
+        self.executions.insert(key, payload).map_err(failure)?;
+        Ok(())
     }
     fn remove(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
         let order = w::Order::decode(payload).map_err(failure)?;
@@ -366,6 +506,116 @@ mod tests {
     use crate::test_support::{catalog, entity, order, upsert};
 
     #[test]
+    fn day_hashes_survive_reopen_and_an_old_scan_cannot_restore_an_invalidated_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("replica.redb");
+        let store = Store::open(&path, "cached").unwrap();
+        let execution = |id: &str, day| {
+            upsert(entity(w::entity::Entity::Order(order(
+                id,
+                "1",
+                Some(day * DAY_MS),
+            ))))
+        };
+        let mut rows: Vec<_> = (0..520)
+            .map(|n| execution(&format!("sale-{n:04}"), 1))
+            .collect();
+        rows.push(execution("second-day", 2));
+        store.apply(&rows, Some("seed")).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            Ok(())
+        };
+        let original = store
+            .snapshot()
+            .unwrap()
+            .blocks_with_state(None, check)
+            .unwrap();
+        assert!(checks.get() > 2);
+        drop(store);
+        let store = Store::open(&path, "cached").unwrap();
+        checks.set(0);
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .blocks_with_state(None, check)
+                .unwrap(),
+            original
+        );
+        assert_eq!(checks.get(), 2, "one cache lookup per day and no row scan");
+
+        store
+            .apply(&[execution("late-1", 1)], Some("late-1"))
+            .unwrap();
+        let older = store.snapshot().unwrap();
+        store
+            .apply(&[execution("late-2", 1)], Some("late-2"))
+            .unwrap();
+        let older_blocks = older.blocks_with_state(None, || Ok(())).unwrap();
+        assert_eq!(older_blocks[0].rows, original[0].rows + 1);
+        let current = store.snapshot().unwrap();
+        let cache = day_hashes::read(&current.read).unwrap().unwrap();
+        assert_eq!(day_hashes::get(Some(&cache), 1).unwrap().unwrap().1, 0);
+        assert_eq!(
+            day_hashes::get(Some(&cache), 2).unwrap().map(|row| row.1),
+            Some(1)
+        );
+        let updated = current.blocks_with_state(None, || Ok(())).unwrap();
+        assert_eq!(updated[0].rows, original[0].rows + 2);
+        assert_eq!(updated[1], original[1]);
+        assert_eq!(current.checkpoint().unwrap().cursor, "late-2");
+    }
+
+    #[test]
+    fn verified_repair_installs_day_hashes_with_the_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = Store::open(&directory.path().join("canonical.redb"), "cached").unwrap();
+        let staging = Store::open(&directory.path().join("staging.redb"), "cached").unwrap();
+        let rows: Vec<_> = (0..520)
+            .map(|n| {
+                upsert(entity(w::entity::Entity::Order(order(
+                    &format!("sale-{n:04}"),
+                    "1",
+                    Some(DAY_MS),
+                ))))
+            })
+            .collect();
+        staging.stage_sync_rows(&rows).unwrap();
+        let staged = staging.snapshot().unwrap();
+        let blocks = staged.blocks(|| Ok(())).unwrap();
+        let verified = [(1, day_cache_row(0, &blocks[0]))];
+        canonical
+            .repair_snapshot(
+                &staged,
+                &BTreeSet::new(),
+                "pinned",
+                State::default(),
+                &verified,
+                &|| Ok(()),
+            )
+            .unwrap();
+        let pinned = canonical.snapshot().unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert_eq!(
+            pinned
+                .blocks_with_state(None, || {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                })
+                .unwrap(),
+            blocks
+        );
+        assert_eq!(
+            checks.get(),
+            1,
+            "already verified when installing the repair"
+        );
+        assert_eq!(pinned.checkpoint().unwrap().cursor, "pinned");
+    }
+
+    #[test]
     fn startup_rolls_back_committed_private_batches_before_reading_the_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replica.redb");
@@ -426,28 +676,35 @@ mod tests {
             .collect();
         staged.apply(&changes, None).unwrap();
         let observed = std::cell::Cell::new(false);
-        let result = store.repair_snapshot(&staged.snapshot().unwrap(), &[], "after", &|| {
-            let count = store
-                .snapshot()?
-                .read
-                .open_table(CURRENT)
-                .map_err(failure)?
-                .len()
-                .map_err(failure)?;
-            if count > saved_count {
-                // The pinned reader and stored checkpoint must still see the old state.
-                assert_eq!(count, saved_count + REPAIR_BATCH_ROWS as u64);
-                assert_eq!(
-                    saved.read.open_table(CURRENT).unwrap().len().unwrap(),
-                    saved_count
-                );
-                assert_eq!(store.cursor().unwrap(), "before");
-                observed.set(true);
-                return Err(Status::cancelled("cancelled after first repair batch"));
-            }
-            Ok(())
-        });
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Cancelled);
+        let result = store.repair_snapshot(
+            &staged.snapshot().unwrap(),
+            &BTreeSet::new(),
+            "after",
+            saved.state().unwrap(),
+            &[],
+            &|| {
+                let count = store
+                    .snapshot()?
+                    .read
+                    .open_table(CURRENT)
+                    .map_err(failure)?
+                    .len()
+                    .map_err(failure)?;
+                if count > saved_count {
+                    // The pinned reader and stored checkpoint must still see the old state.
+                    assert_eq!(count, saved_count + REPAIR_BATCH_ROWS as u64);
+                    assert_eq!(
+                        saved.read.open_table(CURRENT).unwrap().len().unwrap(),
+                        saved_count
+                    );
+                    assert_eq!(store.cursor().unwrap(), "before");
+                    observed.set(true);
+                    return Err(Status::cancelled("cancelled after first repair batch"));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.err().unwrap().code(), tonic::Code::Cancelled);
         assert!(observed.get());
         assert_eq!(store.cursor().unwrap(), "before");
         assert_eq!(

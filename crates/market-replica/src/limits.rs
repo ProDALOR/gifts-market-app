@@ -1,7 +1,6 @@
 //! Shared budgets for bounded replica reads, updates and retained views.
 pub(crate) const MAX_APPLY_BATCHES: usize = 64;
 pub(crate) const MAX_APPLY_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_SNAPSHOT_PAGES: usize = 8;
 pub(crate) const MAX_SNAPSHOT_ROWS: usize = 4_000;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_BOOTSTRAP_QUEUE_BYTES: usize = 8 * 1024 * 1024;

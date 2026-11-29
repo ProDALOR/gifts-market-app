@@ -103,6 +103,12 @@ fn affected<'a>(entity: &'a w::Entity, books: &mut BTreeMap<Book<'a>, bool>) {
     }
 }
 impl Revisions {
+    pub fn reset_dataset(&self) -> Self {
+        let mut next = self.clone();
+        next.sequence += 1;
+        next.dataset = next.sequence;
+        next
+    }
     pub fn replaced(previous: Option<&ReplicaView>, state: &State) -> Self {
         Self::replaced_checked(previous, state, &|| Ok(()))
             .expect("unchecked revision restore cannot fail")

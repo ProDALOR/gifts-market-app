@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tonic::Status;
 
+mod day_hashes;
 mod repair;
 
 pub use crate::types::Position;
@@ -150,6 +151,13 @@ fn initialized(database: &Database, source: &str) -> Result<bool, Status> {
         .is_some_and(|v| !v.value().is_empty());
     Ok(ranked && ready)
 }
+#[derive(Clone, Copy)]
+enum IndexWrites {
+    Sorted,
+    Incremental,
+    Omit,
+}
+
 impl Store {
     pub fn open(path: &Path, source: &str) -> Result<Self, Status> {
         Self::open_checked(path, source, &|| Ok(()))
@@ -305,6 +313,22 @@ impl Store {
         cursor: Option<&str>,
         bulk: bool,
     ) -> Result<Applied, ApplyError> {
+        let indexes = if bulk {
+            IndexWrites::Sorted
+        } else {
+            IndexWrites::Incremental
+        };
+        self.apply_indexed(changes, cursor, indexes)
+    }
+    pub(crate) fn stage_sync_rows(&self, changes: &[w::Change]) -> Result<Applied, ApplyError> {
+        self.apply_indexed(changes, None, IndexWrites::Omit)
+    }
+    fn apply_indexed<'a>(
+        &self,
+        changes: impl IntoIterator<Item = &'a w::Change>,
+        cursor: Option<&str>,
+        indexes: IndexWrites,
+    ) -> Result<Applied, ApplyError> {
         let waiting = Instant::now();
         let mut tx = self.0.begin_write().map_err(failure)?;
         let wait = waiting.elapsed();
@@ -326,13 +350,14 @@ impl Store {
         };
         let mut changes = changes.into_iter().peekable();
         if changes.peek().is_some() {
+            let mut changed_days = BTreeSet::new();
             let mut current = tx.open_table(CURRENT).map_err(failure)?;
             let mut executions = tx.open_table(EXECUTIONS).map_err(failure)?;
             let mut identities = tx.open_table(IDENTITIES).map_err(failure)?;
             let mut index = tx.open_table(INDEX).map_err(failure)?;
             let mut ranked = tx.open_table(SORTED).map_err(failure)?;
             let mut encoded = Vec::new();
-            let mut pending = bulk.then(HistoryIndexes::default);
+            let mut pending = matches!(indexes, IndexWrites::Sorted).then(HistoryIndexes::default);
             for change in changes {
                 match change
                     .change
@@ -391,6 +416,9 @@ impl Store {
                                 .map_err(failure)?;
                             applied.data_changed = true;
                             applied.history_changed = true;
+                            if !matches!(indexes, IndexWrites::Omit) {
+                                changed_days.insert(market_hub_protocol::sync_blocks::day(time));
+                            }
                             identities.insert((venue, id), time).map_err(failure)?;
                             applied.timings.history_payload += payload_started.elapsed();
                             let indexes_started = Instant::now();
@@ -399,7 +427,7 @@ impl Store {
                                 if pending.bytes >= crate::limits::MAX_HISTORY_INDEX_BYTES {
                                     pending.flush(&mut ranked, &mut index)?;
                                 }
-                            } else {
+                            } else if matches!(indexes, IndexWrites::Incremental) {
                                 insert_ranks(&mut ranked, order)?;
                                 for IndexTerm { kind, path, value } in execution_indexes(order)? {
                                     index
@@ -439,6 +467,7 @@ impl Store {
                 pending.flush(&mut ranked, &mut index)?;
                 applied.timings.history_indexes += started.elapsed();
             }
+            day_hashes::invalidate(&tx, changed_days)?;
         }
         if let Some(cursor) = cursor {
             applied.updated_at = Some(checkpoint(&tx, cursor)?);

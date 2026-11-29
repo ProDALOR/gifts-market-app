@@ -4,30 +4,27 @@ use prost::Message;
 use redb::{Database, Durability, ReadableDatabase, TableDefinition};
 const RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries");
 pub(super) struct JournalStore {
-    database: Option<Database>,
-    path: PathBuf,
+    database: Database,
+    _file: StagingFile,
     #[cfg(test)]
     fail_commit: std::sync::atomic::AtomicU8,
 }
 impl JournalStore {
     pub fn open(target: &Path) -> Result<Self, Status> {
-        let path = target.with_file_name(format!("building-journal-{}.redb", uuid::Uuid::new_v4()));
+        let file = StagingFile::new(target, "journal");
         let database = Database::builder()
             .set_cache_size(8 * 1024 * 1024)
-            .create(&path)
+            .create(&file.0)
             .map_err(storage::failure)?;
         let tx = database.begin_write().map_err(storage::failure)?;
         tx.open_table(RECORDS).map_err(storage::failure)?;
         tx.commit().map_err(storage::failure)?;
         Ok(Self {
-            database: Some(database),
-            path,
+            database,
+            _file: file,
             #[cfg(test)]
             fail_commit: std::sync::atomic::AtomicU8::new(0),
         })
-    }
-    fn db(&self) -> &Database {
-        self.database.as_ref().expect("open journal")
     }
     pub fn append(
         &self,
@@ -35,7 +32,7 @@ impl JournalStore {
         batches: &[w::Batch],
         buffer: &mut Vec<u8>,
     ) -> Result<usize, Status> {
-        let mut tx = self.db().begin_write().map_err(storage::failure)?;
+        let mut tx = self.database.begin_write().map_err(storage::failure)?;
         tx.set_durability(Durability::None)
             .map_err(storage::failure)?;
         let mut bytes = 0;
@@ -65,7 +62,7 @@ impl JournalStore {
         Ok(bytes)
     }
     pub fn discard(&self, from: u64, until: u64) -> Result<u64, Status> {
-        let mut tx = self.db().begin_write().map_err(storage::failure)?;
+        let mut tx = self.database.begin_write().map_err(storage::failure)?;
         tx.set_durability(Durability::None)
             .map_err(storage::failure)?;
         let mut bytes = 0;
@@ -91,7 +88,7 @@ impl JournalStore {
         if max_batches == 0 {
             return Ok(Vec::new());
         }
-        let tx = self.db().begin_read().map_err(storage::failure)?;
+        let tx = self.database.begin_read().map_err(storage::failure)?;
         let table = tx.open_table(RECORDS).map_err(storage::failure)?;
         let mut batches = Vec::new();
         let mut bytes = 0usize;
@@ -122,36 +119,6 @@ impl JournalStore {
     }
     #[cfg(test)]
     pub fn hold_write(&self) -> redb::WriteTransaction {
-        self.db().begin_write().unwrap()
+        self.database.begin_write().unwrap()
     }
-}
-impl Drop for JournalStore {
-    fn drop(&mut self) {
-        drop(self.database.take());
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error, "cannot remove abandoned snapshot journal");
-        }
-    }
-}
-pub(crate) fn discard_interrupted(
-    directory: &Path,
-    check: &impl Fn() -> Result<(), Status>,
-) -> Result<(), Status> {
-    for entry in std::fs::read_dir(directory).map_err(storage::failure)? {
-        check()?;
-        let entry = entry.map_err(storage::failure)?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name
-            .strip_prefix("building-journal-")
-            .and_then(|s| s.strip_suffix(".redb"))
-            .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
-        {
-            std::fs::remove_file(entry.path()).map_err(storage::failure)?;
-            tracing::info!("discarded interrupted snapshot journal");
-        }
-    }
-    Ok(())
 }

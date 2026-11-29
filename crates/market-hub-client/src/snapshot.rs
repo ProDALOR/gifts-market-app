@@ -1,165 +1,120 @@
-//! Coordinated bounded exports, with paged bootstrap for the deployed older hub.
+//! Selective block downloads from one authenticated, pinned hub view.
 use super::*;
+use market_hub_protocol::sync_blocks::{self, BLOCKS_PER_REQUEST, BlockId};
+use std::{collections::VecDeque, future::Future, pin::Pin};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-pub struct Snapshot {
-    source: Source,
-    failed: Option<Status>,
-}
-enum Source {
-    Split(Box<Split>),
-    Pages {
-        hub: Box<HubClient>,
-        token: Option<String>,
-    },
-}
 impl HubClient {
-    pub async fn snapshot(&self) -> Result<Snapshot, Status> {
-        match self.open_snapshot_session().await? {
-            Some(session) => session.read(None).await,
-            None => Ok(self.paged_snapshot()),
-        }
-    }
-
-    pub async fn open_snapshot_session(&self) -> Result<Option<SnapshotSession>, Status> {
-        // No RPC deadline: the whole stream may take minutes. Bound setup and
-        // each awaited frame instead; backpressure during staging is intentional.
+    pub async fn open_snapshot(&self) -> Result<SnapshotSession, Status> {
         let session = tokio::time::timeout(
             Duration::from_secs(10),
             self.rpc().open_snapshot(self.request(w::Empty {})),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("snapshot session setup timed out"))?;
-        match session {
-            Ok(session) => {
-                return SnapshotSession::new(self.clone(), session.into_inner()).map(Some);
-            }
-            Err(error) if error.code() == tonic::Code::Unimplemented => {}
-            Err(error) => return Err(error),
-        }
-        Ok(None)
-    }
-
-    pub fn paged_snapshot(&self) -> Snapshot {
-        tracing::info!("hub coordinated snapshots unavailable; using paged bootstrap");
-        let source = Source::Pages {
-            hub: Box::new(self.clone()),
-            token: Some(String::new()),
+        .map_err(|_| Status::deadline_exceeded("snapshot session setup timed out"))??
+        .into_inner();
+        let pinned = SnapshotSession {
+            hub: self.clone(),
+            token: session.token,
+            cursor: session.cursor,
         };
-        Snapshot {
-            source,
-            failed: None,
+        if pinned.cursor.is_empty() || pinned.token.is_empty() {
+            return Err(Status::data_loss("invalid snapshot session"));
         }
+        Ok(pinned)
     }
 }
 
 pub struct SnapshotSession {
+    hub: HubClient,
+    token: String,
     cursor: String,
-    lease: SessionLease,
 }
 impl SnapshotSession {
-    fn new(hub: HubClient, session: w::SnapshotSession) -> Result<Self, Status> {
-        let lease = SessionLease {
-            hub,
-            token: session.token,
-            active: true,
-        };
-        if session.cursor.is_empty() || lease.token.is_empty() {
-            return Err(Status::data_loss("invalid snapshot session"));
-        }
-        Ok(Self {
-            cursor: session.cursor,
-            lease,
-        })
-    }
     pub fn cursor(&self) -> &str {
         &self.cursor
     }
-    pub async fn execution_blocks(&self) -> Result<Option<w::ExecutionManifest>, Status> {
-        let hub = &self.lease.hub;
-        let manifest = tokio::time::timeout(
-            Duration::from_secs(180),
-            hub.history_rpc()
-                .execution_blocks(hub.request(w::SnapshotToken {
-                    token: self.lease.token.clone(),
+
+    pub async fn manifest(&self) -> Result<w::SnapshotManifest, Status> {
+        let mut stream = timeout(
+            Duration::from_secs(10),
+            self.hub
+                .history_rpc()
+                .max_decoding_message_size(sync_blocks::MANIFEST_FRAME_BYTES)
+                .get_snapshot_manifest(self.hub.request(w::SnapshotToken {
+                    token: self.token.clone(),
                 })),
         )
         .await
-        .map_err(|_| Status::deadline_exceeded("execution manifest timed out"))?;
-        match manifest {
-            Ok(manifest) => {
-                let manifest = manifest.into_inner();
-                if manifest.cursor != self.cursor {
-                    return Err(Status::data_loss("execution manifest checkpoint changed"));
-                }
-                Ok(Some(manifest))
-            }
-            Err(error)
-                if matches!(
-                    error.code(),
-                    tonic::Code::Unimplemented | tonic::Code::OutOfRange
-                ) =>
-            {
-                tracing::info!(code = ?error.code(), message = error.message(), "hub execution manifest unavailable; using full snapshot");
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-    pub async fn read(self, execution_days: Option<Vec<i64>>) -> Result<Snapshot, Status> {
-        Split::open(self, execution_days).await
-    }
-}
-
-impl Snapshot {
-    pub fn transport(&self) -> &'static str {
-        match self.source {
-            Source::Split(_) => "split_stream",
-            Source::Pages { .. } => "pages",
-        }
-    }
-    pub async fn next(&mut self) -> Result<Option<w::Page>, Status> {
-        if let Some(error) = &self.failed {
-            return Err(error.clone());
-        }
-        let result = self.next_page().await;
-        if let Err(error) = &result {
-            self.failed = Some(error.clone());
-        }
-        result
-    }
-    async fn next_page(&mut self) -> Result<Option<w::Page>, Status> {
-        let page = match &mut self.source {
-            Source::Split(split) => return split.next().await,
-            Source::Pages { hub, token } => {
-                let Some(next) = token.as_ref() else {
-                    return Ok(None);
-                };
-                Some(hub.snapshot_page(next.clone()).await?)
-            }
-        };
-        if let Some(page) = &page
-            && let Source::Pages { token, .. } = &mut self.source
+        .map_err(|_| Status::deadline_exceeded("snapshot manifest setup timed out"))??
+        .into_inner();
+        let mut blocks = Vec::new();
+        let mut previous = None;
+        let mut complete = false;
+        let mut wait = Duration::from_secs(180);
+        while let Some(frame) = timeout(wait, stream.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("snapshot manifest frame timed out"))??
         {
-            *token = (!page.next_page_token.is_empty()).then(|| page.next_page_token.clone());
+            if complete {
+                return Err(Status::data_loss("invalid snapshot manifest frames"));
+            }
+            if frame.cursor != self.cursor {
+                return Err(Status::data_loss("snapshot manifest checkpoint changed"));
+            }
+            if frame.version != sync_blocks::VERSION {
+                return Err(Status::failed_precondition(
+                    "unsupported snapshot manifest version",
+                ));
+            }
+            for block in frame.blocks {
+                let id = block
+                    .id
+                    .as_ref()
+                    .ok_or_else(|| Status::data_loss("missing snapshot block ID"))?;
+                let id = BlockId::try_from(id).map_err(Status::data_loss)?;
+                if previous.as_ref().is_some_and(|previous| previous >= &id) {
+                    return Err(Status::data_loss(
+                        "snapshot manifest blocks are out of order",
+                    ));
+                }
+                previous = Some(id);
+                blocks.push(block);
+            }
+            complete = frame.complete;
+            wait = Duration::from_secs(10);
         }
-        Ok(page)
+        if !complete {
+            return Err(Status::data_loss("snapshot manifest ended early"));
+        }
+        Ok(w::SnapshotManifest {
+            cursor: self.cursor.clone(),
+            version: sync_blocks::VERSION,
+            blocks,
+            complete,
+        })
+    }
+
+    pub fn read(self, mut ids: Vec<BlockId>) -> Snapshot {
+        ids.sort_unstable();
+        let (history, current) = ids
+            .into_iter()
+            .partition(|id| matches!(id, BlockId::Executions(_)));
+        Snapshot {
+            session: self,
+            current: Lane::new(current, false),
+            history: Lane::new(history, true),
+            paused_at: None,
+        }
     }
 }
-
-/// A lease covers setup cancellation too, including a failure to start either part.
-struct SessionLease {
-    hub: HubClient,
-    token: String,
-    active: bool,
-}
-impl Drop for SessionLease {
+impl Drop for SnapshotSession {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let hub = self.hub.clone();
-        let token = self.token.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if !self.token.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let hub = self.hub.clone();
+            let token = std::mem::take(&mut self.token);
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(5),
@@ -171,128 +126,221 @@ impl Drop for SessionLease {
         }
     }
 }
-struct Part {
-    kind: w::SnapshotPart,
-    started: std::time::Instant,
-    pages: u64,
-    rows: u64,
-    stream: tonic::Streaming<w::Page>,
-    terminal: bool,
+
+pub struct Snapshot {
+    session: SnapshotSession,
+    current: Lane,
+    history: Lane,
+    paused_at: Option<Instant>,
+}
+impl Snapshot {
+    pub async fn next(&mut self) -> Result<Option<w::SnapshotRows>, Status> {
+        self.resume_deadlines(Instant::now());
+        while !self.current.ended || !self.history.ended {
+            let page = tokio::select! {
+                page = self.current.next(&self.session), if !self.current.ended => page?,
+                page = self.history.next(&self.session), if !self.history.ended => page?,
+            };
+            if page.is_some() {
+                self.paused_at = Some(Instant::now());
+                return Ok(page);
+            }
+        }
+        Ok(None)
+    }
+
+    fn resume_deadlines(&mut self, now: Instant) {
+        if let Some(paused_at) = self.paused_at.take() {
+            let paused = now.saturating_duration_since(paused_at);
+            for lane in [&mut self.current, &mut self.history] {
+                if let Some(deadline) = &mut lane.deadline {
+                    *deadline += paused;
+                }
+            }
+        }
+    }
+}
+
+type BlockStream = tonic::Streaming<w::SnapshotRows>;
+type OpenStream = Pin<Box<dyn Future<Output = Result<BlockStream, Status>> + Send>>;
+
+struct Lane {
+    blocks: VecDeque<BlockId>,
+    opening: Option<OpenStream>,
+    stream: Option<BlockStream>,
+    request_remaining: usize,
+    resume_after: Option<w::SnapshotRowPosition>,
+    deadline: Option<Instant>,
+    retry_at: Option<Instant>,
+    retries: u32,
     ended: bool,
+    history: bool,
 }
-impl Part {
-    fn new(kind: w::SnapshotPart, stream: tonic::Streaming<w::Page>) -> Self {
+impl Lane {
+    fn new(blocks: VecDeque<BlockId>, history: bool) -> Self {
         Self {
-            kind,
-            stream,
-            started: std::time::Instant::now(),
-            pages: 0,
-            rows: 0,
-            terminal: false,
-            ended: false,
+            opening: None,
+            stream: None,
+            request_remaining: 0,
+            resume_after: None,
+            deadline: None,
+            retry_at: None,
+            retries: 0,
+            ended: blocks.is_empty(),
+            blocks,
+            history,
         }
     }
-    async fn next(&mut self) -> Result<Option<w::Page>, Status> {
-        self.read_next().await.map_err(|mut error| {
-            tracing::warn!(part=?self.kind, pages=self.pages, rows=self.rows, elapsed_ms=self.started.elapsed().as_millis(), code=?error.code(), message=error.message(), "replica snapshot part failed");
-            error.metadata_mut().insert("market-replica-phase", tonic::metadata::MetadataValue::from_static(match self.kind { w::SnapshotPart::History => "snapshot.history", _ => "snapshot.current" }));
-            error
-        })
-    }
-    async fn read_next(&mut self) -> Result<Option<w::Page>, Status> {
-        if self.ended {
-            return Ok(None);
-        }
-        let page = tokio::time::timeout(Duration::from_secs(10), self.stream.message())
-            .await
-            .map_err(|_| Status::deadline_exceeded("snapshot part frame timed out"))??;
-        match &page {
-            Some(_) if self.terminal => {
-                return Err(Status::data_loss(
-                    "snapshot part sent data after final page",
-                ));
-            }
-            None if !self.terminal => {
-                return Err(Status::data_loss("snapshot part ended before final page"));
-            }
-            Some(page) => {
-                self.terminal = page.next_page_token.is_empty();
-                self.pages += 1;
-                self.rows += page.entities.len() as u64;
-            }
-            None => {
-                self.ended = true;
-                tracing::info!(part=?self.kind, pages=self.pages, rows=self.rows, elapsed_ms=self.started.elapsed().as_millis(), "replica snapshot part completed");
-            }
-        }
-        Ok(page)
-    }
-}
-struct Split {
-    current: Part,
-    history: Part,
-    cursor: String,
-    lease: SessionLease,
-}
-impl Split {
-    async fn open(
-        session: SnapshotSession,
-        execution_days: Option<Vec<i64>>,
-    ) -> Result<Snapshot, Status> {
-        let SnapshotSession { cursor, lease } = session;
-        let hub = &lease.hub;
-        let current = hub.request(w::SnapshotPartRequest {
-            token: lease.token.clone(),
-            part: w::SnapshotPart::Current as i32,
-            execution_days: None,
-        });
-        let history = hub.request(w::SnapshotPartRequest {
-            token: lease.token.clone(),
-            part: w::SnapshotPart::History as i32,
-            execution_days: execution_days.map(|utc_days| w::ExecutionDays { utc_days }),
-        });
-        let (current, history) = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut current_rpc = hub.current_rpc();
-            let mut history_rpc = hub.history_rpc();
-            tokio::try_join!(
-                current_rpc.read_snapshot_part(current),
-                history_rpc.read_snapshot_part(history)
-            )
-        })
-        .await
-        .map_err(|_| Status::deadline_exceeded("snapshot parts setup timed out"))??;
-        Ok(Snapshot {
-            source: Source::Split(Box::new(Self {
-                current: Part::new(w::SnapshotPart::Current, current.into_inner()),
-                history: Part::new(w::SnapshotPart::History, history.into_inner()),
-                cursor,
-                lease,
-            })),
-            failed: None,
-        })
-    }
-    async fn next(&mut self) -> Result<Option<w::Page>, Status> {
+
+    async fn next(&mut self, session: &SnapshotSession) -> Result<Option<w::SnapshotRows>, Status> {
         loop {
-            if self.current.ended && self.history.ended {
-                self.lease.active = false;
+            if let Some(stream) = &mut self.stream {
+                let deadline = *self
+                    .deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+                let page = timeout_at(deadline, stream.message())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(Status::deadline_exceeded("snapshot block frame timed out"))
+                    });
+                self.deadline = None;
+                match page {
+                    Ok(Some(page)) => {
+                        self.accept_page(&page)?;
+                        if !page.entities.is_empty() {
+                            return Ok(Some(page));
+                        }
+                    }
+                    Ok(None) if self.request_remaining != 0 => {
+                        return Err(Status::data_loss("snapshot block stream ended early"));
+                    }
+                    Ok(None) => self.stream = None,
+                    Err(error) => self.retry(error)?,
+                }
+                continue;
+            }
+            if self.blocks.is_empty() {
+                self.ended = true;
                 return Ok(None);
             }
-            let (page, history) = tokio::select! {
-                page = self.current.next(), if !self.current.ended => (page?, false),
-                page = self.history.next(), if !self.history.ended => (page?, true),
-            };
-            if let Some(page) = page {
-                if page.cursor != self.cursor {
-                    return Err(Status::data_loss("snapshot part checkpoint changed"));
+            if let Some(at) = self.retry_at {
+                sleep_until(at).await;
+                self.retry_at = None;
+            }
+            let count = self.blocks.len().min(BLOCKS_PER_REQUEST);
+            // A ready frame on the other connection can interrupt this poll.
+            // Keep the pending RPC so the next poll resumes the same request.
+            let opening = self.opening.get_or_insert_with(|| {
+                let request = session.hub.request(w::SnapshotBlocksRequest {
+                    token: session.token.clone(),
+                    blocks: self
+                        .blocks
+                        .iter()
+                        .take(count)
+                        .cloned()
+                        .map(Into::into)
+                        .collect(),
+                    resume_after: self.resume_after.clone(),
+                });
+                let mut rpc = if self.history {
+                    session.hub.history_rpc()
+                } else {
+                    session.hub.current_rpc()
+                };
+                Box::pin(async move {
+                    rpc.read_snapshot_blocks(request)
+                        .await
+                        .map(tonic::Response::into_inner)
+                })
+            });
+            let deadline = *self
+                .deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
+            let stream = timeout_at(deadline, opening).await.unwrap_or_else(|_| {
+                Err(Status::deadline_exceeded("snapshot block setup timed out"))
+            });
+            self.deadline = None;
+            self.opening = None;
+            match stream {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.request_remaining = count;
                 }
-                for entity in &page.entities {
-                    let executed = matches!(&entity.entity, Some(w::entity::Entity::Order(order)) if order.mode == w::OrderMode::Executed as i32);
-                    if executed != history {
-                        return Err(Status::data_loss("entity belongs to another snapshot part"));
-                    }
-                }
-                return Ok(Some(page));
+                Err(error) => self.retry(error)?,
             }
         }
+    }
+
+    fn accept_page(&mut self, page: &w::SnapshotRows) -> Result<(), Status> {
+        let id = page
+            .block
+            .as_ref()
+            .ok_or_else(|| Status::data_loss("snapshot frame has no block ID"))?;
+        let id = BlockId::try_from(id).map_err(Status::data_loss)?;
+        if self.request_remaining == 0 || self.blocks.front() != Some(&id) {
+            return Err(Status::data_loss(
+                "snapshot frame is outside its requested block",
+            ));
+        }
+        if let (Some(after), Some(first)) = (&self.resume_after, page.entities.first()) {
+            let first = sync_blocks::row_position(first).map_err(Status::data_loss)?;
+            if sync_blocks::row_order(&first) <= sync_blocks::row_order(after) {
+                return Err(Status::data_loss("snapshot block repeated an accepted row"));
+            }
+        }
+        if page.complete {
+            self.blocks.pop_front();
+            self.request_remaining -= 1;
+            self.resume_after = None;
+            self.retries = 0;
+        } else if let Some(last) = page.entities.last() {
+            self.resume_after = Some(sync_blocks::row_position(last).map_err(Status::data_loss)?);
+        }
+        Ok(())
+    }
+
+    fn retry(&mut self, error: Status) -> Result<(), Status> {
+        if !matches!(
+            error.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::ResourceExhausted
+        ) || self.retries >= 3
+        {
+            return Err(error);
+        }
+        self.stream = None;
+        self.retries += 1;
+        self.retry_at = Some(Instant::now() + Duration::from_millis(250 * u64::from(self.retries)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staging_backpressure_pauses_read_deadlines_but_not_retry_backoff() {
+        let hub =
+            HubClient::new("http://127.0.0.1:50051".into(), "test.private-token".into()).unwrap();
+        let session = SnapshotSession {
+            hub,
+            token: String::new(),
+            cursor: "pinned".into(),
+        };
+        let mut snapshot = session.read(vec![BlockId::Catalog, BlockId::Executions(1)]);
+        let paused_at = Instant::now();
+        let pending_deadline = paused_at + Duration::from_secs(1);
+        snapshot.paused_at = Some(paused_at);
+        snapshot.history.deadline = Some(pending_deadline);
+        snapshot.current.retry_at = Some(pending_deadline);
+        let resumed = paused_at + Duration::from_secs(60);
+        snapshot.resume_deadlines(resumed);
+        assert_eq!(
+            snapshot.history.deadline,
+            Some(resumed + Duration::from_secs(1))
+        );
+        assert_eq!(snapshot.current.retry_at, Some(pending_deadline));
     }
 }

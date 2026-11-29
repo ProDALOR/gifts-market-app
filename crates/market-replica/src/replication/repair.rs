@@ -1,101 +1,106 @@
-//! Bounded recovery using a manifest from the same snapshot as the staged rows.
-use market_hub_protocol::{execution_blocks, wire as w};
-use std::collections::BTreeMap;
+//! Compare a pinned hub manifest against the durable local replica.
+use market_hub_protocol::{
+    sync_blocks::{self, BlockId, DayCacheRow, day_cache_row},
+    wire as w,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use tonic::Status;
 
 pub(super) struct RepairPlan {
-    pub remove_days: Vec<i64>,
-    pub incoming: Vec<w::ExecutionBlock>,
+    pub replace: BTreeSet<BlockId>,
+    pub incoming: BTreeMap<BlockId, w::SnapshotBlock>,
     pub reused: u64,
     pub read_rows: u64,
     pub read_bytes: u64,
 }
 
 impl RepairPlan {
+    pub(super) fn checkpoint_only(&self) -> bool {
+        self.replace.is_empty() && self.incoming.is_empty()
+    }
     pub(super) fn new(
-        local: &[w::ExecutionBlock],
-        remote: w::ExecutionManifest,
-    ) -> Result<Option<Self>, Status> {
-        if remote.version != execution_blocks::VERSION {
-            return Ok(None);
+        local: &[w::SnapshotBlock],
+        remote: w::SnapshotManifest,
+    ) -> Result<Self, Status> {
+        if remote.version != sync_blocks::VERSION {
+            return Err(Status::failed_precondition(
+                "unsupported snapshot manifest version",
+            ));
         }
-        if remote.blocks.len() > execution_blocks::MAX_DAYS
-            || !remote
-                .blocks
-                .windows(2)
-                .all(|pair| pair[0].utc_day < pair[1].utc_day)
-            || remote.blocks.iter().any(|block| {
-                block.utc_day < 0
-                    || block
-                        .utc_day
-                        .checked_add(1)
-                        .and_then(|day| day.checked_mul(execution_blocks::DAY_MS))
-                        .is_none()
-                    || block.digest.len() != 32
-                    || block.rows == 0
-                    || block.bytes < block.rows
-            })
-        {
-            return Err(Status::data_loss("invalid execution block manifest"));
-        }
-        let mut saved: BTreeMap<_, _> = local.iter().map(|block| (block.utc_day, block)).collect();
+        let mut remote = by_id(remote.blocks)?;
         let mut plan = Self {
-            remove_days: Vec::new(),
-            incoming: Vec::new(),
+            replace: BTreeSet::new(),
+            incoming: BTreeMap::new(),
             reused: 0,
             read_rows: 0,
             read_bytes: 0,
         };
-        let mut rows = 0u64;
-        let mut bytes = 0u64;
-        for block in remote.blocks {
-            if let Some(previous) = saved.remove(&block.utc_day) {
-                if previous == &block {
-                    plan.reused = plan.reused.saturating_add(block.rows);
-                    continue;
-                }
-                plan.remove_days.push(previous.utc_day);
-                rows = rows.saturating_add(previous.rows);
-                bytes = bytes.saturating_add(previous.bytes);
+        // Local descriptors are unique by construction. Only remote entries
+        // need the lookup map because unchanged entries are removed from it.
+        for previous in local {
+            let id = block_id(previous)?;
+            if remote.get(&id) == Some(previous) {
+                plan.reused = plan.reused.saturating_add(previous.rows);
+                remote.remove(&id);
+            } else {
+                plan.replace.insert(id);
             }
-            rows = rows.saturating_add(block.rows);
-            bytes = bytes.saturating_add(block.bytes);
-            plan.read_rows = plan.read_rows.saturating_add(block.rows);
-            plan.read_bytes = plan.read_bytes.saturating_add(block.bytes);
-            plan.incoming.push(block);
         }
-        for deleted in saved.into_values() {
-            plan.remove_days.push(deleted.utc_day);
-            rows = rows.saturating_add(deleted.rows);
-            bytes = bytes.saturating_add(deleted.bytes);
+        for block in remote.values() {
+            plan.read_rows = plan
+                .read_rows
+                .checked_add(block.rows)
+                .ok_or_else(|| Status::data_loss("snapshot row count overflow"))?;
+            plan.read_bytes = plan
+                .read_bytes
+                .checked_add(block.bytes)
+                .ok_or_else(|| Status::data_loss("snapshot byte count overflow"))?;
         }
-        if plan.reused == 0 {
-            tracing::info!(
-                reason = "no_matching_blocks",
-                history_rows_reusable = plan.reused,
-                history_rows_to_fetch = plan.read_rows,
-                history_rows_to_replace = rows,
-                history_bytes_to_replace = bytes,
-                "replica history repair skipped; using full snapshot"
-            );
-            return Ok(None);
-        }
-        plan.remove_days.sort_unstable();
-        Ok(Some(plan))
+        plan.incoming = remote;
+        Ok(plan)
     }
 
-    pub(super) fn days(&self) -> Vec<i64> {
-        self.incoming.iter().map(|block| block.utc_day).collect()
-    }
-
-    pub(super) fn verify(&self, snapshot: &crate::storage::Snapshot) -> Result<(), Status> {
-        if snapshot.execution_blocks(|| Ok(()))? != self.incoming {
+    pub(super) fn verify(
+        &self,
+        snapshot: &crate::storage::Snapshot,
+        check: impl Fn() -> Result<(), Status>,
+    ) -> Result<Vec<(i64, DayCacheRow)>, Status> {
+        if !snapshot.blocks(check)?.iter().eq(self.incoming.values()) {
             return Err(Status::data_loss(
-                "execution blocks differ from the snapshot manifest",
+                "downloaded rows differ from snapshot manifest",
             ));
         }
-        Ok(())
+        Ok(self
+            .incoming
+            .iter()
+            .filter_map(|(id, block)| match id {
+                BlockId::Executions(day) => Some((*day, day_cache_row(0, block))),
+                _ => None,
+            })
+            .collect())
     }
+}
+
+fn block_id(block: &w::SnapshotBlock) -> Result<BlockId, Status> {
+    let id = block
+        .id
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("missing snapshot block ID"))?;
+    BlockId::try_from(id).map_err(Status::data_loss)
+}
+
+fn by_id(blocks: Vec<w::SnapshotBlock>) -> Result<BTreeMap<BlockId, w::SnapshotBlock>, Status> {
+    let mut result = BTreeMap::new();
+    for block in blocks {
+        if block.digest.len() != 32 || block.rows == 0 || block.bytes < block.rows {
+            return Err(Status::data_loss("invalid snapshot block digest or size"));
+        }
+        let id = block_id(&block)?;
+        if result.insert(id, block).is_some() {
+            return Err(Status::data_loss("duplicate snapshot block"));
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

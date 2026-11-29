@@ -194,7 +194,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
     #[test]
-    fn replacement_reset_survives_directory_and_publication_failures_without_duplicates() {
+    fn repair_reset_survives_publication_failures_without_duplicates() {
         let (_dir, mut writer) = setup();
         let reader = writer.reader();
         let mut changes = reader.entity_changes();
@@ -203,7 +203,7 @@ mod tests {
             .unwrap()
             .finish("new-dataset")
             .unwrap();
-        writer.fail_directory_sync_once = true;
+        writer.fail_publish_once = true;
         assert!(writer.install_snapshot(snapshot).is_err());
         assert!(changes.try_recv().is_err());
         writer.fail_publish_once = true;

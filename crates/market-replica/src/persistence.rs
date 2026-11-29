@@ -1,4 +1,4 @@
-//! Ordered bounded writes; live publication never waits for redb or fsync.
+//! Ordered bounded writes. Replication waits for capacity on its storage worker.
 use crate::storage::{Snapshot, Store};
 use market_hub_protocol::wire as w;
 use prost::Message;
@@ -91,11 +91,28 @@ impl Persistence {
             .checked_add(1)
             .ok_or_else(|| Status::resource_exhausted("persistence sequence exhausted"))
     }
-    pub fn submit(&mut self, batches: Vec<w::Batch>) -> Result<u64, Status> {
+    pub fn weight(batches: &[w::Batch]) -> Result<u32, Status> {
         let bytes = batches
             .iter()
             .map(|batch| batch.encoded_len() + 512 + batch.changes.len() * 256)
-            .sum::<usize>();
+            .sum::<usize>()
+            .max(1);
+        if bytes > MAX_BYTES {
+            return Err(Status::resource_exhausted(
+                "replica persistence group exceeds byte limit",
+            ));
+        }
+        Ok(bytes as u32)
+    }
+    pub fn has_capacity(&self, bytes: u32) -> bool {
+        self.slots.available_permits() > 0 && self.bytes.available_permits() >= bytes as usize
+    }
+    pub fn wait_completed(&self) -> Result<Completed, Status> {
+        self.completed
+            .recv()
+            .map_err(|_| Status::unavailable("replica persistence worker stopped"))
+    }
+    pub fn submit(&mut self, batches: Vec<w::Batch>, bytes: u32) -> Result<u64, Status> {
         let permits = vec![
             self.slots
                 .clone()
@@ -103,9 +120,7 @@ impl Persistence {
                 .map_err(|_| Status::resource_exhausted("replica persistence queue is full"))?,
             self.bytes
                 .clone()
-                .try_acquire_many_owned(u32::try_from(bytes.max(1)).map_err(|_| {
-                    Status::resource_exhausted("replica persistence byte limit reached")
-                })?)
+                .try_acquire_many_owned(bytes)
                 .map_err(|_| {
                     Status::resource_exhausted("replica persistence byte limit reached")
                 })?,
@@ -160,22 +175,19 @@ mod tests {
         .unwrap();
         let blocked = store.hold_write_for_test();
         let mut persistence = Persistence::new(store.clone()).unwrap();
+        let mut submit = |cursor: String| {
+            let batches = vec![w::Batch {
+                cursor,
+                changes: vec![],
+            }];
+            let weight = Persistence::weight(&batches).unwrap();
+            persistence.submit(batches, weight)
+        };
         for sequence in 0..MAX_JOBS {
-            persistence
-                .submit(vec![w::Batch {
-                    cursor: format!("c{sequence}"),
-                    changes: vec![],
-                }])
-                .unwrap();
+            submit(format!("c{sequence}")).unwrap();
         }
         assert_eq!(
-            persistence
-                .submit(vec![w::Batch {
-                    cursor: "overflow".into(),
-                    changes: vec![]
-                }])
-                .unwrap_err()
-                .code(),
+            submit("overflow".into()).unwrap_err().code(),
             tonic::Code::ResourceExhausted
         );
         assert!(store.cursor().unwrap().is_empty());
@@ -187,5 +199,73 @@ mod tests {
         assert_eq!(persistence.slots.available_permits(), MAX_JOBS);
         assert_eq!(persistence.bytes.available_permits(), MAX_BYTES);
         assert_eq!(store.cursor().unwrap(), format!("c{}", MAX_JOBS - 1));
+    }
+    #[test]
+    fn upstream_byte_pressure_waits_and_applies_the_same_delivery_once() {
+        use crate::{
+            ReplicaWriter,
+            test_support::{catalog, entity, order, upsert},
+        };
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = ReplicaWriter::open(directory.path(), "upstream-pressure").unwrap();
+        let mut snapshot = writer.begin_snapshot().unwrap();
+        snapshot.append(&catalog()).unwrap();
+        writer
+            .install_snapshot(snapshot.finish("initial").unwrap())
+            .unwrap();
+        let reader = writer.reader();
+        let store = writer.store.clone();
+        let blocked = store.hold_write_for_test();
+        let mut row = order("listing", "1", None);
+        row.meta.insert("payload".into(), "x".repeat(600 * 1024));
+        let change = upsert(entity(w::entity::Entity::Order(row)));
+        let frame = |n| {
+            vec![w::Batch {
+                cursor: format!("c{n:03}"),
+                changes: vec![change.clone()],
+            }]
+        };
+        let weight = Persistence::weight(&frame(0)).unwrap();
+        let count = MAX_BYTES / weight as usize;
+        assert!(count < MAX_JOBS);
+        for n in 0..count {
+            writer.apply_upstream(frame(n)).unwrap();
+        }
+        assert!(
+            writer
+                .persistence
+                .as_ref()
+                .unwrap()
+                .slots
+                .available_permits()
+                > 0
+        );
+        assert!(!writer.persistence.as_ref().unwrap().has_capacity(weight));
+
+        let pending = frame(count);
+        let last = pending[0].cursor.clone();
+        let (entered, started) = mpsc::channel();
+        let (done, applied) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            entered.send(()).unwrap();
+            let result = writer.apply_upstream(pending);
+            done.send(result).unwrap();
+            writer.finish_persistence().unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let early = applied.recv_timeout(Duration::from_millis(30));
+        let before = reader.cursor().unwrap();
+        drop(blocked);
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(before, format!("c{:03}", count - 1));
+        applied
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(reader.cursor().unwrap(), last);
+        assert_eq!(store.cursor().unwrap(), last);
     }
 }

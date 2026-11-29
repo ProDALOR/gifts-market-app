@@ -31,6 +31,7 @@ const TOKEN: &str = "public-app.private-test-service-token";
 #[derive(Clone)]
 struct Peer {
     page: tokio::sync::watch::Sender<w::Page>,
+    pinned: Arc<std::sync::Mutex<Option<w::Page>>>,
     reads: Arc<AtomicUsize>,
     watches: Arc<AtomicUsize>,
     _directory: Arc<tempfile::TempDir>,
@@ -38,28 +39,84 @@ struct Peer {
 }
 #[tonic::async_trait]
 impl w::market_read_server::MarketRead for Peer {
-    type ReadSnapshotPartStream = Self::ReadStream;
+    type GetSnapshotManifestStream = tokio_stream::Once<Result<w::SnapshotManifest, Status>>;
+    type ReadSnapshotBlocksStream =
+        tokio_stream::Iter<std::vec::IntoIter<Result<w::SnapshotRows, Status>>>;
     async fn open_snapshot(
         &self,
-        _: tonic::Request<w::Empty>,
-    ) -> Result<tonic::Response<w::SnapshotSession>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "coordinated snapshots unavailable",
-        ))
+        request: Request<w::Empty>,
+    ) -> Result<Response<w::SnapshotSession>, Status> {
+        assert_eq!(
+            request.metadata().get("authorization").unwrap(),
+            format!("Bearer {TOKEN}").as_str()
+        );
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let page = self.page.borrow().clone();
+        let cursor = page.cursor.clone();
+        *self.pinned.lock().unwrap() = Some(page);
+        Ok(Response::new(w::SnapshotSession {
+            token: cursor.clone(),
+            cursor,
+        }))
     }
-    async fn read_snapshot_part(
+    async fn read_snapshot_blocks(
         &self,
-        _: tonic::Request<w::SnapshotPartRequest>,
-    ) -> Result<tonic::Response<Self::ReadSnapshotPartStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "coordinated snapshots unavailable",
-        ))
+        request: Request<w::SnapshotBlocksRequest>,
+    ) -> Result<Response<Self::ReadSnapshotBlocksStream>, Status> {
+        use market_hub_protocol::sync_blocks::BlockId;
+        let request = request.into_inner();
+        let page = self.pinned.lock().unwrap();
+        let page = page
+            .as_ref()
+            .filter(|page| page.cursor == request.token)
+            .expect("pinned page");
+        let frames: Vec<_> = request
+            .blocks
+            .into_iter()
+            .map(|block| {
+                let id = BlockId::try_from(&block).unwrap();
+                Ok(w::SnapshotRows {
+                    entities: page
+                        .entities
+                        .iter()
+                        .filter(|entity| BlockId::of_entity(entity).unwrap() == id)
+                        .cloned()
+                        .collect(),
+                    complete: true,
+                    block: Some(block),
+                })
+            })
+            .collect();
+        Ok(Response::new(tokio_stream::iter(frames)))
+    }
+    async fn get_snapshot_manifest(
+        &self,
+        request: Request<w::SnapshotToken>,
+    ) -> Result<Response<Self::GetSnapshotManifestStream>, Status> {
+        use market_hub_protocol::sync_blocks::{ManifestBuilder, VERSION};
+        let page = self.pinned.lock().unwrap();
+        let page = page
+            .as_ref()
+            .filter(|page| page.cursor == request.get_ref().token)
+            .expect("pinned page");
+        let mut builder = ManifestBuilder::default();
+        let mut buffer = Vec::new();
+        for entity in &page.entities {
+            builder.push_entity(entity, &mut buffer).unwrap();
+        }
+        Ok(Response::new(tokio_stream::once(Ok(w::SnapshotManifest {
+            cursor: page.cursor.clone(),
+            version: VERSION,
+            blocks: builder.finish(),
+            complete: true,
+        }))))
     }
     async fn close_snapshot(
         &self,
-        _: tonic::Request<w::SnapshotToken>,
-    ) -> Result<tonic::Response<w::Empty>, tonic::Status> {
-        Ok(tonic::Response::new(w::Empty {}))
+        _: Request<w::SnapshotToken>,
+    ) -> Result<Response<w::Empty>, Status> {
+        self.pinned.lock().unwrap().take();
+        Ok(Response::new(w::Empty {}))
     }
 
     async fn books(&self, r: Request<w::BooksRequest>) -> Result<Response<w::BooksPage>, Status> {
@@ -74,19 +131,8 @@ impl w::market_read_server::MarketRead for Peer {
     }
     type ReadStream =
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<w::Page, Status>> + Send>>;
-    async fn read(&self, r: Request<w::ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
-        assert_eq!(
-            r.metadata().get("authorization").unwrap(),
-            format!("Bearer {TOKEN}").as_str()
-        );
-        let query = r.into_inner();
-        assert!(query.selection.is_none(), "public reads must stay local");
-        assert_eq!(query.mode, w::ReadMode::Snapshot as i32);
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        Ok(Response::new(Box::pin(tokio_stream::once(Ok(self
-            .page
-            .borrow()
-            .clone())))))
+    async fn read(&self, _: Request<w::ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
+        panic!("public reads and replication must not use the hub Read API")
     }
     type WatchStream =
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<w::Batch, Status>> + Send>>;
@@ -272,6 +318,7 @@ async fn setup() -> (MarketApi, TestMarket, Peer, CancellationToken) {
     let (sender, _) = tokio::sync::watch::channel(page("1.000000001"));
     let peer = Peer {
         page: sender,
+        pinned: Arc::default(),
         reads: Arc::default(),
         watches: Arc::default(),
         _directory: Arc::new(tempfile::tempdir().unwrap()),

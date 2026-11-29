@@ -307,44 +307,57 @@ service MarketWrite {
   // Call only after successfully enumerating and confirming every page in the feed.
   rpc VerifyFeed(VerifyFeedRequest) returns (Empty);
 }
-// Coordinated exports pin current entities and history at one Watch checkpoint.
-// Tokens are private to the authenticated owner. Close is idempotent; abandoned
-// sessions expire. Both parts must finish before a consumer publishes the dataset.
+// A sync session pins all block digests and payloads to one Watch checkpoint.
 message SnapshotSession {
   string token = 1;
   string cursor = 2;
 }
-enum SnapshotPart {
-  SNAPSHOT_PART_CURRENT = 0;
-  SNAPSHOT_PART_HISTORY = 1;
+message SnapshotToken { string token = 1; }
+message SnapshotBookSide {
+  BookKey book = 1;
+  OrderMode side = 2;
 }
-message SnapshotPartRequest {
-  string token = 1;
-  SnapshotPart part = 2;
-  // Only for HISTORY. Absent requests all history. Present and empty requests none.
-  ExecutionDays execution_days = 3;
+message SnapshotBlockId {
+  oneof kind {
+    Empty catalog = 1;
+    SnapshotBookSide book_side = 2;
+    int64 execution_day = 3; // UTC days since the Unix epoch
+  }
 }
-message ExecutionDays { repeated int64 utc_days = 1; }
-message ExecutionBlock {
-  int64 utc_day = 1;
+message SnapshotBlock {
+  SnapshotBlockId id = 1;
   uint64 rows = 2;
   uint64 bytes = 3;
   bytes digest = 4;
 }
-message ExecutionManifest {
+message SnapshotManifest {
   string cursor = 1;
   uint32 version = 2;
-  repeated ExecutionBlock blocks = 3;
+  repeated SnapshotBlock blocks = 3;
+  bool complete = 4; // The last frame contains this marker, even for an empty manifest.
 }
-message SnapshotToken { string token = 1; }
+message SnapshotBlocksRequest {
+  string token = 1;
+  repeated SnapshotBlockId blocks = 2;
+  SnapshotRowPosition resume_after = 3; // Exclusive row in the first block in ascending block ID order.
+}
+message SnapshotRowPosition {
+  Key key = 1;
+  optional int64 executed_at_ms = 2;
+}
+message SnapshotRows {
+  repeated Entity entities = 1;
+  bool complete = 2; // Final frame of this block.
+  SnapshotBlockId block = 3;
+}
 service MarketRead {
   rpc OpenSnapshot(Empty) returns (SnapshotSession);
-  // Each part may be started once. next_page_token is a nonempty marker until
-  // the final frame, not a token for Read. All frames share the session cursor.
-  rpc ReadSnapshotPart(SnapshotPartRequest) returns (stream Page);
+  // Frames contain blocks in ascending block ID order at the session checkpoint.
+  // An empty frame can signal progress while hashing a large execution day.
+  rpc GetSnapshotManifest(SnapshotToken) returns (stream SnapshotManifest);
+  // Read at most 256 distinct blocks from the pinned view.
+  rpc ReadSnapshotBlocks(SnapshotBlocksRequest) returns (stream SnapshotRows);
   rpc CloseSnapshot(SnapshotToken) returns (Empty);
-  // Complete execution block manifest for the pinned snapshot.
-  rpc ExecutionBlocks(SnapshotToken) returns (ExecutionManifest);
 
   // Includes feed-declared books and books with active orders. Feed removal never deletes orders.
   rpc Books(BooksRequest) returns (BooksPage);

@@ -1,5 +1,5 @@
-//! Sequential continuations, one bounded prefetch batch and one overflow page.
-use crate::limits::{MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_PAGES, MAX_SNAPSHOT_ROWS};
+//! One bounded prefetch batch and one overflow frame.
+use crate::limits::{MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS};
 use market_hub_client::Snapshot;
 use market_hub_protocol::wire as w;
 use prost::Message;
@@ -9,6 +9,7 @@ use tonic::Status;
 #[derive(Clone, Copy, Default)]
 pub(super) struct SnapshotStats {
     pub bytes: u64,
+    pub payload_bytes: u64,
     pub catalog: u64,
     pub feeds: u64,
     pub asks: u64,
@@ -18,6 +19,7 @@ pub(super) struct SnapshotStats {
 impl SnapshotStats {
     pub fn add(&mut self, other: Self) {
         self.bytes += other.bytes;
+        self.payload_bytes += other.payload_bytes;
         self.catalog += other.catalog;
         self.feeds += other.feeds;
         self.asks += other.asks;
@@ -27,12 +29,12 @@ impl SnapshotStats {
 }
 
 struct BufferedPage {
-    page: w::Page,
+    page: w::SnapshotRows,
     bytes: usize,
 }
 
 impl BufferedPage {
-    fn new(page: w::Page) -> Result<Self, Status> {
+    fn new(page: w::SnapshotRows) -> Result<Self, Status> {
         let bytes = page.encoded_len();
         if bytes > MAX_SNAPSHOT_BYTES || page.entities.len() > MAX_SNAPSHOT_ROWS {
             return Err(Status::resource_exhausted(
@@ -45,20 +47,14 @@ impl BufferedPage {
 
 #[derive(Default)]
 pub(super) struct SnapshotBatch {
-    pub pages: Vec<w::Page>,
+    pub pages: Vec<w::SnapshotRows>,
     pub rows: usize,
     bytes: usize,
     pub stats: SnapshotStats,
 }
 impl SnapshotBatch {
-    pub fn first(page: w::Page) -> Result<Self, Status> {
-        let mut batch = Self::default();
-        batch.push(BufferedPage::new(page)?);
-        Ok(batch)
-    }
     fn fits(&self, page: &BufferedPage) -> bool {
-        self.pages.len() < MAX_SNAPSHOT_PAGES
-            && page.page.entities.len() <= MAX_SNAPSHOT_ROWS - self.rows
+        page.page.entities.len() <= MAX_SNAPSHOT_ROWS - self.rows
             && page.bytes <= MAX_SNAPSHOT_BYTES - self.bytes
     }
     fn push(&mut self, page: BufferedPage) {
@@ -67,6 +63,14 @@ impl SnapshotBatch {
         self.bytes += page.bytes;
         self.stats.bytes += page.bytes as u64;
         for entity in &page.page.entities {
+            self.stats.payload_bytes += match entity.entity.as_ref() {
+                Some(w::entity::Entity::Order(order))
+                    if order.mode == w::OrderMode::Executed as i32 =>
+                {
+                    order.encoded_len()
+                }
+                _ => entity.encoded_len(),
+            } as u64;
             match entity.entity.as_ref() {
                 Some(w::entity::Entity::Order(order)) => match w::OrderMode::try_from(order.mode) {
                     Ok(w::OrderMode::Ask) => self.stats.asks += 1,
@@ -82,25 +86,8 @@ impl SnapshotBatch {
         self.pages.push(page.page);
     }
     fn full(&self) -> bool {
-        self.pages.len() == MAX_SNAPSHOT_PAGES
-            || self.rows == MAX_SNAPSHOT_ROWS
-            || self.bytes == MAX_SNAPSHOT_BYTES
+        self.rows == MAX_SNAPSHOT_ROWS || self.bytes == MAX_SNAPSHOT_BYTES
     }
-    pub fn execution_bytes(&self) -> u64 {
-        self.pages
-            .iter()
-            .flat_map(|page| &page.entities)
-            .filter_map(|entity| match entity.entity.as_ref() {
-                Some(w::entity::Entity::Order(order))
-                    if order.mode == w::OrderMode::Executed as i32 =>
-                {
-                    Some(order.encoded_len() as u64)
-                }
-                _ => None,
-            })
-            .sum()
-    }
-
     pub fn into_changes(self) -> Vec<w::Change> {
         let mut changes = Vec::with_capacity(self.rows);
         changes.extend(
@@ -117,17 +104,15 @@ impl SnapshotBatch {
 
 pub(super) struct SnapshotPages {
     source: Snapshot,
-    baseline: String,
     pending: Option<BufferedPage>,
     batch: SnapshotBatch,
     pub download: Duration,
     failed: Option<Status>,
 }
 impl SnapshotPages {
-    pub fn new(source: Snapshot, baseline: String) -> Self {
+    pub fn new(source: Snapshot) -> Self {
         Self {
             source,
-            baseline,
             pending: None,
             batch: SnapshotBatch::default(),
             download: Duration::ZERO,
@@ -157,9 +142,6 @@ impl SnapshotPages {
                 let Some(page) = page else { break };
                 BufferedPage::new(page)?
             };
-            if page.page.cursor != self.baseline {
-                return Err(Status::data_loss("snapshot checkpoint changed"));
-            }
             if !self.batch.pages.is_empty() && !self.batch.fits(&page) {
                 self.pending = Some(page);
                 break;

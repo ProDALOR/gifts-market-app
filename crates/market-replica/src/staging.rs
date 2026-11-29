@@ -15,14 +15,11 @@ use std::{
 use tonic::Status;
 
 mod journal;
-pub(crate) use journal::discard_interrupted;
 pub struct SnapshotBuilder {
     store: Store,
+    file: StagingFile,
     state: Option<State>,
     timings: BuildTimings,
-    target: PathBuf,
-    source: String,
-    journal: SnapshotJournal,
     lease: SnapshotLease,
     owner: Arc<()>,
 }
@@ -37,6 +34,7 @@ pub(crate) struct BuildTimings {
     pub history_payload: Duration,
     pub history_indexes: Duration,
 }
+#[cfg(test)]
 pub(crate) struct Replayed {
     pub next_position: u64,
     pub cursor: String,
@@ -44,11 +42,11 @@ pub(crate) struct Replayed {
 /// An opaque, finalized snapshot that only `ReplicaWriter` can publish.
 pub struct PreparedSnapshot {
     pub(crate) store: Store,
+    _file: StagingFile,
+    #[cfg(test)]
     pub(crate) timings: BuildTimings,
-    pub(crate) state: State,
-    pub(crate) target: PathBuf,
-    pub(crate) source: String,
     pub(crate) owner: Arc<()>,
+    pub(crate) verified_days: Vec<(i64, market_hub_protocol::sync_blocks::DayCacheRow)>,
     lease: Option<SnapshotLease>,
 }
 /// A temporary journal; writes seal at handoff and reads drain the remaining live tail.
@@ -61,6 +59,45 @@ struct JournalState {
     failed: AtomicBool,
     writes: Mutex<Vec<u8>>,
     lease: Weak<()>,
+}
+struct StagingFile(PathBuf);
+impl StagingFile {
+    fn new(target: &Path, kind: &str) -> Self {
+        let name = format!("building-{kind}-{}.redb", uuid::Uuid::new_v4());
+        Self(target.with_file_name(name))
+    }
+}
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "could not discard replica staging database");
+        }
+    }
+}
+pub(crate) fn discard_interrupted(
+    directory: &Path,
+    check: &impl Fn() -> Result<(), Status>,
+) -> Result<(), Status> {
+    for entry in std::fs::read_dir(directory).map_err(storage::failure)? {
+        check()?;
+        let entry = entry.map_err(storage::failure)?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let temporary = ["building-journal-", "building-stage-"]
+            .into_iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|suffix| suffix.strip_suffix(".redb"))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            });
+        if temporary || name == "building.redb" {
+            std::fs::remove_file(entry.path()).map_err(storage::failure)?;
+            tracing::info!(file = %name, "discarded interrupted replica staging file");
+        }
+    }
+    Ok(())
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JournalStats {
@@ -76,6 +113,26 @@ pub(crate) struct SnapshotLease {
     journal: SnapshotJournal,
     _token: Arc<()>,
 }
+impl SnapshotLease {
+    pub(crate) fn open(target: &Path, token: Arc<()>) -> Result<Self, Status> {
+        let journal = SnapshotJournal(Arc::new(JournalState {
+            store: journal::JournalStore::open(target)?,
+            stats: Mutex::default(),
+            open: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            writes: Mutex::default(),
+            lease: Arc::downgrade(&token),
+        }));
+        Ok(Self {
+            journal,
+            _token: token,
+        })
+    }
+
+    pub(crate) fn journal(&self) -> SnapshotJournal {
+        self.journal.clone()
+    }
+}
 impl Drop for SnapshotLease {
     fn drop(&mut self) {
         // Closing on cancellation must not wait for a database writer. An
@@ -88,33 +145,17 @@ impl SnapshotBuilder {
         target: &Path,
         source: &str,
         owner: Arc<()>,
-        token: Arc<()>,
+        lease: SnapshotLease,
     ) -> Result<Self, Status> {
-        let path = target.with_file_name("building.redb");
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(storage::failure)?;
-        }
-        let store = Store::open(&path, source)?;
-        let journal = SnapshotJournal(Arc::new(JournalState {
-            store: journal::JournalStore::open(target)?,
-            stats: Mutex::default(),
-            open: AtomicBool::new(true),
-            failed: AtomicBool::new(false),
-            writes: Mutex::default(),
-            lease: Arc::downgrade(&token),
-        }));
+        let file = StagingFile::new(target, "stage");
+        let store = Store::open(&file.0, source)?;
         Ok(Self {
-            lease: SnapshotLease {
-                journal: journal.clone(),
-                _token: token,
-            },
-            journal,
+            lease,
             owner,
             store,
+            file,
             state: Some(State::default()),
             timings: BuildTimings::default(),
-            target: target.to_owned(),
-            source: source.into(),
         })
     }
     #[cfg(test)]
@@ -122,11 +163,20 @@ impl SnapshotBuilder {
         self.store.hold_write_for_test()
     }
     pub fn journal(&self) -> SnapshotJournal {
-        self.journal.clone()
+        self.lease.journal()
     }
     pub fn append(&mut self, changes: &[w::Change]) -> Result<(), Status> {
         self.append_changes(changes)
     }
+    pub(crate) fn append_for_sync(&mut self, changes: &[w::Change]) -> Result<(), Status> {
+        let result = self.store.stage_sync_rows(changes);
+        if result.is_err() {
+            self.state = None;
+        }
+        self.record_apply(result?);
+        Ok(())
+    }
+
     pub(crate) fn timings(&self) -> BuildTimings {
         self.timings
     }
@@ -143,20 +193,25 @@ impl SnapshotBuilder {
         let state_time = started.elapsed();
         let applied = self.store.apply(changes, None)?;
         self.state = Some(state);
-        self.timings.transactions += 1;
         self.timings.state += state_time;
+        self.record_apply(applied);
+        Ok(())
+    }
+    fn record_apply(&mut self, applied: storage::Applied) {
+        self.timings.transactions += 1;
         self.timings.db_wait += applied.timings.wait;
         self.timings.db_write += applied.timings.write;
         self.timings.db_commit += applied.timings.commit;
         self.timings.history_payload += applied.timings.history_payload;
         self.timings.history_indexes += applied.timings.history_indexes;
-        Ok(())
     }
+    #[cfg(test)]
     pub fn replay(&mut self, position: u64) -> Result<Option<String>, Status> {
         Ok(self
             .replay_up_to(position, 1, usize::MAX)?
             .map(|replayed| replayed.cursor))
     }
+    #[cfg(test)]
     pub(crate) fn replay_chunk(
         &mut self,
         position: u64,
@@ -169,6 +224,7 @@ impl SnapshotBuilder {
             crate::limits::MAX_APPLY_BYTES,
         )
     }
+    #[cfg(test)]
     fn replay_up_to(
         &mut self,
         position: u64,
@@ -178,7 +234,7 @@ impl SnapshotBuilder {
         if self.state.is_none() {
             return Err(failed_builder());
         }
-        let mut batches = self.journal.range(position, deliveries, bytes)?;
+        let mut batches = self.lease.journal.range(position, deliveries, bytes)?;
         if batches.is_empty() {
             return Ok(None);
         }
@@ -199,6 +255,7 @@ impl SnapshotBuilder {
     pub fn finish(self, cursor: &str) -> Result<PreparedSnapshot, Status> {
         self.finish_inner(cursor, true)
     }
+    #[cfg(test)]
     pub(crate) fn finish_streaming(self, cursor: &str) -> Result<PreparedSnapshot, Status> {
         self.finish_inner(cursor, false)
     }
@@ -211,7 +268,7 @@ impl SnapshotBuilder {
         }
         // Serialize closing with admitted journal writes, including tracked storage jobs.
         if seal {
-            self.journal.close()?;
+            self.lease.journal.close()?;
         }
         let finalizing = self.store.finish(cursor)?;
         self.timings.transactions += 1;
@@ -222,14 +279,14 @@ impl SnapshotBuilder {
         self.prepare()
     }
     pub(crate) fn prepare(self) -> Result<PreparedSnapshot, Status> {
-        let state = self.state.ok_or_else(failed_builder)?;
+        self.state.ok_or_else(failed_builder)?;
         Ok(PreparedSnapshot {
             store: self.store,
+            _file: self.file,
+            #[cfg(test)]
             timings: self.timings,
-            state,
-            target: self.target,
-            source: self.source,
             owner: self.owner,
+            verified_days: Vec::new(),
             lease: Some(self.lease),
         })
     }
@@ -578,6 +635,7 @@ mod tests {
         builder.append(&catalog()).unwrap();
         let snapshot = builder.finish("current").unwrap();
         assert!(writer.install_snapshot(old_snapshot).is_err());
+        assert!(snapshot._file.0.exists());
         assert_eq!(writer.cursor().unwrap(), "");
         writer.install_snapshot(snapshot).unwrap();
         assert_eq!(writer.cursor().unwrap(), "current");

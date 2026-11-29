@@ -3,193 +3,322 @@ use crate::{
     ReplicaWriter,
     test_support::{catalog, entity, order, order_entity, upsert},
 };
-use execution_blocks::DAY_MS;
+use sync_blocks::{DAY_MS, ManifestBuilder};
 
-fn row(id: &str, price: &str, time: Option<i64>) -> w::Change {
-    upsert(entity(w::entity::Entity::Order(order(id, price, time))))
+fn ask(id: &str, price: &str) -> w::Entity {
+    entity(w::entity::Entity::Order(order(id, price, None)))
 }
 
-#[test]
-fn plan_reuses_matching_days_even_for_large_repairs() {
-    let mut digest = execution_blocks::BlockDigest::new(1);
-    digest.push(b"execution");
-    let kept = digest.finish();
-    let manifest = |blocks| w::ExecutionManifest {
-        cursor: "pinned".into(),
-        version: execution_blocks::VERSION,
-        blocks,
-    };
-    let unchanged = RepairPlan::new(std::slice::from_ref(&kept), manifest(vec![kept.clone()]))
-        .unwrap()
-        .unwrap();
-    assert_eq!(unchanged.reused, 1);
-    assert!(unchanged.days().is_empty());
-    assert!(unchanged.remove_days.is_empty());
+fn bid(id: &str, price: &str) -> w::Entity {
+    let mut value = order(id, price, None);
+    value.mode = w::OrderMode::Bid as i32;
+    entity(w::entity::Entity::Order(value))
+}
 
-    let mut digest = execution_blocks::BlockDigest::new(2);
-    digest.push(b"backfill");
-    let mut changed = digest.finish();
-    let plan = RepairPlan::new(
-        std::slice::from_ref(&kept),
-        manifest(vec![kept.clone(), changed.clone()]),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(plan.days(), vec![2]);
-    assert_eq!(plan.read_rows, 1);
+fn execution(id: &str, day: i64) -> w::Entity {
+    entity(w::entity::Entity::Order(order(id, "2", Some(day * DAY_MS))))
+}
 
-    changed.bytes = 128 * 1024 * 1024;
-    let large = RepairPlan::new(
-        std::slice::from_ref(&kept),
-        manifest(vec![kept.clone(), changed]),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(large.days(), vec![2]);
-    assert_eq!(large.read_bytes, 128 * 1024 * 1024);
-    assert!(
-        RepairPlan::new(
-            std::slice::from_ref(&kept),
-            manifest(vec![kept.clone(), kept.clone()])
+fn catalog_rows() -> Vec<w::Entity> {
+    catalog()
+        .into_iter()
+        .map(|change| match change.change.unwrap() {
+            w::change::Change::Upsert(entity) => entity,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn manifest(rows: &[w::Entity]) -> w::SnapshotManifest {
+    // Test peers use exactly the same order and payload format as the real hub.
+    let mut rows: Vec<_> = rows.iter().collect();
+    rows.sort_by_key(|entity| {
+        (
+            order_entity(entity).and_then(|order| order.executed_at_ms),
+            crate::state::entity_key(entity).unwrap(),
         )
-        .is_err()
-    );
-    assert!(
-        RepairPlan::new(&[kept], manifest(vec![]))
-            .unwrap()
-            .is_none()
-    );
+    });
+    let mut blocks = ManifestBuilder::default();
+    let mut encoded = Vec::new();
+    for row in rows {
+        blocks.push_entity(row, &mut encoded).unwrap();
+    }
+    w::SnapshotManifest {
+        cursor: "pinned".into(),
+        version: sync_blocks::VERSION,
+        blocks: blocks.finish(),
+        complete: true,
+    }
 }
 
-#[test]
-fn repair_moves_executions_and_preserves_pinned_reads_and_unchanged_blocks() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut writer = ReplicaWriter::open(dir.path(), "repair").unwrap();
+fn seed(writer: &mut ReplicaWriter, rows: &[w::Entity], cursor: &str) {
     let mut builder = writer.begin_snapshot().unwrap();
-    builder.append(&catalog()).unwrap();
     builder
-        .append(&[
-            row("move", "1", Some(DAY_MS)),
-            row("keep", "2", Some(DAY_MS * 2)),
-            row("delete", "3", Some(DAY_MS * 4)),
-            row("stale-order", "1", None),
-        ])
+        .append(&rows.iter().cloned().map(upsert).collect::<Vec<_>>())
         .unwrap();
     writer
-        .install_snapshot(builder.finish("before").unwrap())
+        .install_snapshot(builder.finish(cursor).unwrap())
         .unwrap();
-    let previous = writer.reader().view().unwrap();
-    let local = previous.history.execution_blocks(|| Ok(())).unwrap();
+}
 
-    let mut builder = writer.begin_snapshot().unwrap();
-    builder.append(&catalog()).unwrap();
-    builder
-        .append(&[
-            row("move", "4", Some(DAY_MS * 3)),
-            row("new-order", "5", None),
-        ])
+#[test]
+fn plan_uses_the_same_block_protocol_for_empty_unchanged_and_changed_replicas() {
+    let rows = vec![ask("listing", "1"), bid("bid", "1"), execution("sale", 1)];
+    let remote = manifest(&rows);
+    let plan = RepairPlan::new(&[], remote.clone()).unwrap();
+    assert_eq!(plan.read_rows, 3);
+    assert_eq!(plan.incoming.len(), 3);
+    assert!(plan.replace.is_empty());
+    let unchanged = RepairPlan::new(&remote.blocks, remote.clone()).unwrap();
+    assert_eq!(unchanged.reused, 3);
+    assert_eq!(unchanged.read_rows, 0);
+    let changed = manifest(&[ask("listing", "9"), bid("bid", "1"), execution("sale", 2)]);
+    let plan = RepairPlan::new(&remote.blocks, changed.clone()).unwrap();
+    assert_eq!(plan.reused, 1);
+    assert!(plan.replace.contains(&BlockId::Executions(1)));
+    assert!(plan.incoming.contains_key(&BlockId::Executions(2)));
+    assert_eq!(plan.incoming.len(), 2);
+
+    let mut malformed = changed.clone();
+    malformed.blocks.push(changed.blocks[0].clone());
+    assert!(RepairPlan::new(&[], malformed).is_err());
+    let mut unsupported = changed;
+    unsupported.version += 1;
+    assert_eq!(
+        RepairPlan::new(&[], unsupported).err().unwrap().code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+#[test]
+fn checkpoint_recovery_keeps_shared_rows_and_resets_consumers_only_after_commit() {
+    use std::sync::Arc;
+
+    for committed in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = ReplicaWriter::open(directory.path(), "checkpoint-test").unwrap();
+        let row = ask("kept", "1");
+        let key = crate::state::entity_key(&row).unwrap();
+        seed(&mut writer, &[row], "before");
+        let reader = writer.reader();
+        let before = reader.view().unwrap();
+        let mut changes = reader.entity_changes();
+        let cancelled = || Err(Status::cancelled("journal already closed"));
+        assert!(
+            writer
+                .advance_sync_checkpoint("abandoned", &cancelled)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &reader.view().unwrap()));
+        assert_eq!(writer.cursor().unwrap(), "before");
+
+        writer.store.fail_commit_once(committed);
+        assert!(writer.advance_sync_checkpoint("after", &|| Ok(())).is_err());
+        assert!(changes.try_recv().is_err());
+        let expected = if committed { "after" } else { "before" };
+        assert_eq!(writer.resume_cursor().unwrap(), expected);
+        let after = reader.view().unwrap();
+        assert!(Arc::ptr_eq(
+            before.state.entity(&key).unwrap(),
+            after.state.entity(&key).unwrap()
+        ));
+        if committed {
+            let crate::EntityChanges::Reset { checkpoint } = changes.try_recv().unwrap() else {
+                panic!("checkpoint reset")
+            };
+            assert_eq!(checkpoint, after.change_checkpoint());
+        } else {
+            assert!(Arc::ptr_eq(&before, &after));
+        }
+        writer.resume_cursor().unwrap();
+        assert!(changes.try_recv().is_err());
+    }
+}
+
+#[test]
+fn local_manifest_reuses_failed_attempt_work_until_the_replica_advances() {
+    use std::sync::Arc;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "manifest-retry").unwrap();
+    seed(&mut writer, &[ask("listing", "1")], "before");
+    let first = writer.local_sync_manifest(|| Ok(())).unwrap();
+    let retried = writer
+        .local_sync_manifest(|| Err(Status::cancelled("unexpected rescan")))
         .unwrap();
-    let mut prepared = builder.prepare().unwrap();
-    let staged = prepared.store.snapshot().unwrap();
-    let mut remote = vec![local[1].clone()];
-    remote.extend(staged.execution_blocks(|| Ok(())).unwrap());
-    let plan = RepairPlan::new(
-        &local,
-        w::ExecutionManifest {
+    assert!(Arc::ptr_eq(&first, &retried));
+
+    writer
+        .apply(w::Batch {
             cursor: "after".into(),
-            version: execution_blocks::VERSION,
-            blocks: remote.clone(),
-        },
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(plan.remove_days, vec![1, 4]);
-    assert_eq!(plan.days(), vec![3]);
-    plan.verify(&staged).unwrap();
-    let mut wrong = plan.incoming[0].clone();
-    wrong.digest[0] ^= 1;
-    let wrong_plan = RepairPlan {
-        incoming: vec![wrong],
-        ..plan
-    };
-    assert!(wrong_plan.verify(&staged).is_err());
-    // Omit the source day of the moved identity and force an error after
-    // current rows have been written to the uncommitted transaction.
+            changes: vec![upsert(ask("listing", "2"))],
+        })
+        .unwrap();
+    assert_eq!(writer.resume_cursor().unwrap(), "after");
+    let advanced = writer.local_sync_manifest(|| Ok(())).unwrap();
+    assert_ne!(first, advanced);
+}
+
+#[test]
+fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(dir.path(), "blocks").unwrap();
+    let catalog = catalog_rows();
+    let original = [
+        catalog.clone(),
+        vec![
+            ask("moved-order", "1"),
+            ask("same-ask", "3"),
+            bid("keep-bid", "2"),
+            execution("dated", 1),
+            execution("untouched", 1),
+            execution("obsolete", 3),
+        ],
+    ]
+    .concat();
+    seed(&mut writer, &original, "before");
+    let reader = writer.reader();
+    let previous = reader.view().unwrap();
+    let before = previous
+        .history
+        .blocks_with_state(Some(&previous.state), || Ok(()))
+        .unwrap();
+
+    let expected = [
+        catalog,
+        vec![
+            bid("moved-order", "4"),
+            ask("same-ask", "3"),
+            bid("keep-bid", "2"),
+            execution("dated", 2),
+            execution("untouched", 1),
+            execution("backfill", 1),
+        ],
+    ]
+    .concat();
+    let remote = manifest(&expected);
+    let plan = RepairPlan::new(&before, remote.clone()).unwrap();
+    assert!(plan.replace.contains(&BlockId::Executions(3)));
+    assert!(!plan.incoming.contains_key(&BlockId::Catalog));
+    let rows: Vec<_> = expected
+        .into_iter()
+        .filter(|row| {
+            plan.incoming
+                .contains_key(&BlockId::of_entity(row).unwrap())
+        })
+        .map(upsert)
+        .collect();
+    let mut builder = writer.begin_snapshot().unwrap();
+    builder.append_for_sync(&rows).unwrap();
+    let mut staged = builder.prepare().unwrap();
+    let staged_view = staged.store.snapshot().unwrap();
+    staged.verified_days = plan.verify(&staged_view, || Ok(())).unwrap();
+    let mut invalid = plan.incoming.clone();
+    invalid.first_entry().unwrap().get_mut().digest[0] ^= 1;
+    assert!(
+        RepairPlan {
+            incoming: invalid,
+            replace: plan.replace.clone(),
+            reused: 0,
+            read_rows: 0,
+            read_bytes: 0
+        }
+        .verify(&staged_view, || Ok(()))
+        .is_err()
+    );
+
+    // Reconstructing a moved execution requires removing its old identity.
+    let mut incomplete = plan.replace.clone();
+    incomplete.remove(&BlockId::Executions(1));
     assert!(
         writer
-            .repair_snapshot(&mut prepared, &[4], "broken", &|| Ok(()))
+            .repair_snapshot(&mut staged, &incomplete, "broken", &|| Ok(()))
             .is_err()
     );
     assert_eq!(writer.resume_cursor().unwrap(), "before");
     assert_eq!(
-        writer
-            .reader()
-            .view()
-            .unwrap()
-            .history
-            .execution_blocks(|| Ok(()))
-            .unwrap(),
-        local
+        reader.view().unwrap().history.blocks(|| Ok(())).unwrap(),
+        before
     );
 
+    let before_apply = reader.view().unwrap();
     writer
-        .repair_snapshot(&mut prepared, &wrong_plan.remove_days, "after", &|| Ok(()))
+        .repair_snapshot(&mut staged, &plan.replace, "after", &|| Ok(()))
         .unwrap();
-    assert_eq!(writer.cursor().unwrap(), "after");
-    assert_eq!(previous.history.execution_blocks(|| Ok(())).unwrap(), local);
-    let current = writer.reader().view().unwrap();
-    assert_eq!(current.history.execution_blocks(|| Ok(())).unwrap(), remote);
-    let mut seeks = crate::test_support::read(0, true);
-    seeks.limit = 50;
-    let results = writer.reader().read(seeks).unwrap().page.entities;
-    let ids: Vec<_> = results
+    assert_eq!(reader.cursor().unwrap(), "after");
+    assert_eq!(previous.history.blocks(|| Ok(())).unwrap(), before);
+    let current = reader.view().unwrap();
+    assert_eq!(current.history.blocks(|| Ok(())).unwrap(), remote.blocks);
+    assert_eq!(
+        current
+            .history
+            .blocks_with_state(Some(&current.state), || Ok(()))
+            .unwrap(),
+        remote.blocks
+    );
+    let key = crate::types::Key::order("venue".into(), "same-ask".into());
+    assert!(std::sync::Arc::ptr_eq(
+        before_apply.state.entity(&key).unwrap(),
+        current.state.entity(&key).unwrap()
+    ));
+    let mut query = crate::test_support::read(0, true);
+    query.limit = 50;
+    let read = reader.read(query).unwrap();
+    let ids: Vec<_> = read
+        .page
+        .entities
         .iter()
         .map(|row| order_entity(row).unwrap().id.as_str())
         .collect();
-    assert_eq!(ids, vec!["keep", "move"]);
-    let asks = writer
-        .reader()
-        .read(crate::test_support::read(0, false))
-        .unwrap()
-        .page
-        .entities;
-    assert_eq!(asks.len(), 1);
-    assert_eq!(order_entity(&asks[0]).unwrap().id, "new-order");
-    drop(staged);
-    drop(prepared);
-    drop(current);
-    drop(previous);
-    drop(writer);
-    let writer = ReplicaWriter::open(dir.path(), "repair").unwrap();
-    assert_eq!(writer.cursor().unwrap(), "after");
+    assert_eq!(ids, vec!["backfill", "untouched", "dated"]);
+    drop((
+        staged_view,
+        staged,
+        previous,
+        before_apply,
+        current,
+        writer,
+        reader,
+    ));
+
+    let reopened = ReplicaWriter::open(dir.path(), "blocks").unwrap();
+    assert_eq!(reopened.cursor().unwrap(), "after");
     assert_eq!(
-        writer
-            .reader()
-            .view()
+        reopened
+            .store
+            .snapshot()
             .unwrap()
-            .history
-            .execution_blocks(|| Ok(()))
+            .blocks(|| Ok(()))
             .unwrap(),
-        remote
+        remote.blocks
     );
 }
+
 #[tokio::test]
-async fn repair_resumes_watch_during_verification_and_applies_the_live_tail() {
-    use prost::Message;
-    use std::{sync::Arc, time::Duration};
+async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
     use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
     use tokio_util::sync::CancellationToken;
     use tonic::{Request, Response, transport::Server};
 
     type Stream<T> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
     struct Peer {
-        requested: Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
+        rows: Vec<w::Entity>,
+        requested: Arc<Mutex<BTreeSet<BlockId>>>,
         resumed: tokio::sync::Notify,
+        interrupt: AtomicBool,
     }
     #[tonic::async_trait]
     impl w::market_read_server::MarketRead for Peer {
+        type GetSnapshotManifestStream = Stream<w::SnapshotManifest>;
         type ReadStream = Stream<w::Page>;
-        type ReadSnapshotPartStream = Stream<w::Page>;
+        type ReadSnapshotBlocksStream = Stream<w::SnapshotRows>;
         type WatchStream = Stream<w::Batch>;
 
         async fn open_snapshot(
@@ -198,65 +327,67 @@ async fn repair_resumes_watch_during_verification_and_applies_the_live_tail() {
         ) -> Result<Response<w::SnapshotSession>, Status> {
             Ok(Response::new(w::SnapshotSession {
                 token: "session".into(),
-                cursor: "restart".into(),
+                cursor: "pinned".into(),
             }))
         }
-        async fn execution_blocks(
+        async fn get_snapshot_manifest(
             &self,
             request: Request<w::SnapshotToken>,
-        ) -> Result<Response<w::ExecutionManifest>, Status> {
+        ) -> Result<Response<Self::GetSnapshotManifestStream>, Status> {
             assert_eq!(request.into_inner().token, "session");
-            // The repair needs to survive the disconnect before it can finish verification.
-            tokio::time::timeout(Duration::from_secs(2), self.resumed.notified())
+            tokio::time::timeout(Duration::from_secs(3), self.resumed.notified())
                 .await
                 .unwrap();
-            let blocks = [("keep", 1), ("backfill", 2)]
-                .into_iter()
-                .map(|(id, day)| {
-                    let mut digest = execution_blocks::BlockDigest::new(day);
-                    digest.push(&order(id, "2", Some(DAY_MS * day)).encode_to_vec());
-                    digest.finish()
-                })
-                .collect();
-            Ok(Response::new(w::ExecutionManifest {
-                cursor: "restart".into(),
-                version: execution_blocks::VERSION,
-                blocks,
-            }))
+            Ok(Response::new(Box::pin(tokio_stream::once(Ok(manifest(
+                &self.rows,
+            ))))))
         }
-        async fn read_snapshot_part(
+        async fn read_snapshot_blocks(
             &self,
-            request: Request<w::SnapshotPartRequest>,
-        ) -> Result<Response<Self::ReadSnapshotPartStream>, Status> {
+            request: Request<w::SnapshotBlocksRequest>,
+        ) -> Result<Response<Self::ReadSnapshotBlocksStream>, Status> {
             let request = request.into_inner();
             assert_eq!(request.token, "session");
-            let entities = if request.part == w::SnapshotPart::Current as i32 {
-                catalog()
-                    .into_iter()
-                    .map(|change| match change.change.unwrap() {
-                        w::change::Change::Upsert(entity) => entity,
-                        _ => unreachable!(),
-                    })
-                    .collect()
-            } else {
-                let days = request
-                    .execution_days
-                    .expect("history must be selective")
-                    .utc_days;
-                self.requested.lock().unwrap().push(days.clone());
-                assert_eq!(days, vec![2]);
-                vec![entity(w::entity::Entity::Order(order(
-                    "backfill",
-                    "2",
-                    Some(DAY_MS * 2),
-                )))]
-            };
-            let page = w::Page {
-                entities,
-                cursor: "restart".into(),
-                next_page_token: String::new(),
-            };
-            Ok(Response::new(Box::pin(tokio_stream::once(Ok(page)))))
+            let ids: BTreeSet<_> = request
+                .blocks
+                .iter()
+                .map(|id| BlockId::try_from(id).unwrap())
+                .collect();
+            self.requested.lock().unwrap().extend(ids.iter().cloned());
+            let mut after = request.resume_after;
+            let mut frames = Vec::new();
+            for id in ids {
+                let mut entities: Vec<_> = self
+                    .rows
+                    .iter()
+                    .filter(|row| BlockId::of_entity(row).unwrap() == id)
+                    .cloned()
+                    .collect();
+                if let Some(position) = after.take() {
+                    assert_eq!(id, BlockId::Executions(2));
+                    assert_eq!(
+                        position,
+                        sync_blocks::row_position(&entities.remove(0)).unwrap()
+                    );
+                }
+                let interrupted =
+                    id == BlockId::Executions(2) && self.interrupt.swap(false, Ordering::Relaxed);
+                if interrupted {
+                    entities.truncate(1);
+                }
+                frames.push(Ok(w::SnapshotRows {
+                    entities,
+                    complete: !interrupted,
+                    block: Some(id.into()),
+                }));
+                if interrupted {
+                    frames.push(Err(Status::unavailable(
+                        "download interrupted after first row",
+                    )));
+                    break;
+                }
+            }
+            Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
         }
         async fn close_snapshot(
             &self,
@@ -274,27 +405,29 @@ async fn repair_resumes_watch_during_verification_and_applies_the_live_tail() {
             &self,
             _: Request<w::ReadRequest>,
         ) -> Result<Response<Self::ReadStream>, Status> {
-            Err(Status::unimplemented("unused"))
+            panic!("legacy snapshot read")
         }
         async fn watch(
             &self,
             request: Request<w::WatchRequest>,
         ) -> Result<Response<Self::WatchStream>, Status> {
             match request.into_inner().after_cursor.as_str() {
-                "old" => Err(Status::failed_precondition("hub restarted")),
-                "restart" => Ok(Response::new(Box::pin(tokio_stream::iter([
+                "expired" => Err(Status::failed_precondition("cursor expired")),
+                "pinned" => Ok(Response::new(Box::pin(tokio_stream::iter([
                     Ok(w::Batch {
-                        cursor: "intake-prefix".into(),
-                        changes: vec![row("after-snapshot", "3", Some(DAY_MS * 3))],
+                        cursor: "seen".into(),
+                        changes: vec![upsert(execution("after-pin", 3))],
                     }),
-                    Err(Status::unavailable("connection lost during verification")),
+                    Err(Status::unavailable(
+                        "Watch disconnected during block planning",
+                    )),
                 ])))),
-                "intake-prefix" => {
+                "seen" => {
                     self.resumed.notify_one();
                     Ok(Response::new(Box::pin(
                         tokio_stream::once(Ok(w::Batch {
                             cursor: "live".into(),
-                            changes: vec![row("after-reconnect", "4", Some(DAY_MS * 4))],
+                            changes: vec![upsert(execution("after-reconnect", 4))],
                         }))
                         .chain(tokio_stream::pending()),
                     )))
@@ -304,65 +437,118 @@ async fn repair_resumes_watch_during_verification_and_applies_the_live_tail() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let market = crate::ReplicaRuntime::open(dir.path(), "repair")
+    #[derive(Clone, Copy)]
+    enum Initial {
+        Empty,
+        Partial,
+        Matching,
+    }
+    for initial in [Initial::Empty, Initial::Partial, Initial::Matching] {
+        let directory = tempfile::tempdir().unwrap();
+        let market = crate::ReplicaRuntime::open(directory.path(), "test")
+            .await
+            .unwrap();
+        let rows = [
+            catalog_rows(),
+            vec![
+                ask("listing", "5"),
+                bid("bid", "1"),
+                execution("saved", 1),
+                execution("backfill", 2),
+                execution("backfill-2", 2),
+            ],
+        ]
+        .concat();
+        let local = match initial {
+            Initial::Partial => [
+                catalog_rows(),
+                vec![ask("listing", "1"), bid("bid", "1"), execution("saved", 1)],
+            ]
+            .concat(),
+            Initial::Matching => rows.clone(),
+            Initial::Empty => Vec::new(),
+        };
+        if !local.is_empty() {
+            seed(
+                &mut market.replication.writer.lock().unwrap(),
+                &local,
+                "expired",
+            );
+        }
+        let expected: BTreeSet<_> = rows
+            .iter()
+            .map(|row| BlockId::of_entity(row).unwrap())
+            .filter(|id| match initial {
+                Initial::Empty => true,
+                Initial::Partial => matches!(
+                    id,
+                    BlockId::Book {
+                        side: w::OrderMode::Ask,
+                        ..
+                    } | BlockId::Executions(2)
+                ),
+                Initial::Matching => false,
+            })
+            .collect();
+        let requested = Arc::new(Mutex::new(BTreeSet::new()));
+        let peer = Peer {
+            rows,
+            requested: requested.clone(),
+            resumed: tokio::sync::Notify::new(),
+            interrupt: AtomicBool::new(matches!(initial, Initial::Partial)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = market_hub_client::HubClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test.private-test-token".into(),
+        )
+        .unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(w::market_read_server::MarketReadServer::new(peer))
+                .serve_with_incoming_shutdown(
+                    TcpListenerStream::new(listener),
+                    stop.clone().cancelled_owned(),
+                ),
+        );
+        let mut changes = market.reader.entity_changes();
+        let task = tokio::spawn(market.replication.run(hub, stop.clone()));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while market.reader.cursor().unwrap_or_default() != "live" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
         .unwrap();
-    {
-        let mut writer = market.replication.writer.lock().unwrap();
-        let mut builder = writer.begin_snapshot().unwrap();
-        builder.append(&catalog()).unwrap();
-        builder.append(&[row("keep", "2", Some(DAY_MS))]).unwrap();
-        writer
-            .install_snapshot(builder.finish("old").unwrap())
-            .unwrap();
-    }
-    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let peer = Peer {
-        requested: requested.clone(),
-        resumed: tokio::sync::Notify::new(),
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let hub = market_hub_client::HubClient::new(
-        format!("http://{}", listener.local_addr().unwrap()),
-        "test.private-test-token".into(),
-    )
-    .unwrap();
-    let server_stop = CancellationToken::new();
-    let cancellation = server_stop.clone();
-    let server = tokio::spawn(async move {
-        Server::builder()
-            .add_service(w::market_read_server::MarketReadServer::new(peer))
-            .serve_with_incoming_shutdown(
-                TcpListenerStream::new(listener),
-                cancellation.cancelled_owned(),
-            )
-            .await
-            .unwrap()
-    });
-    let stop = CancellationToken::new();
-    let task = tokio::spawn(market.replication.run(hub, stop.clone()));
-    tokio::time::timeout(Duration::from_secs(6), async {
-        while market.reader.cursor().unwrap() != "live" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(*requested.lock().unwrap(), vec![vec![2]]);
-    let mut query = crate::test_support::read(0, true);
-    query.limit = 10;
-    let rows = market.reader.read(query).unwrap().page.entities;
-    assert_eq!(
-        rows.iter()
+        assert_eq!(*requested.lock().unwrap(), expected);
+        assert!(matches!(
+            changes.try_recv().unwrap(),
+            crate::EntityChanges::Reset { .. }
+        ));
+        let mut query = crate::test_support::read(0, true);
+        query.limit = 10;
+        let result = market.reader.read(query).unwrap();
+        let ids: Vec<_> = result
+            .page
+            .entities
+            .iter()
             .map(|row| order_entity(row).unwrap().id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["keep", "backfill", "after-snapshot", "after-reconnect"]
-    );
-    stop.cancel();
-    task.await.unwrap().unwrap();
-    server_stop.cancel();
-    server.await.unwrap();
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "saved",
+                "backfill",
+                "backfill-2",
+                "after-pin",
+                "after-reconnect"
+            ]
+        );
+        stop.cancel();
+        task.await.unwrap().unwrap();
+        server.await.unwrap().unwrap();
+    }
 }
 
 #[test]
@@ -372,13 +558,13 @@ fn history_repair_comparison() {
     const DAYS: i64 = 120;
     const PER_DAY: i64 = 1000;
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = ReplicaWriter::open(dir.path(), "repair-benchmark").unwrap();
+    let mut writer = ReplicaWriter::open(dir.path(), "benchmark").unwrap();
     let start = Instant::now();
     let mut builder = writer.begin_snapshot().unwrap();
     builder.append(&catalog()).unwrap();
     for day in 1..=DAYS {
         let rows: Vec<_> = (0..PER_DAY)
-            .map(|index| row(&format!("{day}-{index}"), "1", Some(day * DAY_MS + index)))
+            .map(|index| upsert(execution(&format!("{day}-{index:04}"), day)))
             .collect();
         builder.append(&rows).unwrap();
     }
@@ -386,83 +572,63 @@ fn history_repair_comparison() {
         .install_snapshot(builder.finish("full").unwrap())
         .unwrap();
     println!(
-        "full: {} history rows, {:?}",
+        "full staging: {} history rows, {:?}",
         DAYS * PER_DAY,
         start.elapsed()
     );
+
     let start = Instant::now();
     let local = writer
         .store
         .snapshot()
         .unwrap()
-        .execution_blocks(|| Ok(()))
+        .blocks_with_state(None, || Ok(()))
         .unwrap();
-    let scan = start.elapsed();
-    let manifest = |blocks| w::ExecutionManifest {
-        cursor: "baseline".into(),
-        version: execution_blocks::VERSION,
-        blocks,
-    };
+    println!("cold local manifest: {:?}", start.elapsed());
     let start = Instant::now();
-    let unchanged = RepairPlan::new(&local, manifest(local.clone()))
-        .unwrap()
-        .unwrap();
-    let mut builder = writer.begin_snapshot().unwrap();
-    builder.append(&catalog()).unwrap();
-    let mut prepared = builder.prepare().unwrap();
-    unchanged
-        .verify(&prepared.store.snapshot().unwrap())
-        .unwrap();
-    writer
-        .repair_snapshot(&mut prepared, &unchanged.remove_days, "unchanged", &|| {
-            Ok(())
-        })
-        .unwrap();
-    drop(prepared);
-    println!(
-        "unchanged: {} reused, {} fetched, manifest scan {scan:?}, plan/install {:?}",
-        unchanged.reused,
-        unchanged.read_rows,
-        start.elapsed()
-    );
-
-    let start = Instant::now();
-    let mut builder = writer.begin_snapshot().unwrap();
-    builder.append(&catalog()).unwrap();
-    let mut rows: Vec<_> = (0..PER_DAY)
-        .map(|index| row(&format!("1-{index}"), "1", Some(DAY_MS + index)))
-        .collect();
-    rows.push(row("backfill", "2", Some(DAY_MS + PER_DAY)));
-    builder.append(&rows).unwrap();
-    let mut prepared = builder.prepare().unwrap();
-    let mut remote = local.clone();
-    remote[0] = prepared
+    let cached = writer
         .store
         .snapshot()
         .unwrap()
-        .execution_blocks(|| Ok(()))
-        .unwrap()
-        .remove(0);
-    let plan = RepairPlan::new(&local, manifest(remote)).unwrap().unwrap();
-    plan.verify(&prepared.store.snapshot().unwrap()).unwrap();
+        .blocks_with_state(None, || Ok(()))
+        .unwrap();
+    println!("cached local manifest: {:?}", start.elapsed());
+    assert_eq!(local, cached);
+    let start = Instant::now();
+    let mut day: Vec<_> = (0..PER_DAY)
+        .map(|index| execution(&format!("1-{index:04}"), 1))
+        .collect();
+    day.push(execution("backfill", 1));
+    let mut remote = w::SnapshotManifest {
+        cursor: "backfill".into(),
+        version: sync_blocks::VERSION,
+        blocks: local.clone(),
+        complete: true,
+    };
+    let changed = remote
+        .blocks
+        .iter_mut()
+        .find(|block| {
+            BlockId::try_from(block.id.as_ref().unwrap()).unwrap() == BlockId::Executions(1)
+        })
+        .unwrap();
+    *changed = manifest(&day).blocks.remove(0);
+    let plan = RepairPlan::new(&local, remote).unwrap();
+    let mut builder = writer.begin_snapshot().unwrap();
+    builder
+        .append_for_sync(&day.into_iter().map(upsert).collect::<Vec<_>>())
+        .unwrap();
+    let mut repaired = builder.prepare().unwrap();
+    repaired.verified_days = plan
+        .verify(&repaired.store.snapshot().unwrap(), || Ok(()))
+        .unwrap();
     writer
-        .repair_snapshot(&mut prepared, &plan.remove_days, "backfill", &|| Ok(()))
+        .repair_snapshot(&mut repaired, &plan.replace, "backfill", &|| Ok(()))
         .unwrap();
     println!(
-        "backfill: {} reused, {} fetched, stage/verify/install {:?}",
+        "one backfill: {} reused, {} fetched, stage/verify/install {:?}",
         plan.reused,
         plan.read_rows,
         start.elapsed()
     );
-
-    let mut divergent = local.clone();
-    for block in &mut divergent {
-        block.digest[0] ^= 1;
-    }
-    assert!(
-        RepairPlan::new(&local, manifest(divergent))
-            .unwrap()
-            .is_none()
-    );
-    println!("divergent: full bootstrap selected");
 }
