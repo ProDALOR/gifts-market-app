@@ -10,7 +10,7 @@ fn row(id: &str, price: &str, time: Option<i64>) -> w::Change {
 }
 
 #[test]
-fn plan_reuses_matching_days_and_bounds_divergence() {
+fn plan_reuses_matching_days_even_for_large_repairs() {
     let mut digest = execution_blocks::BlockDigest::new(1);
     digest.push(b"execution");
     let kept = digest.finish();
@@ -38,15 +38,15 @@ fn plan_reuses_matching_days_and_bounds_divergence() {
     assert_eq!(plan.days(), vec![2]);
     assert_eq!(plan.read_rows, 1);
 
-    changed.bytes = MAX_REPAIR_BYTES + 1;
-    assert!(
-        RepairPlan::new(
-            std::slice::from_ref(&kept),
-            manifest(vec![kept.clone(), changed])
-        )
-        .unwrap()
-        .is_none()
-    );
+    changed.bytes = 128 * 1024 * 1024;
+    let large = RepairPlan::new(
+        std::slice::from_ref(&kept),
+        manifest(vec![kept.clone(), changed]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(large.days(), vec![2]);
+    assert_eq!(large.read_bytes, 128 * 1024 * 1024);
     assert!(
         RepairPlan::new(
             std::slice::from_ref(&kept),
@@ -117,7 +117,7 @@ fn repair_moves_executions_and_preserves_pinned_reads_and_unchanged_blocks() {
     // current rows have been written to the uncommitted transaction.
     assert!(
         writer
-            .repair_snapshot(&mut prepared, &[4], "broken")
+            .repair_snapshot(&mut prepared, &[4], "broken", &|| Ok(()))
             .is_err()
     );
     assert_eq!(writer.resume_cursor().unwrap(), "before");
@@ -133,7 +133,7 @@ fn repair_moves_executions_and_preserves_pinned_reads_and_unchanged_blocks() {
     );
 
     writer
-        .repair_snapshot(&mut prepared, &wrong_plan.remove_days, "after")
+        .repair_snapshot(&mut prepared, &wrong_plan.remove_days, "after", &|| Ok(()))
         .unwrap();
     assert_eq!(writer.cursor().unwrap(), "after");
     assert_eq!(previous.history.execution_blocks(|| Ok(())).unwrap(), local);
@@ -174,7 +174,7 @@ fn repair_moves_executions_and_preserves_pinned_reads_and_unchanged_blocks() {
     );
 }
 #[tokio::test]
-async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
+async fn repair_resumes_watch_during_verification_and_applies_the_live_tail() {
     use prost::Message;
     use std::{sync::Arc, time::Duration};
     use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
@@ -184,6 +184,7 @@ async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
     type Stream<T> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
     struct Peer {
         requested: Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
+        resumed: tokio::sync::Notify,
     }
     #[tonic::async_trait]
     impl w::market_read_server::MarketRead for Peer {
@@ -205,6 +206,10 @@ async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
             request: Request<w::SnapshotToken>,
         ) -> Result<Response<w::ExecutionManifest>, Status> {
             assert_eq!(request.into_inner().token, "session");
+            // The repair needs to survive the disconnect before it can finish verification.
+            tokio::time::timeout(Duration::from_secs(2), self.resumed.notified())
+                .await
+                .unwrap();
             let blocks = [("keep", 1), ("backfill", 2)]
                 .into_iter()
                 .map(|(id, day)| {
@@ -277,13 +282,23 @@ async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
         ) -> Result<Response<Self::WatchStream>, Status> {
             match request.into_inner().after_cursor.as_str() {
                 "old" => Err(Status::failed_precondition("hub restarted")),
-                "restart" => Ok(Response::new(Box::pin(
-                    tokio_stream::once(Ok(w::Batch {
-                        cursor: "live".into(),
+                "restart" => Ok(Response::new(Box::pin(tokio_stream::iter([
+                    Ok(w::Batch {
+                        cursor: "intake-prefix".into(),
                         changes: vec![row("after-snapshot", "3", Some(DAY_MS * 3))],
-                    }))
-                    .chain(tokio_stream::pending()),
-                ))),
+                    }),
+                    Err(Status::unavailable("connection lost during verification")),
+                ])))),
+                "intake-prefix" => {
+                    self.resumed.notify_one();
+                    Ok(Response::new(Box::pin(
+                        tokio_stream::once(Ok(w::Batch {
+                            cursor: "live".into(),
+                            changes: vec![row("after-reconnect", "4", Some(DAY_MS * 4))],
+                        }))
+                        .chain(tokio_stream::pending()),
+                    )))
+                }
                 cursor => panic!("unexpected Watch cursor {cursor}"),
             }
         }
@@ -305,6 +320,7 @@ async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
     let peer = Peer {
         requested: requested.clone(),
+        resumed: tokio::sync::Notify::new(),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub = market_hub_client::HubClient::new(
@@ -341,7 +357,7 @@ async fn expired_watch_downloads_only_changed_days_and_applies_the_live_tail() {
         rows.iter()
             .map(|row| order_entity(row).unwrap().id.as_str())
             .collect::<Vec<_>>(),
-        vec!["keep", "backfill", "after-snapshot"]
+        vec!["keep", "backfill", "after-snapshot", "after-reconnect"]
     );
     stop.cancel();
     task.await.unwrap().unwrap();
@@ -398,7 +414,9 @@ fn history_repair_comparison() {
         .verify(&prepared.store.snapshot().unwrap())
         .unwrap();
     writer
-        .repair_snapshot(&mut prepared, &unchanged.remove_days, "unchanged")
+        .repair_snapshot(&mut prepared, &unchanged.remove_days, "unchanged", &|| {
+            Ok(())
+        })
         .unwrap();
     drop(prepared);
     println!(
@@ -428,7 +446,7 @@ fn history_repair_comparison() {
     let plan = RepairPlan::new(&local, manifest(remote)).unwrap().unwrap();
     plan.verify(&prepared.store.snapshot().unwrap()).unwrap();
     writer
-        .repair_snapshot(&mut prepared, &plan.remove_days, "backfill")
+        .repair_snapshot(&mut prepared, &plan.remove_days, "backfill", &|| Ok(()))
         .unwrap();
     println!(
         "backfill: {} reused, {} fetched, stage/verify/install {:?}",

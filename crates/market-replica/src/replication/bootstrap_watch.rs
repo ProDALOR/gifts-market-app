@@ -1,6 +1,6 @@
 //! Watch intake stays independent of both journal I/O and snapshot construction.
 use super::{StorageJobs, StorageValue, live_deliveries};
-use crate::{SnapshotJournal, limits::*};
+use crate::{SnapshotJournal, limits::*, staging::SnapshotLease};
 use futures_util::{FutureExt, Stream, StreamExt};
 use market_hub_protocol::wire as w;
 use prost::Message;
@@ -16,6 +16,76 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 pub(super) type BoxWatch = Pin<Box<dyn Stream<Item = Result<w::Batch, Status>> + Send>>;
+/// Keep a transient upstream disconnect inside the recovery attempt. The
+/// intake only polls for the next delivery after enqueuing the previous one,
+/// so this cursor always follows the accepted FIFO prefix when reconnecting.
+pub(super) fn resumable_intake(
+    hub: market_hub_client::HubClient,
+    stream: tonic::Streaming<w::Batch>,
+    cursor: String,
+) -> BoxWatch {
+    struct Connection {
+        hub: market_hub_client::HubClient,
+        stream: Option<tonic::Streaming<w::Batch>>,
+        cursor: String,
+        retries: u32,
+    }
+    const RETRIES: u32 = 3;
+    let connection = Connection {
+        hub,
+        stream: Some(stream),
+        cursor,
+        retries: 0,
+    };
+    Box::pin(futures_util::stream::unfold(
+        Some(connection),
+        |connection| async move {
+            let mut state = connection?;
+            loop {
+                let error = if let Some(stream) = &mut state.stream {
+                    match stream.message().await {
+                        Ok(Some(batch)) if !batch.cursor.is_empty() => {
+                            if state.cursor != batch.cursor {
+                                state.cursor.clone_from(&batch.cursor);
+                                state.retries = 0;
+                            }
+                            return Some((Ok(batch), Some(state)));
+                        }
+                        Ok(Some(_)) => Status::data_loss("empty replication checkpoint"),
+                        Ok(None) => Status::unavailable("replication Watch stream closed"),
+                        Err(error) => error,
+                    }
+                } else {
+                    state.retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        250 * u64::from(state.retries),
+                    ))
+                    .await;
+                    match state.hub.watch(state.cursor.clone()).await {
+                        Ok(stream) => {
+                            state.stream = Some(stream);
+                            tracing::info!(attempt = state.retries, "replica Watch intake resumed");
+                            continue;
+                        }
+                        Err(error) => error,
+                    }
+                };
+                if state.retries >= RETRIES
+                    || !matches!(
+                        error.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::ResourceExhausted
+                    )
+                {
+                    return Some((Err(error), None));
+                }
+                state.stream = None;
+            }
+        },
+    ))
+}
+
 struct Queued {
     batch: w::Batch,
     _budget: OwnedSemaphorePermit,
@@ -223,7 +293,7 @@ pub(super) fn replay_tail(
     start: u64,
     end: u64,
     jobs: &StorageJobs,
-    stream: BufferedWatch,
+    stream: impl Stream<Item = Result<w::Batch, Status>> + Send + 'static,
 ) -> BoxWatch {
     struct Tail {
         journal: StorageValue<SnapshotJournal>,
@@ -272,6 +342,113 @@ pub(super) fn replay_tail(
         },
     );
     Box::pin(tail.chain(stream))
+}
+
+/// Continue spooling while live application drains the journal. Once the
+/// consumer reaches the committed end, the only unjournaled work is the
+/// small in-flight group and the normal bounded receive queue.
+pub(super) fn follow_journal(
+    journal: StorageValue<SnapshotJournal>,
+    position: u64,
+    jobs: &StorageJobs,
+    pipe: JournalWatch,
+    lease: StorageValue<SnapshotLease>,
+) -> BoxWatch {
+    struct CatchUp {
+        journal: StorageValue<SnapshotJournal>,
+        position: u64,
+        pending: std::vec::IntoIter<w::Batch>,
+        logged: std::time::Instant,
+        jobs: StorageJobs,
+        pipe: JournalWatch,
+        lease: StorageValue<SnapshotLease>,
+    }
+    enum Source {
+        CatchUp(Box<CatchUp>),
+        Live(BoxWatch),
+        Failed,
+    }
+    let state = Source::CatchUp(Box::new(CatchUp {
+        journal,
+        position,
+        pending: Default::default(),
+        logged: std::time::Instant::now(),
+        jobs: jobs.clone(),
+        pipe,
+        lease,
+    }));
+    Box::pin(futures_util::stream::unfold(state, |state| async move {
+        let result = async {
+            let mut state = match state {
+                Source::Live(mut live) => {
+                    return Ok(live.next().await.map(|item| (item, Source::Live(live))));
+                }
+                Source::CatchUp(state) => state,
+                Source::Failed => return Ok(None),
+            };
+            if let Some(batch) = state.pending.next() {
+                return Ok(Some((Ok(batch), Source::CatchUp(state))));
+            }
+            let stats = state.journal.get().stats()?;
+            let end = stats.deliveries;
+            if state.position < end {
+                if state.logged.elapsed() >= std::time::Duration::from_secs(5) {
+                    tracing::info!(
+                        journaled = end,
+                        replayed = state.position,
+                        backlog = end - state.position,
+                        retained_bytes = stats.bytes.saturating_sub(stats.discarded_bytes),
+                        "replica live catch-up progress"
+                    );
+                    state.logged = std::time::Instant::now();
+                }
+                let at = state.position;
+                let count = (end - at).min(MAX_APPLY_BATCHES as u64) as usize;
+                let journal = state.journal.get().clone();
+                let batches = state
+                    .jobs
+                    .journal(move || {
+                        // Older deliveries are already owned by the live apply
+                        // path. On failure it resumes from the durable replica.
+                        journal.reclaim(at)?;
+                        journal.range(at, count, MAX_APPLY_BYTES)
+                    })
+                    .await?;
+                if batches.is_empty() {
+                    return Err(Status::data_loss("missing snapshot journal tail"));
+                }
+                state.position += batches.len() as u64;
+                state.pending = batches.into_iter();
+                let batch = state.pending.next().expect("nonempty journal chunk");
+                return Ok(Some((Ok(batch), Source::CatchUp(state))));
+            }
+
+            let CatchUp {
+                mut journal,
+                position,
+                jobs,
+                pipe,
+                lease,
+                ..
+            } = *state;
+            let next: BoxWatch = match pipe.handoff().await {
+                Ok(stream) => {
+                    tracing::info!(replayed = position, "replica Watch caught up to journal");
+                    Box::pin(stream)
+                }
+                Err(error) => Box::pin(futures_util::stream::once(async { Err(error) })),
+            };
+            let end = journal.get().stats()?.deliveries;
+            drop(lease);
+            let mut live = replay_tail(journal, position, end, &jobs, next);
+            Ok(live.next().await.map(|item| (item, Source::Live(live))))
+        }
+        .await;
+        match result {
+            Ok(item) => item,
+            Err(error) => Some((Err(phase(error, "watch.replay")), Source::Failed)),
+        }
+    }))
 }
 
 #[cfg(test)]

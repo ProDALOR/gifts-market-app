@@ -590,3 +590,68 @@ async fn large_deliveries_respect_byte_budget_and_cancellation_releases_a_full_q
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up_prefix() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "follow-journal").unwrap();
+    let mut builder = writer.begin_snapshot().unwrap();
+    builder.append(&catalog()).unwrap();
+    let jobs = StorageJobs::new().unwrap();
+    let journal = builder.journal();
+    let (send, receive) = mpsc::channel(16);
+    let input = BufferedWatch::start(tokio_stream::wrappers::ReceiverStream::new(receive), &jobs);
+    let pipe = JournalWatch::start(input, journal.clone(), &jobs);
+    for n in 0..128 {
+        send.send(Ok(frame(n))).await.unwrap();
+    }
+    until(|| journal.stats().unwrap().deliveries == 128).await;
+
+    let mut snapshot = builder.finish_streaming("base").unwrap();
+    let lease = StorageValue::new(snapshot.take_journal_lease(), &jobs);
+    writer.install_snapshot(snapshot).unwrap();
+    let mut stream = follow_journal(
+        StorageValue::new(journal.clone(), &jobs),
+        0,
+        &jobs,
+        pipe,
+        lease,
+    );
+    // Leave the live application idle while another batch arrives. The
+    // old handoff would saturate its 64-delivery in-memory queue.
+    for n in 128..600 {
+        send.send(Ok(frame(n))).await.unwrap();
+    }
+    until(|| journal.stats().unwrap().deliveries == 600).await;
+    for n in 0..600 {
+        assert_eq!(
+            stream.next().await.unwrap().unwrap().cursor,
+            format!("c{n}")
+        );
+    }
+    let stats = journal.stats().unwrap();
+    assert!(stats.discarded >= 256);
+    assert!(stats.discarded_bytes > 0);
+    assert_eq!(stats.deliveries, 600);
+    // The temporary journal is released once caught up even if the source idles.
+    drop(journal);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), stream.next())
+            .await
+            .is_err()
+    );
+    until(|| {
+        std::fs::read_dir(directory.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("building-journal-")
+        })
+    })
+    .await;
+    send.send(Ok(frame(600))).await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().cursor, "c600");
+    drop(stream);
+    jobs.shutdown().await;
+}

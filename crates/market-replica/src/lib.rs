@@ -340,6 +340,9 @@ impl ReplicaWriter {
             self.publish_prepared(availability)?;
             return Ok(cursor);
         }
+        if matches!(self.publication, PublicationState::Uncertain) {
+            self.store.recover_repair()?;
+        }
         let history = self.store.snapshot()?;
         let checkpoint = history.checkpoint()?;
         let previous = self.reader.view()?;
@@ -377,6 +380,7 @@ impl ReplicaWriter {
         snapshot: &mut PreparedSnapshot,
         remove_days: &[i64],
         cursor: &str,
+        check: &impl Fn() -> Result<(), Status>,
     ) -> Result<(), Status> {
         self.validate_snapshot_owner(snapshot)?;
         self.finish_persistence()?;
@@ -384,7 +388,8 @@ impl ReplicaWriter {
         // A failed commit may have changed the durable checkpoint. Resume
         // reconciles it before issuing another Watch request.
         self.publication = PublicationState::Uncertain;
-        self.store.repair_snapshot(&staged, remove_days, cursor)?;
+        self.store
+            .repair_snapshot(&staged, remove_days, cursor, check)?;
         let history = self.store.snapshot()?;
         let checkpoint = history.checkpoint()?;
         self.install_state(

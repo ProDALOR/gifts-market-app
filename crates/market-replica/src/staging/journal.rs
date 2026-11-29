@@ -1,7 +1,7 @@
 //! A temporary database with its own writer/cache; it never contends with snapshot tables.
 use super::*;
 use prost::Message;
-use redb::{Database, Durability, ReadableDatabase, ReadableTableMetadata, TableDefinition};
+use redb::{Database, Durability, ReadableDatabase, TableDefinition};
 const RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("deliveries");
 pub(super) struct JournalStore {
     database: Option<Database>,
@@ -29,21 +29,25 @@ impl JournalStore {
     fn db(&self) -> &Database {
         self.database.as_ref().expect("open journal")
     }
-    pub fn append(&self, batches: &[w::Batch], buffer: &mut Vec<u8>) -> Result<usize, Status> {
+    pub fn append(
+        &self,
+        start: u64,
+        batches: &[w::Batch],
+        buffer: &mut Vec<u8>,
+    ) -> Result<usize, Status> {
         let mut tx = self.db().begin_write().map_err(storage::failure)?;
         tx.set_durability(Durability::None)
             .map_err(storage::failure)?;
         let mut bytes = 0;
         {
             let mut table = tx.open_table(RECORDS).map_err(storage::failure)?;
-            let next = table.len().map_err(storage::failure)?;
             for (offset, batch) in batches.iter().enumerate() {
                 buffer.clear();
                 buffer.reserve(batch.encoded_len());
                 batch.encode(&mut *buffer).map_err(storage::failure)?;
                 bytes += buffer.len();
                 table
-                    .insert(next + offset as u64, buffer.as_slice())
+                    .insert(start + offset as u64, buffer.as_slice())
                     .map_err(storage::failure)?;
             }
         }
@@ -58,6 +62,24 @@ impl JournalStore {
         if fault == 2 {
             return Err(Status::unavailable("injected uncertain journal commit"));
         }
+        Ok(bytes)
+    }
+    pub fn discard(&self, from: u64, until: u64) -> Result<u64, Status> {
+        let mut tx = self.db().begin_write().map_err(storage::failure)?;
+        tx.set_durability(Durability::None)
+            .map_err(storage::failure)?;
+        let mut bytes = 0;
+        {
+            let mut table = tx.open_table(RECORDS).map_err(storage::failure)?;
+            for row in table
+                .extract_from_if(from..until, |_, _| true)
+                .map_err(storage::failure)?
+            {
+                let (_, payload) = row.map_err(storage::failure)?;
+                bytes += payload.value().len() as u64;
+            }
+        }
+        tx.commit().map_err(storage::failure)?;
         Ok(bytes)
     }
     pub fn range(

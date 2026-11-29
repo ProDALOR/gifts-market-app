@@ -99,6 +99,7 @@ impl SnapshotSession {
                     tonic::Code::Unimplemented | tonic::Code::OutOfRange
                 ) =>
             {
+                tracing::info!(code = ?error.code(), message = error.message(), "hub execution manifest unavailable; using full snapshot");
                 Ok(None)
             }
             Err(error) => Err(error),

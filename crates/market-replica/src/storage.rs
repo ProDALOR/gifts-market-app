@@ -177,6 +177,7 @@ impl Store {
         );
         check()?;
         if initialized(&database, source)? {
+            repair::rollback_repair(&database)?;
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis(),
                 "replica storage validated"

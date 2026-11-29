@@ -3,9 +3,6 @@ use market_hub_protocol::{execution_blocks, wire as w};
 use std::collections::BTreeMap;
 use tonic::Status;
 
-const MAX_REPAIR_ROWS: u64 = 50_000;
-const MAX_REPAIR_BYTES: u64 = 64 * 1024 * 1024;
-
 pub(super) struct RepairPlan {
     pub remove_days: Vec<i64>,
     pub incoming: Vec<w::ExecutionBlock>,
@@ -72,7 +69,15 @@ impl RepairPlan {
             rows = rows.saturating_add(deleted.rows);
             bytes = bytes.saturating_add(deleted.bytes);
         }
-        if plan.reused == 0 || rows > MAX_REPAIR_ROWS || bytes > MAX_REPAIR_BYTES {
+        if plan.reused == 0 {
+            tracing::info!(
+                reason = "no_matching_blocks",
+                history_rows_reusable = plan.reused,
+                history_rows_to_fetch = plan.read_rows,
+                history_rows_to_replace = rows,
+                history_bytes_to_replace = bytes,
+                "replica history repair skipped; using full snapshot"
+            );
             return Ok(None);
         }
         plan.remove_days.sort_unstable();

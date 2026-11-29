@@ -11,7 +11,9 @@ use tonic::Status;
 mod bootstrap_watch;
 mod repair;
 mod snapshot;
-use bootstrap_watch::{BoxWatch, BufferedWatch, IntakeStats, JournalWatch, phase, replay_tail};
+use bootstrap_watch::{
+    BoxWatch, BufferedWatch, IntakeStats, JournalWatch, follow_journal, phase, resumable_intake,
+};
 pub(crate) mod storage_jobs;
 use repair::RepairPlan;
 use snapshot::{SnapshotBatch, SnapshotPages, SnapshotStats};
@@ -191,6 +193,9 @@ async fn bootstrap_inner(
             if matches!(writer.publication, crate::PublicationState::Prepared { .. }) {
                 return writer.resume_cursor().map(|cursor| (Some(cursor), true));
             }
+            if matches!(writer.publication, crate::PublicationState::Uncertain) {
+                writer.resume_cursor()?;
+            }
             writer.mark(SyncState::Syncing);
             Ok((None, !writer.cursor()?.is_empty()))
         })
@@ -225,7 +230,10 @@ async fn bootstrap_inner(
         .watch(baseline.clone())
         .await
         .map_err(|e| phase(e, "watch.setup"))?;
-    let mut changes = BufferedWatch::start(changes, jobs);
+    let mut changes = BufferedWatch::start(
+        resumable_intake(hub.clone(), changes, baseline.clone()),
+        jobs,
+    );
     let builder_jobs = jobs.clone();
     let mut builder = changes
         .healthy(replication.mutate(jobs, move |writer| {
@@ -376,22 +384,34 @@ async fn bootstrap_inner(
         let reused = plan.reused;
         let install_cursor = baseline;
         changes.healthy(async { Ok(()) }).await?;
-        // The repair and its checkpoint are one durable transaction. Continue
-        // receiving and journaling while admitted publication finishes.
+        // The private batches can roll back until the final checkpoint commit.
+        // A terminal Watch error cancels the repair between batches.
         *recovery = Recovery::Resume;
         let installing = Instant::now();
-        let snapshot = replication
-            .mutate(jobs, move |writer| {
-                writer.repair_snapshot(snapshot.get(), &plan.remove_days, &install_cursor)?;
-                Ok(snapshot)
-            })
+        let cleanup = jobs.clone();
+        let cancelled = CancellationToken::new();
+        let _guard = cancelled.clone().drop_guard();
+        let lease = changes
+            .healthy(replication.mutate(jobs, move |writer| {
+                writer.repair_snapshot(
+                    snapshot.get(),
+                    &plan.remove_days,
+                    &install_cursor,
+                    &|| {
+                        if cancelled.is_cancelled() {
+                            return Err(Status::cancelled("replica history repair cancelled"));
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok(StorageValue::new(
+                    snapshot.get().take_journal_lease(),
+                    &cleanup,
+                ))
+            }))
             .await?;
         let installed = installing.elapsed();
-        let changes = changes.handoff().await?;
         progress.observe_watch(journal.get(), &changes.stats)?;
-        // Handoff has drained the only journal writer. Dropping the staged
-        // snapshot closes admission before live replay starts.
-        drop(snapshot);
         tracing::info!(
             history_rows_reused = reused,
             history_rows_fetched = progress.snapshot.executions,
@@ -401,13 +421,7 @@ async fn bootstrap_inner(
             elapsed_ms = progress.started.elapsed().as_millis(),
             "replica snapshot repaired"
         );
-        return Ok(replay_tail(
-            journal,
-            0,
-            progress.journal_stats.deliveries,
-            jobs,
-            changes,
-        ));
+        return Ok(follow_journal(journal, 0, jobs, changes, lease));
     }
     progress.phase = "snapshot.replay";
     let mut position = 0;
@@ -451,24 +465,22 @@ async fn bootstrap_inner(
         .await?;
     progress.build = snapshot.get().timings;
     let finalized = finalizing.elapsed();
-    let mut changes = changes.handoff().await?;
-    progress.observe_watch(journal.get(), &changes.stats)?;
-
     progress.phase = "snapshot.publish";
     let publishing = Instant::now();
     changes.healthy(async { Ok(()) }).await?;
-    // Finish an admitted publication even if Watch fails concurrently. The
-    // returned stream reports that failure after this valid checkpoint, so a
-    // successful replacement is resumed instead of rebuilt unnecessarily.
-    progress.journal_stats = replication
+    // Finish admitted publication while Watch continues to journal. Its
+    // saved checkpoint can resume even if the stream fails concurrently.
+    let cleanup = jobs.clone();
+    let lease = replication
         .mutate(jobs, move |writer| {
-            let stats = snapshot.get().seal_journal()?;
+            let lease = StorageValue::new(snapshot.get().take_journal_lease(), &cleanup);
             writer.install_snapshot(snapshot.take())?;
-            Ok(stats)
+            Ok(lease)
         })
         .await
         .map_err(|e| phase(e, "snapshot.publish"))?;
     *recovery = Recovery::Resume;
+    progress.observe_watch(journal.get(), &changes.stats)?;
     let queued = progress.journal_stats.deliveries;
     tracing::info!(
         pages = progress.pages,
@@ -504,7 +516,7 @@ async fn bootstrap_inner(
         elapsed_ms = progress.started.elapsed().as_millis(),
         "replica snapshot bootstrap completed"
     );
-    Ok(replay_tail(journal, position, queued, jobs, changes))
+    Ok(follow_journal(journal, position, jobs, changes, lease))
 }
 async fn snapshot_first(source: &mut market_hub_client::Snapshot) -> Result<w::Page, Status> {
     source
@@ -518,14 +530,22 @@ async fn plan_repair(
     jobs: &StorageJobs,
     session: &market_hub_client::SnapshotSession,
 ) -> Result<Option<RepairPlan>, Status> {
+    let hub_started = Instant::now();
     let Some(remote) = session.execution_blocks().await? else {
         return Ok(None);
     };
+    let hub_elapsed = hub_started.elapsed();
     if remote.version != market_hub_protocol::execution_blocks::VERSION {
+        tracing::info!(
+            hub_version = remote.version,
+            supported_version = market_hub_protocol::execution_blocks::VERSION,
+            "unsupported execution manifest version; using full snapshot"
+        );
         return Ok(None);
     }
     let cancelled = CancellationToken::new();
     let _guard = cancelled.clone().drop_guard();
+    let local_started = Instant::now();
     let local = replication
         .mutate(jobs, move |writer| {
             writer.store.snapshot()?.execution_blocks(|| {
@@ -537,8 +557,23 @@ async fn plan_repair(
         })
         .await;
     match local {
-        Ok(local) => RepairPlan::new(&local, remote),
-        Err(error) if error.code() == tonic::Code::OutOfRange => Ok(None),
+        Ok(local) => {
+            tracing::info!(
+                hub_days = remote.blocks.len(),
+                local_days = local.len(),
+                hub_manifest_ms = hub_elapsed.as_millis(),
+                local_manifest_ms = local_started.elapsed().as_millis(),
+                "replica execution manifests read"
+            );
+            RepairPlan::new(&local, remote)
+        }
+        Err(error) if error.code() == tonic::Code::OutOfRange => {
+            tracing::info!(
+                message = error.message(),
+                "local execution manifest unavailable; using full snapshot"
+            );
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }

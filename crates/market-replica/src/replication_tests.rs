@@ -719,8 +719,8 @@ async fn prefetch_cancellation_and_watch_failure_release_staging_before_recovery
                     if failed.await.is_err() {
                         std::future::pending::<()>().await;
                     }
-                    Err(Status::unavailable(
-                        "test Watch disconnected during prefetch",
+                    Err(Status::failed_precondition(
+                        "test Watch cursor expired during prefetch",
                     ))
                 })),
             )))

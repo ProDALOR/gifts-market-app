@@ -49,7 +49,7 @@ pub struct PreparedSnapshot {
     pub(crate) target: PathBuf,
     pub(crate) source: String,
     pub(crate) owner: Arc<()>,
-    _lease: SnapshotLease,
+    lease: Option<SnapshotLease>,
 }
 /// A temporary journal; writes seal at handoff and reads drain the remaining live tail.
 #[derive(Clone)]
@@ -69,8 +69,10 @@ pub(crate) struct JournalStats {
     pub changes: u64,
     pub bytes: u64,
     pub write_time: Duration,
+    pub discarded: u64,
+    pub discarded_bytes: u64,
 }
-struct SnapshotLease {
+pub(crate) struct SnapshotLease {
     journal: SnapshotJournal,
     _token: Arc<()>,
 }
@@ -228,7 +230,7 @@ impl SnapshotBuilder {
             target: self.target,
             source: self.source,
             owner: self.owner,
-            _lease: self.lease,
+            lease: Some(self.lease),
         })
     }
 }
@@ -236,9 +238,14 @@ fn failed_builder() -> Status {
     Status::failed_precondition("snapshot builder must be discarded after a failed batch")
 }
 impl PreparedSnapshot {
+    pub(crate) fn take_journal_lease(&mut self) -> SnapshotLease {
+        self.lease.take().expect("snapshot journal lease")
+    }
+    #[cfg(test)]
     pub(crate) fn seal_journal(&self) -> Result<JournalStats, Status> {
-        self._lease.journal.close()?;
-        self._lease.journal.stats()
+        let lease = self.lease.as_ref().expect("snapshot journal lease");
+        lease.journal.close()?;
+        lease.journal.stats()
     }
 }
 impl SnapshotJournal {
@@ -278,8 +285,9 @@ impl SnapshotJournal {
             .ok_or_else(|| Status::failed_precondition("snapshot journal is closed"))?;
         if !batches.is_empty() {
             use prost::Message;
-            let mut remaining =
-                crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES.saturating_sub(self.stats()?.bytes);
+            let stats = self.stats()?;
+            let mut remaining = crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES
+                .saturating_sub(stats.bytes.saturating_sub(stats.discarded_bytes));
             for batch in batches {
                 let size = batch.encoded_len() as u64;
                 if size > remaining {
@@ -290,10 +298,14 @@ impl SnapshotJournal {
                 remaining -= size;
             }
             let started = Instant::now();
-            let bytes = self.0.store.append(batches, &mut buffer).inspect_err(|_| {
-                self.0.failed.store(true, Ordering::Release);
-                self.0.open.store(false, Ordering::Release);
-            })?;
+            let bytes = self
+                .0
+                .store
+                .append(stats.deliveries, batches, &mut buffer)
+                .inspect_err(|_| {
+                    self.0.failed.store(true, Ordering::Release);
+                    self.0.open.store(false, Ordering::Release);
+                })?;
             let mut stats = self.0.stats.lock().map_err(storage::failure)?;
             stats.write_time += started.elapsed();
             stats.transactions += 1;
@@ -304,6 +316,23 @@ impl SnapshotJournal {
                 .sum::<u64>();
             stats.bytes += bytes as u64;
         }
+        Ok(())
+    }
+    /// Forget an already transferred prefix. The remaining positions stay
+    /// absolute so writes and reads can run independently.
+    pub(crate) fn reclaim(&self, position: u64) -> Result<(), Status> {
+        const STEP: u64 = 256;
+        let _writes = self.0.writes.lock().map_err(storage::failure)?;
+        let stats = self.stats()?;
+        let from = stats.discarded;
+        if position.saturating_sub(from) < STEP {
+            return Ok(());
+        }
+        let until = from + STEP;
+        let bytes = self.0.store.discard(from, until)?;
+        let mut stats = self.0.stats.lock().map_err(storage::failure)?;
+        stats.discarded = until;
+        stats.discarded_bytes += bytes;
         Ok(())
     }
     pub(crate) fn stats(&self) -> Result<JournalStats, Status> {
