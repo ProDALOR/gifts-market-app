@@ -72,6 +72,8 @@ The activity budget counts order transitions and collection changes. Timestamp-o
 
 For large update bursts, delayed snapshots charge retained versions across sample boundaries. The comparison runs outside the read and retention locks and skips shared subtrees. The count, age and byte limits still apply, and delayed valuations use observations at or before their cutoff.
 
+The valuation registry sets the protected delay to the longest registered observation delay, currently 60 seconds. If ordinary eviction would remove the last eligible capture, the history worker drops intermediate captures and estimates retention directly between the remaining roots. It keeps an ageing successor when it fits, so the reference can rotate before it expires. The same estimated 1 GiB budget and five-minute expiry apply. Cold starts and dataset replacements establish a fresh history. An individual old root that exceeds the budget is eligible for eviction.
+
 ## Local replay benchmark
 
 Run without a hub or credentials:

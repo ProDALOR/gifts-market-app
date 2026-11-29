@@ -295,6 +295,10 @@ async fn idle_and_disconnected_history_expires_without_recording_stale_observati
             retention: Duration::MAX,
             ..Default::default()
         },
+        SnapshotHistoryConfig {
+            protected_delay: Some(Duration::from_secs(301)),
+            ..Default::default()
+        },
     ] {
         assert!(reader.snapshot_history(invalid).is_err());
     }
@@ -448,6 +452,219 @@ async fn repeated_refreshes_keep_a_minute_of_sampled_versions_within_budget() {
             assert!(old.observed_at.elapsed() >= Duration::from_secs(60));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_delay_survives_sustained_churn_and_rotates_before_expiry() {
+    for protected in [false, true] {
+        let (_dir, mut writer) = replica();
+        let reader = writer.reader();
+        // This budget fits a few sampled roots, far below the normal dozen
+        // five-second captures needed to cover a minute at this write rate.
+        let max_bytes = 300 * 1024;
+        let delay = Duration::from_secs(60);
+        let task = reader
+            .snapshot_history(SnapshotHistoryConfig {
+                max_bytes,
+                protected_delay: protected.then_some(delay),
+                ..Default::default()
+            })
+            .unwrap();
+        let start = Instant::now();
+        task.capture().unwrap();
+        let policy = SnapshotPolicy::Delayed { seconds: 60 };
+        let mut latest_selected = None;
+        for tick in 1..=90 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let price_at_tick = (10 + tick).to_string();
+            let changes = std::iter::once("one".into())
+                .chain((1..32).map(|id| format!("order-{id}")))
+                .map(|id| {
+                    upsert(entity(w::entity::Entity::Order(order(
+                        &id,
+                        &price_at_tick,
+                        None,
+                    ))))
+                })
+                .collect();
+            writer
+                .apply(w::Batch {
+                    cursor: format!("tick-{tick}"),
+                    changes,
+                })
+                .unwrap();
+            task.capture().unwrap();
+            let bytes = reader.0.history.retained.lock().unwrap().bytes;
+            assert!(bytes <= max_bytes, "tick {tick}: {bytes} bytes");
+            if tick < 12 {
+                assert!(matches!(
+                    reader.snapshot_for(policy),
+                    Err(SnapshotError::WarmingUp)
+                ));
+            } else if protected {
+                let old = reader.snapshot_for(policy).unwrap_or_else(|error| {
+                    panic!("lost the delayed reference at tick {tick}: {error}")
+                });
+                assert!(old.observed_at.elapsed() >= delay);
+                let source_tick = old.observed_at.duration_since(start).as_secs() / 5;
+                assert_eq!(price(&old.reader), (10 + source_tick).to_string());
+                assert!(latest_selected.is_none_or(|previous| old.observed_at >= previous));
+                latest_selected = Some(old.observed_at);
+            } else {
+                assert!(matches!(
+                    reader.snapshot_for(policy),
+                    Err(SnapshotError::Evicted)
+                ));
+            }
+        }
+        if protected {
+            assert!(latest_selected.unwrap() > start + Duration::from_secs(300));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_delay_cannot_use_an_expired_or_over_budget_reference() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let delay = Duration::from_secs(60);
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
+    let max_bytes = 64 * 1024;
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes,
+            protected_delay: Some(delay),
+            ..Default::default()
+        })
+        .unwrap();
+    let set_name = |writer: &mut ReplicaWriter, letter: char| {
+        writer
+            .apply(w::Batch {
+                cursor: letter.to_string(),
+                changes: vec![upsert(entity(w::entity::Entity::Venue(w::Venue {
+                    id: "large".into(),
+                    name: letter.to_string().repeat(128 * 1024),
+                })))],
+            })
+            .unwrap();
+    };
+    set_name(&mut writer, 'a');
+    task.capture().unwrap();
+    tokio::time::advance(delay).await;
+    assert!(reader.snapshot_for(policy).is_ok());
+    set_name(&mut writer, 'b');
+    task.capture().unwrap();
+    assert!(reader.0.history.retained.lock().unwrap().bytes <= max_bytes);
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::Evicted)
+    ));
+    tokio::time::advance(delay).await;
+    assert!(reader.snapshot_for(policy).is_ok());
+    writer.mark(SyncState::Stale);
+    tokio::time::advance(Duration::from_secs(301)).await;
+    task.capture().unwrap();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::Evicted)
+    ));
+    assert!(reader.0.history.retained.lock().unwrap().entries.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_delay_keeps_an_older_reference_when_a_burst_reverses() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes: 64 * 1024,
+            protected_delay: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    let before = reader.snapshot_identity().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    writer
+        .apply(w::Batch {
+            cursor: "burst".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Venue(w::Venue {
+                id: "large".into(),
+                name: "x".repeat(128 * 1024),
+            })))],
+        })
+        .unwrap();
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    writer
+        .apply(w::Batch {
+            cursor: "burst-reversed".into(),
+            changes: vec![w::Change {
+                change: Some(w::change::Change::Remove(w::Removal {
+                    key: Some(w::Key {
+                        kind: crate::types::EntityKind::Venue as i32,
+                        id: "large".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }],
+        })
+        .unwrap();
+    task.capture().unwrap();
+    let delayed = reader
+        .snapshot_for(SnapshotPolicy::Delayed { seconds: 60 })
+        .unwrap();
+    assert_eq!(delayed.reader.snapshot_identity().unwrap(), before);
+    assert!(reader.0.history.retained.lock().unwrap().bytes <= 64 * 1024);
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_delay_respects_count_limit_and_dataset_replacement() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let delay = Duration::from_secs(60);
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_snapshots: 2,
+            protected_delay: Some(delay),
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    for tick in 1..=80 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        task.capture().unwrap();
+        assert!(reader.0.history.retained.lock().unwrap().entries.len() <= 2);
+        if tick >= 12 {
+            assert!(reader.snapshot_for(policy).unwrap().observed_at.elapsed() >= delay);
+        }
+    }
+    let previous = reader.snapshot_for(policy).unwrap();
+    let replacement = writer
+        .begin_snapshot()
+        .unwrap()
+        .finish("new-dataset")
+        .unwrap();
+    writer.install_snapshot(replacement).unwrap();
+    task.capture().unwrap();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::WarmingUp)
+    ));
+    assert_eq!(price(&previous.reader), "10");
+    tokio::time::advance(delay).await;
+    assert!(
+        !previous.reader.snapshot_identity().unwrap().same_dataset(
+            reader
+                .snapshot_for(policy)
+                .unwrap()
+                .reader
+                .snapshot_identity()
+                .unwrap()
+        )
+    );
 }
 
 #[tokio::test(start_paused = true)]

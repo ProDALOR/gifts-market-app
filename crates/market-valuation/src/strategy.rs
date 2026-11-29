@@ -104,14 +104,16 @@ pub fn strategy(id: &str) -> Option<&'static StrategyMetadata> {
 }
 /// No capture worker or retained views are needed when every strategy reads live data.
 pub fn required_snapshot_history() -> Option<market_replica::SnapshotHistoryConfig> {
-    strategies()
-        .any(|strategy| {
-            matches!(
-                strategy.snapshot,
-                market_replica::SnapshotPolicy::Delayed { .. }
-            )
+    let delay = strategies()
+        .filter_map(|strategy| match strategy.snapshot {
+            market_replica::SnapshotPolicy::Delayed { seconds } => Some(seconds),
+            market_replica::SnapshotPolicy::Live => None,
         })
-        .then(Default::default)
+        .max()?;
+    Some(market_replica::SnapshotHistoryConfig {
+        protected_delay: (delay != 0).then(|| std::time::Duration::from_secs(delay.into())),
+        ..Default::default()
+    })
 }
 /// Discover compatible strategies without choosing an implicit service default.
 /// Execution strategies are included only when the caller supplies a period.

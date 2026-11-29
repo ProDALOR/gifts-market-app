@@ -143,6 +143,9 @@ impl ReplicaView {
         if allocated <= SMALL_DELTA_BYTES {
             return allocated as usize;
         }
+        self.retained_root_bytes(next, budget)
+    }
+    fn retained_root_bytes(&self, next: &Self, budget: usize) -> usize {
         // Under churn, compare sampled roots. Ordered-map diffs skip shared subtrees;
         // only versions retained across captures count against the history budget.
         let state = self.state.retained_bytes(&next.state, budget);
@@ -164,6 +167,8 @@ pub struct SnapshotHistoryConfig {
     pub max_snapshots: usize,
     /// Estimated additional retention from mutations/index copies, excluding shared live data.
     pub max_bytes: usize,
+    /// Preserve a reference for this delay by dropping intermediate captures under pressure.
+    pub protected_delay: Option<Duration>,
 }
 impl Default for SnapshotHistoryConfig {
     fn default() -> Self {
@@ -172,6 +177,7 @@ impl Default for SnapshotHistoryConfig {
             retention: Duration::from_secs(300),
             max_snapshots: 64,
             max_bytes: 1024 * 1024 * 1024,
+            protected_delay: None,
         }
     }
 }
@@ -181,6 +187,9 @@ impl SnapshotHistoryConfig {
             || self.retention < self.interval
             || self.max_snapshots == 0
             || self.max_bytes == 0
+            || self
+                .protected_delay
+                .is_some_and(|delay| delay.is_zero() || delay > self.retention)
             || Instant::now().checked_add(self.retention).is_none()
         {
             return Err(Status::invalid_argument("invalid snapshot history limits"));
@@ -188,6 +197,7 @@ impl SnapshotHistoryConfig {
         Ok(())
     }
 }
+#[derive(Clone)]
 struct Entry {
     at: Instant,
     expires: Instant,
@@ -195,7 +205,7 @@ struct Entry {
     view: Arc<ReplicaView>,
     watermark: u128,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Retention {
     entries: VecDeque<Entry>,
     bytes: usize,
@@ -204,29 +214,126 @@ struct Retention {
     dataset: Option<SnapshotIdentity>,
 }
 impl Retention {
-    fn trim(&mut self, config: SnapshotHistoryConfig, watermark: u128) -> Vec<Entry> {
-        let now = Instant::now();
-        let mut retired = Vec::new();
-        loop {
-            self.bytes = self.entries.front().map_or(0, |first| {
-                usize::try_from(watermark.saturating_sub(first.watermark))
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(self.entries.len().saturating_mul(FRAME_BYTES))
-            });
-            if !(self.entries.len() > config.max_snapshots
-                || self.bytes > config.max_bytes
-                || self
-                    .entries
-                    .front()
-                    .is_some_and(|entry| now > entry.expires))
-            {
-                break;
-            }
-            let old = self.entries.pop_front().expect("nonempty retained history");
-            retired.push(old);
+    fn trim(
+        &mut self,
+        config: SnapshotHistoryConfig,
+        view: &ReplicaView,
+        at: Instant,
+        watermark: u128,
+        captured: bool,
+    ) {
+        let len = self.entries.len();
+        let mut bytes = 0;
+        let remove = self
+            .entries
+            .iter()
+            .enumerate()
+            .position(|(index, entry)| {
+                bytes = accounted_bytes(watermark.saturating_sub(entry.watermark), len - index);
+                len - index <= config.max_snapshots && bytes <= config.max_bytes
+            })
+            .unwrap_or(len);
+        if remove == 0 {
+            self.bytes = bytes;
+            return;
         }
-        retired
+        if let Some(cutoff) = config
+            .protected_delay
+            .and_then(|delay| at.checked_sub(delay))
+        {
+            // Keep a warming seed when every capture is still younger than the cutoff.
+            let anchor = self
+                .entries
+                .iter()
+                .rposition(|entry| entry.at <= cutoff)
+                .unwrap_or(0);
+            // Prefer the freshest eligible root. A previous root can share
+            // more with the live view after a large change reverses.
+            if anchor < remove
+                && (self.compact(config, anchor, view, captured)
+                    || (anchor > 0 && self.compact(config, 0, view, captured)))
+            {
+                return;
+            }
+        }
+        self.entries.drain(..remove);
+        self.bytes = if remove == len { 0 } else { bytes };
     }
+
+    fn compact(
+        &mut self,
+        config: SnapshotHistoryConfig,
+        anchor: usize,
+        view: &ReplicaView,
+        captured: bool,
+    ) -> bool {
+        let mut first = self.entries[anchor].clone();
+        let latest = self.entries.len() - 1;
+        let successor = anchor + 1;
+        let pair = self
+            .entries
+            .get(successor)
+            .filter(|_| config.max_snapshots >= 2)
+            .and_then(|second| {
+                let between = second.watermark - first.watermark;
+                // Small transitions used a conservative allocation estimate.
+                // Rebase it before rejecting the successor under pressure.
+                let between = if between <= SMALL_DELTA_BYTES {
+                    first
+                        .view
+                        .retained_root_bytes(&second.view, config.max_bytes)
+                        as u128
+                } else {
+                    between
+                };
+                let remaining = config.max_bytes.checked_sub(accounted_bytes(between, 2))?;
+                let tail = if successor == latest && captured {
+                    0
+                } else {
+                    second.view.retained_root_bytes(view, remaining) as u128
+                };
+                (tail <= remaining as u128).then_some((second, between, between + tail))
+            });
+        let (second, delta) = match pair {
+            Some((second, between, delta)) => {
+                let mut second = second.clone();
+                second.watermark = between;
+                (Some(second), delta)
+            }
+            None => {
+                let delta = first.view.retained_root_bytes(view, config.max_bytes) as u128;
+                if accounted_bytes(delta, 1) > config.max_bytes {
+                    return false;
+                }
+                (None, delta)
+            }
+        };
+        first.watermark = 0;
+        let mut entries = VecDeque::from([first]);
+        let kept_latest = if let Some(second) = second {
+            entries.push_back(second);
+            successor == latest
+        } else {
+            anchor == latest
+        };
+        if captured
+            && !kept_latest
+            && entries.len() < config.max_snapshots
+            && accounted_bytes(delta, entries.len() + 1) <= config.max_bytes
+        {
+            let mut current = self.entries[latest].clone();
+            current.watermark = delta;
+            entries.push_back(current);
+        }
+        self.bytes = accounted_bytes(delta, entries.len());
+        self.entries = entries;
+        true
+    }
+}
+fn accounted_bytes(delta: u128, entries: usize) -> usize {
+    usize::try_from(delta)
+        .unwrap_or(usize::MAX)
+        .saturating_add(entries.saturating_mul(FRAME_BYTES))
 }
 #[derive(Default)]
 pub(crate) struct History {
@@ -351,37 +458,24 @@ impl SnapshotHistoryTask {
                 published.active.is_none() && self.reader.status().state == crate::SyncState::Live;
             (view.clone(), Instant::now(), crate::now(), live)
         };
-        let previous = self
-            .reader
-            .0
-            .history
-            .retained
-            .lock()
-            .map_err(crate::storage::failure)?
-            .entries
-            .back()
-            .filter(|entry| entry.view.identity().same_dataset(view.identity()))
-            .map(|entry| (entry.view.clone(), entry.watermark));
-        let watermark = previous.as_ref().map_or(0, |(previous, watermark)| {
-            watermark.saturating_add(previous.retained_bytes(&view, self.config.max_bytes) as u128)
-        });
-        let mut retired = Vec::new();
-        let mut retained = self
-            .reader
-            .0
-            .history
-            .retained
-            .lock()
-            .map_err(crate::storage::failure)?;
+        // One capture worker owns updates. Readers can keep using the old
+        // window while this worker prunes it or compares older roots.
+        let history = &self.reader.0.history.retained;
+        let mut retained = history.lock().map_err(crate::storage::failure)?.clone();
         if retained
             .dataset
             .is_some_and(|dataset| !dataset.same_dataset(view.identity()))
         {
-            retired.extend(retained.entries.drain(..));
-            retained.bytes = 0;
+            retained.entries.clear();
             retained.epoch_started = None;
         }
         retained.dataset = Some(view.identity());
+        retained.entries.retain(|entry| at <= entry.expires);
+        let watermark = retained.entries.back().map_or(0, |previous| {
+            previous
+                .watermark
+                .saturating_add(previous.view.retained_bytes(&view, self.config.max_bytes) as u128)
+        });
         if live {
             let entry = Entry {
                 at,
@@ -390,12 +484,12 @@ impl SnapshotHistoryTask {
                     .ok_or_else(|| Status::invalid_argument("snapshot retention is too large"))?,
                 observed_at_ms,
                 watermark,
-                view,
+                view: view.clone(),
             };
             retained.epoch_started.get_or_insert(at);
             retained.entries.push_back(entry);
         }
-        retired.extend(retained.trim(self.config, watermark));
+        retained.trim(self.config, &view, at, watermark, live);
         tracing::debug!(
             snapshots = retained.entries.len(),
             accounted_bytes = retained.bytes,
@@ -403,10 +497,12 @@ impl SnapshotHistoryTask {
                 .entries
                 .front()
                 .map(|entry| entry.at.elapsed().as_millis()),
-            retired = retired.len(),
             "replica observation history captured"
         );
-        drop(retained);
+        let retired = {
+            let mut current = history.lock().map_err(crate::storage::failure)?;
+            std::mem::replace(&mut *current, retained)
+        };
         // Potentially expensive root/transaction destruction stays outside the locks.
         drop(retired);
         Ok(())
