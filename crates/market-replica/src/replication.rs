@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 mod bootstrap_watch;
+mod repair;
 mod snapshot;
 use bootstrap_watch::{BoxWatch, BufferedWatch, IntakeStats, JournalWatch, phase, replay_tail};
 pub(crate) mod storage_jobs;
+use repair::RepairPlan;
 use snapshot::{SnapshotBatch, SnapshotPages, SnapshotStats};
 use storage_jobs::{StorageJobs, StorageValue};
 
@@ -184,13 +186,13 @@ async fn bootstrap_inner(
     recovery: &mut Recovery,
     progress: &mut BootstrapProgress,
 ) -> Result<BoxWatch, Status> {
-    let prepared = replication
+    let (prepared, saved) = replication
         .mutate(jobs, |writer| {
             if matches!(writer.publication, crate::PublicationState::Prepared { .. }) {
-                return writer.resume_cursor().map(Some);
+                return writer.resume_cursor().map(|cursor| (Some(cursor), true));
             }
             writer.mark(SyncState::Syncing);
-            Ok(None)
+            Ok((None, !writer.cursor()?.is_empty()))
         })
         .await?;
     if let Some(cursor) = prepared {
@@ -205,19 +207,17 @@ async fn bootstrap_inner(
     }
     tracing::info!("replica snapshot bootstrap started");
     let started = Instant::now();
-    let mut source = hub
-        .snapshot()
+    let session = hub
+        .open_snapshot_session()
         .await
         .map_err(|e| phase(e, "snapshot.setup"))?;
-    let transport = source.transport();
-    let first = source
-        .next()
-        .await?
-        .ok_or_else(|| Status::data_loss("missing snapshot page"))?;
-    let download = started.elapsed();
-    tracing::info!(transport, "replica snapshot transport selected");
-    progress.download += download;
-    let baseline = first.cursor.clone();
+    let (baseline, paged) = if let Some(session) = &session {
+        (session.cursor().to_owned(), None)
+    } else {
+        let mut source = hub.paged_snapshot();
+        let first = snapshot_first(&mut source).await?;
+        (first.cursor.clone(), Some((source, first)))
+    };
     if baseline.is_empty() {
         return Err(Status::data_loss("missing snapshot checkpoint"));
     }
@@ -236,12 +236,66 @@ async fn bootstrap_inner(
         .await?;
     let mut journal = StorageValue::new(builder.get().journal(), jobs);
     let mut changes = JournalWatch::start(changes, journal.get().clone(), jobs);
+    progress.phase = "snapshot.manifest";
+    let (source, first, repair) = match session {
+        Some(session) => {
+            let verifying = Instant::now();
+            let repair = if saved {
+                changes
+                    .healthy(plan_repair(replication, jobs, &session))
+                    .await?
+            } else {
+                None
+            };
+            if let Some(repair) = &repair {
+                tracing::info!(
+                    history_rows_reused = repair.reused,
+                    history_rows_to_fetch = repair.read_rows,
+                    history_days_to_fetch = repair.incoming.len(),
+                    manifest_ms = verifying.elapsed().as_millis(),
+                    "replica history repair planned"
+                );
+            }
+            let (source, first) = changes
+                .healthy(async {
+                    let mut source = session.read(repair.as_ref().map(RepairPlan::days)).await?;
+                    let first = snapshot_first(&mut source).await?;
+                    Ok((source, first))
+                })
+                .await?;
+            (source, first, repair)
+        }
+        None => {
+            let (source, first) = paged.expect("paged snapshot");
+            (source, first, None)
+        }
+    };
+    if first.cursor != baseline {
+        return Err(Status::data_loss("snapshot checkpoint changed"));
+    }
+    let download = started.elapsed();
+    tracing::info!(
+        transport = source.transport(),
+        "replica snapshot transport selected"
+    );
+    progress.download += download;
     progress.phase = "snapshot.download";
     let mut pages = SnapshotPages::new(source, baseline.clone());
     let mut next = SnapshotBatch::first(first)?;
+    let mut repair_bytes = 0u64;
     loop {
         let row_count = next.rows as u64;
         let stats = next.stats;
+        if let Some(plan) = &repair {
+            repair_bytes += next.execution_bytes();
+            if progress.snapshot.executions + stats.executions > plan.read_rows
+                || repair_bytes > plan.read_bytes
+            {
+                return Err(Status::data_loss(
+                    "execution repair exceeds declared manifest size",
+                ));
+            }
+        }
         let page_count = next.pages.len() as u64;
         let queued_at = Instant::now();
         let stage = jobs.run(move || {
@@ -309,6 +363,52 @@ async fn bootstrap_inner(
         elapsed_ms = progress.started.elapsed().as_millis(),
         "replica snapshot download completed"
     );
+    if let Some(plan) = repair {
+        progress.phase = "snapshot.repair";
+        let cleanup = jobs.clone();
+        let (mut snapshot, plan) = changes
+            .healthy(jobs.run(move || {
+                let staged = builder.take().prepare()?;
+                plan.verify(&staged.store.snapshot()?)?;
+                Ok((StorageValue::new(staged, &cleanup), plan))
+            }))
+            .await?;
+        let reused = plan.reused;
+        let install_cursor = baseline;
+        changes.healthy(async { Ok(()) }).await?;
+        // The repair and its checkpoint are one durable transaction. Continue
+        // receiving and journaling while admitted publication finishes.
+        *recovery = Recovery::Resume;
+        let installing = Instant::now();
+        let snapshot = replication
+            .mutate(jobs, move |writer| {
+                writer.repair_snapshot(snapshot.get(), &plan.remove_days, &install_cursor)?;
+                Ok(snapshot)
+            })
+            .await?;
+        let installed = installing.elapsed();
+        let changes = changes.handoff().await?;
+        progress.observe_watch(journal.get(), &changes.stats)?;
+        // Handoff has drained the only journal writer. Dropping the staged
+        // snapshot closes admission before live replay starts.
+        drop(snapshot);
+        tracing::info!(
+            history_rows_reused = reused,
+            history_rows_fetched = progress.snapshot.executions,
+            history_bytes_fetched = repair_bytes,
+            repair_install_ms = installed.as_millis(),
+            live_tail_deliveries = progress.journal_stats.deliveries,
+            elapsed_ms = progress.started.elapsed().as_millis(),
+            "replica snapshot repaired"
+        );
+        return Ok(replay_tail(
+            journal,
+            0,
+            progress.journal_stats.deliveries,
+            jobs,
+            changes,
+        ));
+    }
     progress.phase = "snapshot.replay";
     let mut position = 0;
     let mut cursor = baseline;
@@ -406,6 +506,43 @@ async fn bootstrap_inner(
     );
     Ok(replay_tail(journal, position, queued, jobs, changes))
 }
+async fn snapshot_first(source: &mut market_hub_client::Snapshot) -> Result<w::Page, Status> {
+    source
+        .next()
+        .await?
+        .ok_or_else(|| Status::data_loss("missing snapshot page"))
+}
+
+async fn plan_repair(
+    replication: &ReplicationWorker,
+    jobs: &StorageJobs,
+    session: &market_hub_client::SnapshotSession,
+) -> Result<Option<RepairPlan>, Status> {
+    let Some(remote) = session.execution_blocks().await? else {
+        return Ok(None);
+    };
+    if remote.version != market_hub_protocol::execution_blocks::VERSION {
+        return Ok(None);
+    }
+    let cancelled = CancellationToken::new();
+    let _guard = cancelled.clone().drop_guard();
+    let local = replication
+        .mutate(jobs, move |writer| {
+            writer.store.snapshot()?.execution_blocks(|| {
+                if cancelled.is_cancelled() {
+                    return Err(Status::cancelled("execution manifest cancelled"));
+                }
+                Ok(())
+            })
+        })
+        .await;
+    match local {
+        Ok(local) => RepairPlan::new(&local, remote),
+        Err(error) if error.code() == tonic::Code::OutOfRange => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Recovery {
     Bootstrap,

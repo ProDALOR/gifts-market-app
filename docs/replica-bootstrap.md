@@ -1,6 +1,6 @@
 # Replica bootstrap and recovery
 
-On startup, a saved replica can serve reads immediately, while its durable cursor is used to resume Watch. An expired cursor or changed hub generation requires a full replacement snapshot. The old replica remains readable with delayed availability until replacement completes. An interrupted unpublished build is discarded; it is never treated as a durable replica.
+On startup, a saved replica can serve reads immediately, while its durable cursor is used to resume Watch. An expired cursor or changed hub generation starts a pinned snapshot recovery. With a compatible hub and a saved replica, the app can repair execution history by UTC day instead of replacing it. The old replica remains readable with delayed availability until replacement completes. An interrupted unpublished build is discarded; it is never treated as a durable replica.
 
 ## Why a rebuild can take minutes
 
@@ -8,7 +8,7 @@ The snapshot includes catalog, active orders and execution history. Reads reques
 
 Previously, each page download waited for the preceding page's staging transaction, and every journal delivery required a separate replay transaction. Transient errors during page streaming could also discard the whole build. Finalization used two durable transactions.
 
-The warning `cursor expired or hub restarted; restart Read` requires a rebuild. The hub now attaches `market-reset-reason` (`retention` or `restart`); app failure logs also identify Watch reception/journaling, snapshot current/history reads, staging, replay or finalization. Older hubs do not supply the reset reason. Local storage measurements cannot establish the production network or disk bottleneck.
+The warning `cursor expired or hub restarted; restart Read` requires snapshot recovery. The hub now attaches `market-reset-reason` (`retention` or `restart`); app failure logs also identify Watch reception/journaling, snapshot current/history reads, staging, replay or finalization. Older hubs do not supply the reset reason. Local storage measurements cannot establish the production network or disk bottleneck.
 
 ## Bounded changes
 
@@ -19,6 +19,20 @@ The warning `cursor expired or hub restarted; restart Read` requires a rebuild. 
 - Reset reconnect backoff after a completed bootstrap, as well as after successfully applying a live batch.
 
 Staging transactions remain non-durable until finalization. Background live persistence still commits changes and their recoverable checkpoint together; memory visibility precedes that transaction. No protocol, configuration or public API changes are needed.
+
+## Execution block repair
+
+After a rejected Watch cursor, a coordinated export pins current entities and history at one checkpoint. Watch opens at that checkpoint before verification starts, and the existing journal receives subsequent changes. The app compares a versioned manifest of half-open UTC days against its durable history. Each entry contains a SHA-256 digest of chronological protobuf execution rows, their count, and their encoded byte size. The hub includes executions still waiting for background persistence in its pinned history. Verification scans stored payloads without rebuilding indexes or adding hashing to ordinary market writes.
+
+The replica fetches current entities and only the missing or mismatched history days. It verifies the staged history against the requested manifest entries. A local day omitted from the complete manifest is removed. In one durable transaction, the replica reconciles current rows, replaces the changed history days and their indexes, and advances the checkpoint. Matching history blocks and their indexes stay in place. Existing readers keep their pinned views. Subsequent journal deliveries apply through the normal ordered live path. Activity consumers receive a reset because state repair cannot recover events that have already fallen out of upstream replay retention.
+
+Full bootstrap remains available for a new replica, an older hub, an unsupported manifest version, or a repair that cannot reuse a history block. Repairs that would remove and insert more than 50,000 execution rows or 64 MiB of encoded execution data also use full bootstrap. These limits cover execution work. Current entities still use the existing paged export. Deploy the hub first to enable manifest support, then the app. Existing disks need no reset.
+
+To repeat the 120,000-execution comparison locally:
+
+```sh
+cargo test --release --locked -p market-replica history_repair_comparison -- --ignored --nocapture --test-threads=1
+```
 
 ## Live updates
 

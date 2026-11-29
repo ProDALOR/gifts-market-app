@@ -321,6 +321,20 @@ enum SnapshotPart {
 message SnapshotPartRequest {
   string token = 1;
   SnapshotPart part = 2;
+  // Only for HISTORY. Absent requests all history. Present and empty requests none.
+  ExecutionDays execution_days = 3;
+}
+message ExecutionDays { repeated int64 utc_days = 1; }
+message ExecutionBlock {
+  int64 utc_day = 1;
+  uint64 rows = 2;
+  uint64 bytes = 3;
+  bytes digest = 4;
+}
+message ExecutionManifest {
+  string cursor = 1;
+  uint32 version = 2;
+  repeated ExecutionBlock blocks = 3;
 }
 message SnapshotToken { string token = 1; }
 service MarketRead {
@@ -329,6 +343,8 @@ service MarketRead {
   // the final frame, not a token for Read. All frames share the session cursor.
   rpc ReadSnapshotPart(SnapshotPartRequest) returns (stream Page);
   rpc CloseSnapshot(SnapshotToken) returns (Empty);
+  // Complete execution block manifest for the pinned snapshot.
+  rpc ExecutionBlocks(SnapshotToken) returns (ExecutionManifest);
 
   // Includes feed-declared books and books with active orders. Feed removal never deletes orders.
   rpc Books(BooksRequest) returns (BooksPage);

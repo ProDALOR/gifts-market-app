@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tonic::Status;
 
+mod repair;
+
 pub use crate::types::Position;
 type Identity<'a> = (i32, &'a str, &'a str);
 type TimeKey<'a> = (i64, &'a str, &'a str);

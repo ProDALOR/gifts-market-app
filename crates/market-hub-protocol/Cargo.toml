@@ -3,6 +3,7 @@ name = "market-hub-protocol"
 version.workspace = true
 edition.workspace = true
 [dependencies]
+sha2.workspace = true
 prost.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true

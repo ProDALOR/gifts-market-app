@@ -86,6 +86,21 @@ impl SnapshotBatch {
             || self.rows == MAX_SNAPSHOT_ROWS
             || self.bytes == MAX_SNAPSHOT_BYTES
     }
+    pub fn execution_bytes(&self) -> u64 {
+        self.pages
+            .iter()
+            .flat_map(|page| &page.entities)
+            .filter_map(|entity| match entity.entity.as_ref() {
+                Some(w::entity::Entity::Order(order))
+                    if order.mode == w::OrderMode::Executed as i32 =>
+                {
+                    Some(order.encoded_len() as u64)
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
     pub fn into_changes(self) -> Vec<w::Change> {
         let mut changes = Vec::with_capacity(self.rows);
         changes.extend(

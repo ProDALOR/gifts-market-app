@@ -2209,6 +2209,7 @@ dependencies = [
  "prost",
  "prost-build",
  "protoc-bin-vendored",
+ "sha2 0.10.9",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

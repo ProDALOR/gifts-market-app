@@ -102,6 +102,13 @@ impl w::market_read_server::MarketRead for Peer {
             "coordinated snapshots unavailable",
         ))
     }
+    async fn execution_blocks(
+        &self,
+        _: Request<w::SnapshotToken>,
+    ) -> Result<Response<w::ExecutionManifest>, Status> {
+        Err(Status::unimplemented("execution manifest unavailable"))
+    }
+
     async fn close_snapshot(
         &self,
         _: tonic::Request<w::SnapshotToken>,

@@ -204,7 +204,9 @@ impl SnapshotBuilder {
         if cursor.is_empty() {
             return Err(Status::data_loss("missing snapshot checkpoint"));
         }
-        let state = self.state.ok_or_else(failed_builder)?;
+        if self.state.is_none() {
+            return Err(failed_builder());
+        }
         // Serialize closing with admitted journal writes, including tracked storage jobs.
         if seal {
             self.journal.close()?;
@@ -215,6 +217,10 @@ impl SnapshotBuilder {
         self.timings.db_write += finalizing.write;
         self.timings.db_commit += finalizing.commit;
         self.timings.history_indexes += finalizing.history_indexes;
+        self.prepare()
+    }
+    pub(crate) fn prepare(self) -> Result<PreparedSnapshot, Status> {
+        let state = self.state.ok_or_else(failed_builder)?;
         Ok(PreparedSnapshot {
             store: self.store,
             timings: self.timings,

@@ -98,6 +98,13 @@ impl w::market_read_server::MarketRead for Peer {
         };
         Ok(Response::new(tokio_stream::iter(frames)))
     }
+    async fn execution_blocks(
+        &self,
+        _: Request<w::SnapshotToken>,
+    ) -> Result<Response<w::ExecutionManifest>, Status> {
+        Err(Status::unimplemented("execution manifest unavailable"))
+    }
+
     async fn close_snapshot(
         &self,
         request: Request<w::SnapshotToken>,

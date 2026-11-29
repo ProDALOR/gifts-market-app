@@ -314,6 +314,13 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
                 "coordinated snapshots unavailable",
             ))
         }
+        async fn execution_blocks(
+            &self,
+            _: Request<w::SnapshotToken>,
+        ) -> Result<Response<w::ExecutionManifest>, Status> {
+            Err(Status::unimplemented("execution manifest unavailable"))
+        }
+
         async fn close_snapshot(
             &self,
             _: tonic::Request<w::SnapshotToken>,
@@ -643,6 +650,13 @@ async fn prefetch_cancellation_and_watch_failure_release_staging_before_recovery
                 .into_inner();
             Ok(Response::new(Box::pin(first.chain(later))))
         }
+        async fn execution_blocks(
+            &self,
+            _: Request<w::SnapshotToken>,
+        ) -> Result<Response<w::ExecutionManifest>, Status> {
+            Err(Status::unimplemented("execution manifest unavailable"))
+        }
+
         async fn close_snapshot(
             &self,
             _: tonic::Request<w::SnapshotToken>,
@@ -835,6 +849,13 @@ async fn snapshot_paging_spools_changes_before_older_snapshot_rows_and_resumes_s
                 "coordinated snapshots unavailable",
             ))
         }
+        async fn execution_blocks(
+            &self,
+            _: Request<w::SnapshotToken>,
+        ) -> Result<Response<w::ExecutionManifest>, Status> {
+            Err(Status::unimplemented("execution manifest unavailable"))
+        }
+
         async fn close_snapshot(
             &self,
             _: tonic::Request<w::SnapshotToken>,

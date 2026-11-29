@@ -14,6 +14,13 @@ enum Source {
 }
 impl HubClient {
     pub async fn snapshot(&self) -> Result<Snapshot, Status> {
+        match self.open_snapshot_session().await? {
+            Some(session) => session.read(None).await,
+            None => Ok(self.paged_snapshot()),
+        }
+    }
+
+    pub async fn open_snapshot_session(&self) -> Result<Option<SnapshotSession>, Status> {
         // No RPC deadline: the whole stream may take minutes. Bound setup and
         // each awaited frame instead; backpressure during staging is intentional.
         let session = tokio::time::timeout(
@@ -23,21 +30,85 @@ impl HubClient {
         .await
         .map_err(|_| Status::deadline_exceeded("snapshot session setup timed out"))?;
         match session {
-            Ok(session) => return Split::open(self.clone(), session.into_inner()).await,
+            Ok(session) => {
+                return SnapshotSession::new(self.clone(), session.into_inner()).map(Some);
+            }
             Err(error) if error.code() == tonic::Code::Unimplemented => {}
             Err(error) => return Err(error),
         }
+        Ok(None)
+    }
+
+    pub fn paged_snapshot(&self) -> Snapshot {
         tracing::info!("hub coordinated snapshots unavailable; using paged bootstrap");
         let source = Source::Pages {
             hub: Box::new(self.clone()),
             token: Some(String::new()),
         };
-        Ok(Snapshot {
+        Snapshot {
             source,
             failed: None,
-        })
+        }
     }
 }
+
+pub struct SnapshotSession {
+    cursor: String,
+    lease: SessionLease,
+}
+impl SnapshotSession {
+    fn new(hub: HubClient, session: w::SnapshotSession) -> Result<Self, Status> {
+        let lease = SessionLease {
+            hub,
+            token: session.token,
+            active: true,
+        };
+        if session.cursor.is_empty() || lease.token.is_empty() {
+            return Err(Status::data_loss("invalid snapshot session"));
+        }
+        Ok(Self {
+            cursor: session.cursor,
+            lease,
+        })
+    }
+    pub fn cursor(&self) -> &str {
+        &self.cursor
+    }
+    pub async fn execution_blocks(&self) -> Result<Option<w::ExecutionManifest>, Status> {
+        let hub = &self.lease.hub;
+        let manifest = tokio::time::timeout(
+            Duration::from_secs(180),
+            hub.history_rpc()
+                .execution_blocks(hub.request(w::SnapshotToken {
+                    token: self.lease.token.clone(),
+                })),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("execution manifest timed out"))?;
+        match manifest {
+            Ok(manifest) => {
+                let manifest = manifest.into_inner();
+                if manifest.cursor != self.cursor {
+                    return Err(Status::data_loss("execution manifest checkpoint changed"));
+                }
+                Ok(Some(manifest))
+            }
+            Err(error)
+                if matches!(
+                    error.code(),
+                    tonic::Code::Unimplemented | tonic::Code::OutOfRange
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    pub async fn read(self, execution_days: Option<Vec<i64>>) -> Result<Snapshot, Status> {
+        Split::open(self, execution_days).await
+    }
+}
+
 impl Snapshot {
     pub fn transport(&self) -> &'static str {
         match self.source {
@@ -163,22 +234,21 @@ struct Split {
     lease: SessionLease,
 }
 impl Split {
-    async fn open(hub: HubClient, session: w::SnapshotSession) -> Result<Snapshot, Status> {
-        let lease = SessionLease {
-            hub: hub.clone(),
-            token: session.token.clone(),
-            active: true,
-        };
-        if session.cursor.is_empty() || session.token.is_empty() {
-            return Err(Status::data_loss("invalid snapshot session"));
-        }
+    async fn open(
+        session: SnapshotSession,
+        execution_days: Option<Vec<i64>>,
+    ) -> Result<Snapshot, Status> {
+        let SnapshotSession { cursor, lease } = session;
+        let hub = &lease.hub;
         let current = hub.request(w::SnapshotPartRequest {
-            token: session.token.clone(),
+            token: lease.token.clone(),
             part: w::SnapshotPart::Current as i32,
+            execution_days: None,
         });
         let history = hub.request(w::SnapshotPartRequest {
-            token: session.token,
+            token: lease.token.clone(),
             part: w::SnapshotPart::History as i32,
+            execution_days: execution_days.map(|utc_days| w::ExecutionDays { utc_days }),
         });
         let (current, history) = tokio::time::timeout(Duration::from_secs(10), async {
             let mut current_rpc = hub.current_rpc();
@@ -194,7 +264,7 @@ impl Split {
             source: Source::Split(Box::new(Self {
                 current: Part::new(w::SnapshotPart::Current, current.into_inner()),
                 history: Part::new(w::SnapshotPart::History, history.into_inner()),
-                cursor: session.cursor,
+                cursor,
                 lease,
             })),
             failed: None,

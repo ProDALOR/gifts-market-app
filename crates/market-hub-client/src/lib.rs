@@ -8,7 +8,7 @@ use tonic::{
     transport::Channel,
 };
 mod snapshot;
-pub use snapshot::Snapshot;
+pub use snapshot::{Snapshot, SnapshotSession};
 #[derive(Clone)]
 pub struct HubClient {
     auth: MetadataValue<Ascii>,

@@ -372,7 +372,30 @@ impl ReplicaWriter {
         self.staging = Arc::downgrade(&lease);
         Ok(snapshot)
     }
-    pub fn install_snapshot(&mut self, snapshot: PreparedSnapshot) -> Result<(), Status> {
+    fn repair_snapshot(
+        &mut self,
+        snapshot: &mut PreparedSnapshot,
+        remove_days: &[i64],
+        cursor: &str,
+    ) -> Result<(), Status> {
+        self.validate_snapshot_owner(snapshot)?;
+        self.finish_persistence()?;
+        let staged = snapshot.store.snapshot()?;
+        // A failed commit may have changed the durable checkpoint. Resume
+        // reconciles it before issuing another Watch request.
+        self.publication = PublicationState::Uncertain;
+        self.store.repair_snapshot(&staged, remove_days, cursor)?;
+        let history = self.store.snapshot()?;
+        let checkpoint = history.checkpoint()?;
+        self.install_state(
+            history,
+            std::mem::take(&mut snapshot.state),
+            checkpoint,
+            SyncState::Live,
+        )
+    }
+
+    fn validate_snapshot_owner(&self, snapshot: &PreparedSnapshot) -> Result<(), Status> {
         if !Arc::ptr_eq(&snapshot.owner, &self.owner)
             || snapshot.target != self.path
             || snapshot.source != self.source
@@ -381,6 +404,11 @@ impl ReplicaWriter {
                 "snapshot belongs to another replica or source",
             ));
         }
+        Ok(())
+    }
+
+    pub fn install_snapshot(&mut self, snapshot: PreparedSnapshot) -> Result<(), Status> {
+        self.validate_snapshot_owner(&snapshot)?;
         if !matches!(self.publication, PublicationState::Current) {
             self.resume_cursor()?;
         }
