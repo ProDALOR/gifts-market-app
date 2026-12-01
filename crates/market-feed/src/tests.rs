@@ -784,11 +784,35 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
     let deal_query = FeedQuery {
         filters: FeedFilters {
             below_estimate: true,
+            currencies: vec!["XTR".into(), "GRAM".into()],
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut deals = rig.feed.watch(deal_query.clone()).await.unwrap();
+    let equivalent = FeedQuery {
+        filters: FeedFilters {
+            currencies: vec!["GRAM".into(), "XTR".into(), "GRAM".into()],
+            ..deal_query.filters.clone()
+        },
+        ..deal_query.clone()
+    };
+    let (deals, equivalent) = tokio::join!(
+        rig.feed.watch(deal_query.clone()),
+        rig.feed.watch(equivalent)
+    );
+    let mut deals = deals.unwrap();
+    let mut equivalent = equivalent.unwrap();
+    assert!(Arc::ptr_eq(&deals.current, &equivalent.current));
+    let different_limit = rig
+        .feed
+        .watch(FeedQuery {
+            limit: 1,
+            ..deal_query.clone()
+        })
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&deals.current, &different_limit.current));
+    drop(different_limit);
     assert_eq!(deals.current().events.len(), 1);
     assert!(!deals.current().more);
     assert!(matches!(
@@ -807,8 +831,15 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
             .await
             .is_err()
     );
-    assert!(deals.changed().await.unwrap().events.is_empty());
+    let (first, second) = tokio::join!(deals.changed(), equivalent.changed());
+    assert!(first.unwrap().events.is_empty());
+    assert!(second.unwrap().events.is_empty());
+    assert!(Arc::ptr_eq(&deals.current, &equivalent.current));
+
+    let refresh = Arc::downgrade(&deals.deals.as_ref().unwrap().0);
     drop(feed_watch);
     drop(deals);
+    drop(equivalent);
+    assert!(refresh.upgrade().is_none());
     rig.finish().await;
 }

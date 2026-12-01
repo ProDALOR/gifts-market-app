@@ -78,9 +78,15 @@
 .activity-shell .market-heading .feed-status {
   display: flex;
 }
-.activity-tabs {
-  flex: none;
+.activity-tab-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-bottom: 6px;
+}
+.activity-tabs {
+  flex: 1 1 340px;
 }
 .activity-tabs button {
   padding-inline: 4px;
@@ -151,14 +157,21 @@
   margin: 0;
 }
 .activity-row-title {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
   font-size: 14px;
   font-weight: 700;
+}
+.activity-title-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .activity-number {
+  flex: none;
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
@@ -176,6 +189,9 @@
   align-items: center;
   gap: 3px;
   min-width: 0;
+}
+.activity-market .activity-age {
+  margin-inline-start: 3px;
 }
 .activity-market .venue-logo,
 .activity-market svg {
@@ -314,6 +330,8 @@
 @media (min-width: 960px) {
   .activity-shell .market-results {
     align-self: stretch;
+    width: 100%;
+    max-width: 760px;
   }
   .activity-tabs {
     max-width: 420px;
@@ -328,18 +346,38 @@
     height: 48px;
   }
 }
-.activity-deals-filter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.activity-deals-toggle,
+.activity-filter-actions button {
+  padding: 0 12px;
   min-height: 40px;
-  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
   font-size: 13px;
+  font-weight: 650;
 }
-.activity-deals-filter input {
-  accent-color: var(--selection);
+.activity-deals-toggle[aria-pressed="true"],
+.activity-filter-actions button:last-child {
+  border-color: var(--accent-line);
+  background: var(--selection);
+  color: var(--on-selection);
 }
-
+.activity-filter-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.activity-filter-actions button:disabled {
+  opacity: 0.5;
+}
+.activity-custom-events {
+  margin: 2px 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
 .activity-history-link {
   align-self: flex-start;
   color: var(--accent);

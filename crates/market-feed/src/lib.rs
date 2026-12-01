@@ -54,6 +54,7 @@ impl std::error::Error for FeedError {}
 struct Shared {
     reader: ReplicaReader,
     history: Mutex<history::History>,
+    deals: deals::DealWatches,
     changed: watch::Sender<bool>,
     stopped: CancellationToken,
     watches: Arc<Semaphore>,
@@ -91,6 +92,7 @@ impl FeedService {
         let handle = FeedHandle(Arc::new(Shared {
             reader: reader.clone(),
             history: Mutex::new(history::History::new(config)),
+            deals: Default::default(),
             changed: watch::channel(false).0,
             stopped: CancellationToken::new(),
             watches: Arc::new(Semaphore::new(config.max_watches)),
@@ -363,10 +365,16 @@ impl FeedHandle {
             .map_err(|_| FeedError::Capacity)?;
         // Subscribe before the first read so changes during query/enrichment remain observable.
         let changed = self.0.changed.subscribe();
-        let current = self.read(&query, query.after).await?;
+        let (current, deals) = if query.filters.below_estimate {
+            let refresh = self.0.deals.join(&query)?;
+            let (page, next) = refresh.read(self, &query).await?;
+            (page, Some((refresh, next)))
+        } else {
+            (Arc::new(self.read(&query, query.after).await?), None)
+        };
         Ok(FeedWatch {
             handle: self.clone(),
-            next_deals_read: query.filters.below_estimate.then(deals::next_refresh),
+            deals,
             query,
             current,
             changed,
@@ -377,8 +385,8 @@ impl FeedHandle {
 pub struct FeedWatch {
     handle: FeedHandle,
     query: FeedQuery,
-    current: FeedPage,
-    next_deals_read: Option<tokio::time::Instant>,
+    current: Arc<FeedPage>,
+    deals: Option<(Arc<deals::DealRefresh>, tokio::time::Instant)>,
     changed: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -393,15 +401,14 @@ impl FeedWatch {
         }
     }
     pub async fn changed(&mut self) -> Result<&FeedPage, FeedError> {
-        if let Some(mut next) = self.next_deals_read {
+        if let Some((refresh, next)) = &mut self.deals {
             loop {
                 tokio::select! {biased;
                     _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),
-                    _=tokio::time::sleep_until(next)=>{},
+                    _=tokio::time::sleep_until(*next)=>{},
                 }
-                let page = self.handle.read(&self.query, None).await?;
-                next = deals::next_refresh();
-                self.next_deals_read = Some(next);
+                let (page, next_refresh) = refresh.read(&self.handle, &self.query).await?;
+                *next = next_refresh;
                 if page.cursor.epoch != self.current.cursor.epoch
                     || !page.events.iter().map(|e| e.id).eq(self
                         .current
@@ -427,7 +434,7 @@ impl FeedWatch {
                 .await?;
             let emit = page.cursor != self.current.cursor || !page.events.is_empty();
             if emit {
-                self.current = page;
+                self.current = Arc::new(page);
                 return Ok(&self.current);
             }
             tokio::select! {biased;

@@ -1,14 +1,82 @@
 //! Periodic snapshots of eligible asks. The activity stream remains append-only for normal watches.
-use crate::{Activity, FeedError, FeedValuation};
+use crate::{Activity, FeedError, FeedFilters, FeedHandle, FeedPage, FeedQuery, FeedValuation};
 use market_gifts::GiftOrderKind;
 use market_hub_protocol::wire as w;
 use market_replica::ReplicaReader;
 use rust_decimal::Decimal;
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tokio::time::Instant;
 
-pub(crate) fn next_refresh() -> Instant {
-    Instant::now() + Duration::from_secs(10)
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+type WatchKey = (u16, FeedFilters);
+
+#[derive(Default)]
+pub(crate) struct DealWatches(Mutex<HashMap<WatchKey, Weak<DealRefresh>>>);
+
+impl DealWatches {
+    pub(crate) fn join(&self, query: &FeedQuery) -> Result<Arc<DealRefresh>, FeedError> {
+        fn canonical<T: Ord>(values: &mut Vec<T>) {
+            values.sort_unstable();
+            values.dedup();
+        }
+
+        let mut filters = query.filters.clone();
+        canonical(&mut filters.collections);
+        canonical(&mut filters.venues);
+        canonical(&mut filters.currencies);
+        canonical(&mut filters.kinds);
+        canonical(&mut filters.models);
+        canonical(&mut filters.backdrops);
+        canonical(&mut filters.patterns);
+        let key = (query.limit, filters);
+        let mut watches = self.0.lock().map_err(|_| FeedError::Stopped)?;
+        if let Some(refresh) = watches.get(&key).and_then(Weak::upgrade) {
+            return Ok(refresh);
+        }
+        watches.retain(|_, weak| weak.strong_count() > 0);
+        let refresh = Arc::new(DealRefresh::default());
+        watches.insert(key, Arc::downgrade(&refresh));
+        Ok(refresh)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DealRefresh(tokio::sync::Mutex<Option<(Arc<FeedPage>, Instant)>>);
+
+impl DealRefresh {
+    /// The caller owns the work while it holds the lock. Aborting it releases
+    /// the lock without replacing the previous snapshot or advancing its deadline.
+    pub(crate) async fn read(
+        &self,
+        handle: &FeedHandle,
+        query: &FeedQuery,
+    ) -> Result<(Arc<FeedPage>, Instant), FeedError> {
+        let mut snapshot = tokio::select! { biased;
+            _ = handle.0.stopped.cancelled() => return Err(FeedError::Stopped),
+            snapshot = self.0.lock() => snapshot,
+        };
+        if let Some((page, next)) = snapshot.as_ref()
+            && Instant::now() < *next
+            && handle
+                .0
+                .history
+                .lock()
+                .map_err(|_| FeedError::Stopped)?
+                .validate_current(page.cursor)
+                .is_ok()
+        {
+            return Ok((page.clone(), *next));
+        }
+        let page = Arc::new(handle.read(query, None).await?);
+        let next = Instant::now() + REFRESH_INTERVAL;
+        *snapshot = Some((page.clone(), next));
+        Ok((page, next))
+    }
 }
 
 pub(crate) fn below_estimate(event: &Activity) -> bool {

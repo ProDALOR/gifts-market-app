@@ -9,6 +9,7 @@ const noPreviews: readonly string[] = [];
 export function useCatalog(
   selectedId: string,
   previews: readonly string[] = noPreviews,
+  retainedId = "",
 ) {
   const shared = useSharedCatalog();
   const controller = useMemo(() => shared ?? new CatalogController(), [shared]);
@@ -17,11 +18,18 @@ export function useCatalog(
     controller.getSnapshot,
   );
   const resolvedId = resolveSelector(state.types, selectedId)?.id ?? selectedId;
-  useLayoutEffect(
-    () => controller.select(resolvedId),
-    [controller, resolvedId],
+  const retained = retainedId
+    ? (resolveSelector(state.types, retainedId)?.id ?? retainedId)
+    : "";
+  const previewIds = useMemo(
+    () =>
+      retained && retained !== resolvedId ? [retained, ...previews] : previews,
+    [retained, previews, resolvedId],
   );
-  useLayoutEffect(() => controller.previews(previews), [controller, previews]);
+  useLayoutEffect(
+    () => controller.scope(resolvedId, previewIds),
+    [controller, resolvedId, previewIds],
+  );
   useLayoutEffect(() => {
     controller.start();
     return () => (shared ? controller.suspend() : controller.close());
@@ -39,6 +47,7 @@ export function useCatalog(
         };
   return {
     ...view,
+    optionsFor: controller.peekOptions,
     retryOptions: controller.retryOptions,
     retryCatalog: controller.retryCatalog,
   };

@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import type { TelegramContext } from "../telegram";
-import type { TraitKey } from "../market";
+import type { CatalogOption, TraitFilters, TraitKey } from "../market";
 import {
   AppNavigation,
   MarketLink,
@@ -19,7 +19,7 @@ import {
 import { AppHeader } from "../app/header";
 import { LoadingScreen } from "../app/loading-screen";
 import { selectionAt, selectionHref } from "../market-selection";
-import { resolveFilterSelectors } from "../catalog/aliases";
+import { resolveFilterSelectors, resolveSelector } from "../catalog/aliases";
 import { useCatalog } from "../catalog/use-catalog";
 import { CollectionRail } from "../collections/collection-picker";
 import { TraitPickers } from "../collections/trait-pickers";
@@ -39,6 +39,7 @@ import { MAX_ACTIVITY_EVENTS } from "./controller";
 import { useActivity } from "./use-activity";
 import {
   activityLabel,
+  activityKinds,
   activityRows,
   activityTab,
   activityTabs,
@@ -55,6 +56,29 @@ import {
 import type { ActivityChoice } from "./selection";
 const keyOf = (row: ActivityRow) => row.key;
 const SALE_MAX_AGE = 60 * 60 * 1000;
+const emptyOptions: ReadonlyMap<string, CatalogOption> = new Map();
+type FilterDraft = Pick<ActivityChoice, "collection" | "venue" | "traits">;
+const traitLabels = {
+  models: "models",
+  backdrops: "backdrops",
+  patterns: "symbols",
+} satisfies Record<TraitKey, string>;
+
+function checkSelection(
+  choice: ActivityChoice,
+  collection: string,
+  currency: string,
+  traits: TraitFilters,
+) {
+  try {
+    return {
+      filters: activityFilters(choice, collection, currency, traits),
+      error: "",
+    };
+  } catch (error) {
+    return { filters: null, error: (error as Error).message };
+  }
+}
 export function FeedPage({ context }: { context: TelegramContext }) {
   const navigation = useNavigation();
   const [choice, setChoice] = useHistoryState<ActivityChoice>(
@@ -63,7 +87,8 @@ export function FeedPage({ context }: { context: TelegramContext }) {
   );
   const [currency, setCurrency] = useSharedCurrency();
   const [open, setOpen] = useState<TraitKey>();
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [draft, setDraft] = useState<FilterDraft | null>(null);
+  const filtersOpen = draft !== null;
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -97,24 +122,48 @@ export function FeedPage({ context }: { context: TelegramContext }) {
         : visibleCollections,
     [selected, visibleCollections],
   );
-  const catalog = useCatalog(choice.collection, demanded);
-  const traits = useMemo(
-    () => resolveFilterSelectors(choice.traits, catalog.options),
-    [choice.traits, catalog.options],
+  const editing = draft || choice;
+  const catalog = useCatalog(
+    editing.collection,
+    demanded,
+    draft ? choice.collection : "",
   );
-  const collection = choice.collection
-    ? catalog.item?.id || choice.collection
-    : "";
-  const selection = useMemo(() => {
-    try {
-      return {
-        filters: activityFilters(choice, collection, currency, traits),
-        error: "",
-      };
-    } catch (error) {
-      return { filters: null, error: (error as Error).message };
-    }
-  }, [choice, collection, currency, traits]);
+  const editingCollection = catalog.item?.id || editing.collection;
+  const collection =
+    choice.collection === editing.collection
+      ? editingCollection
+      : resolveSelector(catalog.types, choice.collection)?.id ||
+        choice.collection;
+  const appliedOptions =
+    collection === editingCollection
+      ? catalog.options
+      : (catalog.optionsFor(collection) ?? emptyOptions);
+  const traits = useMemo(
+    () => resolveFilterSelectors(choice.traits, appliedOptions),
+    [choice.traits, appliedOptions],
+  );
+  const selection = useMemo(
+    () => checkSelection(choice, collection, currency, traits),
+    [choice, collection, currency, traits],
+  );
+  const editingTraits = useMemo(
+    () =>
+      editing.traits === choice.traits && appliedOptions === catalog.options
+        ? traits
+        : resolveFilterSelectors(editing.traits, catalog.options),
+    [editing.traits, choice.traits, appliedOptions, catalog.options, traits],
+  );
+  const draftSelection = useMemo(
+    () =>
+      draft &&
+      checkSelection(
+        { ...choice, ...draft, error: undefined },
+        editingCollection,
+        currency,
+        editingTraits,
+      ),
+    [draft, choice, editingCollection, currency, editingTraits],
+  );
   const filters = selection.filters;
   const feed = useActivity(filters);
   const tab = choice.belowEstimate ? "Listings" : activityTab(choice.kinds);
@@ -158,7 +207,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
   );
   const closeFilters = () => {
     setOpen(undefined);
-    setFiltersOpen(false);
+    setDraft(null);
   };
   useNavigationBack(filtersOpen, () =>
     open ? setOpen(undefined) : closeFilters(),
@@ -177,7 +226,23 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     window.scrollTo({ top: 0, behavior: "instant" });
   };
   const changeTrait = (key: TraitKey, ids?: string[]) =>
-    change({ ...choice, traits: { ...choice.traits, [key]: ids } });
+    setDraft(
+      (current) =>
+        current && { ...current, traits: { ...current.traits, [key]: ids } },
+    );
+  const chooseCollection = (id: string) => {
+    if (id === editingCollection) return;
+    setOpen(undefined);
+    setDraft(
+      (current) => current && { ...current, collection: id, traits: {} },
+    );
+  };
+  const applyFilters = () => {
+    if (!draft || !draftSelection?.filters) return;
+    if (JSON.stringify(draftSelection.filters) !== JSON.stringify(filters))
+      change({ ...choice, ...draft });
+    closeFilters();
+  };
   const visible = useCallback(
     (start: number, end: number) => {
       const ids = [
@@ -212,13 +277,14 @@ export function FeedPage({ context }: { context: TelegramContext }) {
         catalog.directory
           .filter(
             (book) =>
-              (!collection || book.collection_id === collection) &&
+              (!editingCollection ||
+                book.collection_id === editingCollection) &&
               book.currency_id === currency,
           )
           .map((book) => book.venue_id),
       ),
     ],
-    [catalog.directory, collection, currency],
+    [catalog.directory, editingCollection, currency],
   );
   const selectedDiscount = selected ? discount(selected) : undefined;
   const collectionTypes = useMemo(
@@ -243,10 +309,12 @@ export function FeedPage({ context }: { context: TelegramContext }) {
   const filterLabels = [
     collection ? catalog.names.get(collection) || collection : "",
     choice.venue ? catalog.names.get(choice.venue) || choice.venue : "",
-    choice.belowEstimate ? "Below estimate" : "",
-    ...Object.values(traits).flatMap((ids) =>
-      (ids || []).map((id) => catalog.names.get(id) || id),
-    ),
+    ...Object.entries(traits).flatMap(([key, values]) => {
+      const ids = [...new Set(values)];
+      if (ids.length === 0) return [];
+      if (ids.length === 1) return [catalog.names.get(ids[0]) || ids[0]];
+      return [`${ids.length} ${traitLabels[key as TraitKey]}`];
+    }),
   ].filter(Boolean);
   if (catalog.catalogLoading && !catalog.types.length && !catalog.startupError)
     return <LoadingScreen />;
@@ -254,7 +322,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     <FloorsProvider
       currency={currency}
       collection={
-        selected?.order.book.collection_id || (filtersOpen ? collection : "")
+        selected?.order.book.collection_id || (draft ? editingCollection : "")
       }
       collections={filtersOpen ? collections : undefined}
       order={selected?.order}
@@ -290,7 +358,13 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 aria-expanded={filtersOpen}
                 aria-controls="activity-filters"
                 onClick={() =>
-                  filtersOpen ? closeFilters() : setFiltersOpen(true)
+                  draft
+                    ? closeFilters()
+                    : setDraft({
+                        collection: choice.collection,
+                        traits: choice.traits,
+                        venue: choice.venue,
+                      })
                 }
               >
                 Filters{" "}
@@ -309,30 +383,26 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 ))}
               </ul>
             )}
-            {filtersOpen && (
+            {draft && (
               <div className="activity-filters" id="activity-filters">
                 <button
                   className="activity-all"
-                  aria-pressed={!choice.collection}
-                  onClick={() =>
-                    change({ ...choice, collection: "", traits: {} })
-                  }
+                  aria-pressed={!draft.collection}
+                  onClick={() => chooseCollection("")}
                 >
                   All collections
                 </button>
                 <CollectionRail
                   collections={catalog.types}
-                  selected={collection}
-                  select={(id) =>
-                    change({ ...choice, collection: id, traits: {} })
-                  }
+                  selected={editingCollection}
+                  select={chooseCollection}
                 />
-                {collection && (
+                {editingCollection && (
                   <>
                     <TraitPickers
                       collection={catalog.item}
                       options={catalog.options}
-                      filters={traits}
+                      filters={editingTraits}
                       change={changeTrait}
                       loading={catalog.optionsLoading}
                       loadError={catalog.optionsError}
@@ -342,8 +412,8 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                     <TraitPreview
                       collection={catalog.item}
                       options={catalog.options}
-                      filters={traits}
-                      reset={() => change({ ...choice, traits: {} })}
+                      filters={editingTraits}
+                      reset={() => setDraft({ ...draft, traits: {} })}
                     />
                   </>
                 )}
@@ -356,28 +426,31 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                         key={id}
                         aria-label={name}
                         title={name}
-                        aria-pressed={choice.venue === id}
-                        onClick={() => change({ ...choice, venue: id })}
+                        aria-pressed={draft.venue === id}
+                        onClick={() => setDraft({ ...draft, venue: id })}
                       >
                         <VenueIcon name={name} />
                       </button>
                     );
                   })}
                 </div>
-                <label className="activity-deals-filter">
-                  <input
-                    type="checkbox"
-                    checked={choice.belowEstimate === true}
-                    onChange={(event) =>
-                      change({
-                        ...choice,
-                        kinds: activityTabs.Listings,
-                        belowEstimate: event.target.checked,
-                      })
-                    }
-                  />
-                  Active asks below estimate
-                </label>
+                {draftSelection?.error && !catalog.optionsLoading && (
+                  <div className="notice" role="alert">
+                    {draftSelection.error}
+                  </div>
+                )}
+                <div className="activity-filter-actions">
+                  <button type="button" onClick={closeFilters}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!draftSelection?.filters}
+                    onClick={applyFilters}
+                  >
+                    Apply
+                  </button>
+                </div>
               </div>
             )}
             {(catalog.startupError || catalog.optionsError) && (
@@ -410,14 +483,16 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               <h1>Feed</h1>
               {liveStatus}
             </header>
-            <div
-              className="segments activity-tabs"
-              ref={tabs}
-              role="group"
-              aria-label="Activity type"
-            >
-              {(Object.keys(activityTabs) as (keyof typeof activityTabs)[]).map(
-                (name) => (
+            <div className="activity-tab-bar">
+              <div
+                className="segments activity-tabs"
+                ref={tabs}
+                role="group"
+                aria-label="Activity type"
+              >
+                {(
+                  Object.keys(activityTabs) as (keyof typeof activityTabs)[]
+                ).map((name) => (
                   <button
                     key={name}
                     className={name === tab ? "active" : ""}
@@ -433,9 +508,31 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                   >
                     {name}
                   </button>
-                ),
+                ))}
+              </div>
+              {tab === "Listings" && (
+                <button
+                  type="button"
+                  className="activity-deals-toggle"
+                  aria-pressed={choice.belowEstimate === true}
+                  onClick={() =>
+                    change({
+                      ...choice,
+                      belowEstimate: !choice.belowEstimate,
+                      kinds: activityTabs.Listings,
+                    })
+                  }
+                >
+                  Below estimate
+                </button>
               )}
             </div>
+            {tab === "Custom" && (
+              <p className="activity-custom-events">
+                Events ·{" "}
+                {choice.kinds.map((kind) => activityKinds[kind]).join(", ")}
+              </p>
+            )}
             {tab === "Sales" && (
               <MarketLink
                 className="activity-history-link"

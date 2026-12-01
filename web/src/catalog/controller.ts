@@ -92,9 +92,8 @@ export class CatalogController {
     );
   }
   getSnapshot = () => this.state;
-  peekOptions(id: string) {
-    return id ? this.collections.get(id)?.resource.value : this.sharedOptions;
-  }
+  peekOptions = (id: string) =>
+    id ? this.collections.get(id)?.resource.value : this.sharedOptions;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
@@ -112,21 +111,32 @@ export class CatalogController {
     this.reconcile();
   }
   select(id: string) {
-    if (this.selectedId === id || this.closed) return;
-    this.selectedId = id;
-    const entry = this.collections.get(id);
-    if (entry) entry.used = ++this.sequence;
-    this.updateWatch();
-    this.reconcile();
+    this.scope(id, this.previewIds);
   }
   previews(ids: readonly string[]) {
-    const next = [...new Set(ids.filter(Boolean))].slice(0, 32);
-    if (JSON.stringify(next) === JSON.stringify(this.previewIds) || this.closed)
-      return;
-    this.previewIds = next;
-    for (const id of next) {
+    this.scope(this.selectedId, ids);
+  }
+  /** Reconcile selected and retained collections together before evicting unused options. */
+  scope(id: string, previews: readonly string[]) {
+    if (this.closed) return;
+    const next = [...new Set(previews.filter(Boolean))].slice(0, 32);
+    const selectedChanged = this.selectedId !== id;
+    const previewsChanged =
+      next.length !== this.previewIds.length ||
+      next.some((value, index) => value !== this.previewIds[index]);
+    if (!selectedChanged && !previewsChanged) return;
+
+    if (selectedChanged) {
+      this.selectedId = id;
       const entry = this.collections.get(id);
       if (entry) entry.used = ++this.sequence;
+    }
+    if (previewsChanged) {
+      this.previewIds = next;
+      for (const id of next) {
+        const entry = this.collections.get(id);
+        if (entry) entry.used = ++this.sequence;
+      }
     }
     this.updateWatch();
     this.reconcile();

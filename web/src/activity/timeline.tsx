@@ -74,12 +74,14 @@ export const TimelineRow = memo(function TimelineRow({
         </span>
         <span className="activity-row-copy">
           <span className="activity-row-title">
-            {grouped && (
-              <span className="activity-group-label">
-                {row.count} {groupLabel} ·{" "}
-              </span>
-            )}
-            {collection}
+            <span className="activity-title-text" title={collection}>
+              {grouped && (
+                <>
+                  {row.count} {groupLabel} ·{" "}
+                </>
+              )}
+              {collection}
+            </span>
             {number && <span className="activity-number"> #{number}</span>}
           </span>
           <span className="activity-meta">
@@ -87,12 +89,12 @@ export const TimelineRow = memo(function TimelineRow({
             <span className="activity-market" title={venue}>
               <VenueIcon name={venue} />
               <span>{venue}</span>
+              <RelativeAge
+                at={activityTime(event)}
+                label={label}
+                className="activity-age"
+              />
             </span>
-            <RelativeAge
-              at={activityTime(event)}
-              label={label}
-              className="activity-age"
-            />
           </span>
         </span>
         {grouped ? (

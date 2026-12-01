@@ -366,6 +366,31 @@ try {
       1,
       "Feed uses a single timeline column even on desktop",
     );
+    assert.ok(
+      await page
+        .locator(".activity-row-title")
+        .first()
+        .evaluate((title) => {
+          const text = title.querySelector(".activity-title-text");
+          const original = text.textContent;
+          text.textContent =
+            "Resistance Dog with an Extraordinarily Long Collection Name";
+          const number = title.querySelector(".activity-number");
+          const fits =
+            number &&
+            number.getBoundingClientRect().right <=
+              title.getBoundingClientRect().right + 1;
+          text.textContent = original;
+          return fits;
+        }),
+      "A long collection heading leaves room for its gift number",
+    );
+    if (viewport.width >= 960) {
+      const width = await page
+        .locator(".activity-timeline")
+        .evaluate((list) => list.getBoundingClientRect().width);
+      assert.ok(width <= 760, "Desktop prices stay close to their gifts");
+    }
     assert.equal(watches.at(-1).params.filters.significant_only, true);
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
     assert.equal(
@@ -560,43 +585,73 @@ try {
       await page.locator(".activity-notice").textContent(),
       /history changed/,
     );
+    const draftStart = watches.length;
+    const appliedUrl = page.url();
     await page.getByRole("button", { name: "Filters", exact: true }).click();
     await page
-      .getByRole("button", { name: "Resistance Dog", exact: true })
+      .getByRole("button", { name: collection.name, exact: true })
       .click();
-    await page.waitForFunction(() => location.search.includes("c%3Dgift"));
-    assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
     await page.getByRole("button", { name: "Model", exact: true }).click();
     await page.getByRole("button", { name: "Dogfather", exact: true }).click();
-    assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+    await page
+      .getByRole("button", {
+        name: "Extraordinarily Bright Midnight Constellation",
+        exact: true,
+      })
+      .click();
     await page.getByRole("button", { name: "MRKT", exact: true }).click();
+    assert.equal(watches.length, draftStart);
+    assert.equal(page.url(), appliedUrl);
+    await page.getByRole("button", { name: "Apply", exact: true }).click();
+    await page.waitForFunction(() => location.search.includes("c%3Dgift"));
+    await page.getByText("2 models", { exact: true }).waitFor();
+    assert.equal(watches.length, draftStart + 1, "Apply starts one watch");
+    assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
+    assert.deepEqual(watches.at(-1).params.filters.models, [
+      "long-model",
+      "model",
+    ]);
     assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
+    const applied = page.url();
+    await page.getByRole("button", { name: /^Filters/ }).click();
     await page
       .getByRole("button", { name: "All collections", exact: true })
       .click();
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByText("2 models", { exact: true }).waitFor();
+    assert.equal(watches.length, draftStart + 1);
+    assert.equal(page.url(), applied);
+    await page.getByRole("button", { name: /^Filters/ }).click();
+    await page
+      .getByRole("button", { name: "All collections", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Apply", exact: true }).click();
+    await page.waitForFunction(() => !location.search.includes("c%3Dgift"));
     assert.deepEqual(watches.at(-1).params.filters.models, []);
     const cellsFit = await page
       .locator(".activity-meta")
       .evaluateAll((nodes) =>
         nodes.every((node) => node.scrollWidth <= node.clientWidth + 1),
       );
-    assert.ok(cellsFit, "Event labels and discounts fit compact cards");
-    await page
-      .getByRole("checkbox", { name: "Active asks below estimate" })
-      .check();
+    assert.ok(cellsFit, "Event labels and discounts fit compact rows");
+    const below = page.getByRole("button", {
+      name: "Below estimate",
+      exact: true,
+    });
+    assert.equal(await below.count(), 0);
+    await page.getByRole("button", { name: "Listings", exact: true }).click();
+    await below.click();
     await page.waitForURL(/below=1/);
     await page.getByText("20% below estimate", { exact: true }).waitFor();
     assert.equal(watches.at(-1).params.filters.below_estimate, true);
+    assert.equal(await below.getAttribute("aria-pressed"), "true");
     send(live.socket, {
       type: "feed.events",
       id: live.id,
       data: pageData([], 202),
     });
     await page.getByText("No recent active asks below estimate").waitFor();
-    await page
-      .getByRole("checkbox", { name: "Active asks below estimate" })
-      .uncheck();
-    await page.getByRole("button", { name: "Filters", exact: false }).click();
+    await below.click();
     await page.locator(".activity-row").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
     const last = live.id;
@@ -620,6 +675,30 @@ try {
       ),
       "No horizontal overflow",
     );
+    if (viewport.width === 320) {
+      const params = new URLSearchParams({
+        f: "c=gift|m=@name:Dogfather",
+        currency: "GRAM",
+      });
+      await page.goto(server.resolvedUrls.local[0] + "feed?" + params);
+      await page.locator(".activity-row").first().waitFor();
+      assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+      const beforeDraft = watches.length;
+      await page.getByRole("button", { name: /^Filters/ }).click();
+      await page
+        .getByRole("button", { name: "All collections", exact: true })
+        .click();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      assert.equal(
+        watches.length,
+        beforeDraft,
+        "Editing the collection keeps an applied alias resolved",
+      );
+      assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+    }
+    await page.goto(server.resolvedUrls.local[0] + "feed?events=listed,sold");
+    await page.getByText("Events · Listed, Sold", { exact: true }).waitFor();
+    await page.locator(".activity-row").first().waitFor();
     const beforeInvalidLink = watches.length;
     await page.goto(server.resolvedUrls.local[0] + "feed?events=unknown");
     await page

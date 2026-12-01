@@ -496,7 +496,7 @@ test("burst headers only combine adjacent events in the same scope and direction
     },
   };
   const events = [increase, ...drops, older, otherBook];
-  const groupKey = "group:" + cursor(3);
+  const groupKey = "group:" + cursor(5);
   assert.deepEqual(
     activityRows(events, new Set()).map((row) => row.key),
     [cursor(6), groupKey, cursor(2), cursor(1)],
@@ -513,6 +513,17 @@ test("burst headers only combine adjacent events in the same scope and direction
       cursor(1),
     ],
   );
+  const olderPage = { ...drops[0], id: cursor(2) };
+  const newerUpdate = { ...drops[0], id: cursor(7) };
+  const grown = activityRows(
+    [newerUpdate, ...drops, olderPage],
+    new Set([groupKey]),
+  );
+  assert.deepEqual(
+    grown.map((row) => row.key),
+    [groupKey, ...[7, 5, 4, 3, 2].map(cursor)],
+  );
+  assert.equal("expanded" in grown[0] && grown[0].expanded, true);
   assert.equal(activityLabel(drops[0]), "Price cut");
   assert.equal(activityLabel(increase), "Price raised");
 });

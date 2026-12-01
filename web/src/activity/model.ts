@@ -165,8 +165,19 @@ export function activityRows(
     }
     const count = end - first;
     if (count >= 3) {
-      const key = "group:" + events[end - 1].id;
-      const open = expanded.has(key);
+      let key = "group:" + event.id;
+      let open = expanded.has(key);
+      // The newest event anchors older paging. An open burst keeps its anchor
+      // if a new event extends it from the front.
+      if (!open && expanded.size) {
+        for (let i = first + 1; i < end; i++) {
+          const member = "group:" + events[i].id;
+          if (!expanded.has(member)) continue;
+          key = member;
+          open = true;
+          break;
+        }
+      }
       rows.push({ key, event, count, expanded: open });
       if (open) {
         for (let i = first; i < end; i++)
