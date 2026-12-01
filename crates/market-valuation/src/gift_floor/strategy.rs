@@ -3,6 +3,8 @@ use crate::{GiftAttributes, Strategy, ValuationContext, ValuationError};
 pub struct GiftFloor;
 impl Strategy for GiftFloor {
     const SNAPSHOT: crate::SnapshotPolicy = crate::SnapshotPolicy::Delayed { seconds: 60 };
+    const SNAPSHOT_CONTENTS: market_replica::SnapshotContents =
+        market_replica::SnapshotContents::AsksAndCatalog;
     const DISPLAY: crate::DisplayDefinition = super::display::DISPLAY;
     type Input = GiftAttributes;
     type Output = GiftFloorValuation;

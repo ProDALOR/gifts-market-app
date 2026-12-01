@@ -23,11 +23,9 @@ pub struct History {
     job: Option<tokio::task::JoinHandle<Result<(), String>>>,
 }
 impl History {
-    pub async fn start(reader: ReplicaReader) -> Self {
+    pub async fn start(reader: ReplicaReader, config: SnapshotHistoryConfig) -> Self {
         let stop = CancellationToken::new();
-        let task = reader
-            .snapshot_history(SnapshotHistoryConfig::default())
-            .unwrap();
+        let task = reader.snapshot_history(config).unwrap();
         let owner = Arc::new(Owner {
             reader,
             stop: stop.clone(),
@@ -53,6 +51,12 @@ impl History {
     pub async fn stop(mut self) {
         self.owner.stop.cancel();
         self.job.take().unwrap().await.unwrap().unwrap();
+    }
+    #[allow(dead_code)] // Used by the delayed valuation benchmark.
+    pub async fn capture_after(&self, interval: Duration) {
+        let since = Instant::now();
+        advance(interval).await;
+        captured_since(&self.owner, since).await;
     }
 }
 impl Drop for History {

@@ -256,33 +256,57 @@ fn merge<'a, K: Ord + 'a>(
 #[derive(Clone, Default)]
 pub struct BookIndex {
     // Copy-on-write at the partition boundary keeps unrelated index roots shared.
-    partitions: OrdMap<Arc<BookPartition>, Arc<PartitionState>>,
+    asks: Partitions,
+    bids: Partitions,
     // Location keys preserve the legacy global identity order. Partition keys are interned.
     locations: OrdMap<Arc<Key>, Arc<BookPartition>>,
     groups: OrdMap<BookGroup, OrdSet<Book>>,
     declared: OrdMap<Key, OrdSet<Book>>,
     references: OrdMap<Book, usize>,
 }
+type Partitions = OrdMap<Arc<BookPartition>, Arc<PartitionState>>;
 impl BookIndex {
-    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
-        if self.partitions.ptr_eq(&next.partitions) {
-            return 0;
+    fn partitions(&self, mode: ActiveMode) -> &Partitions {
+        match mode {
+            ActiveMode::Ask => &self.asks,
+            ActiveMode::Bid => &self.bids,
         }
+    }
+    fn partitions_mut(&mut self, mode: ActiveMode) -> &mut Partitions {
+        match mode {
+            ActiveMode::Ask => &mut self.asks,
+            ActiveMode::Bid => &mut self.bids,
+        }
+    }
+    pub(crate) fn ask_snapshot(&self) -> Self {
+        Self {
+            asks: self.asks.clone(),
+            // The book directory routes collection/currency reads to venues.
+            groups: self.groups.clone(),
+            references: self.references.clone(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
         let empty = OrdMap::new();
         let mut bytes = 0usize;
-        for (key, partition) in &self.partitions {
-            let next_orders = next
-                .partitions
-                .get(key)
-                .map_or(&empty, |partition| &partition.orders);
-            bytes = bytes.saturating_add(crate::snapshot_history::retained_map_bytes(
-                &partition.orders,
-                next_orders,
-                |entity| crate::state::State::entity_weight(entity),
-                budget - bytes,
-            ));
-            if bytes > budget {
-                break;
+        for mode in [ActiveMode::Ask, ActiveMode::Bid] {
+            let previous = self.partitions(mode);
+            let next = next.partitions(mode);
+            if previous.ptr_eq(next) {
+                continue;
+            }
+            for (key, partition) in previous {
+                let next_orders = next.get(key).map_or(&empty, |partition| &partition.orders);
+                bytes = bytes.saturating_add(crate::snapshot_history::retained_map_bytes(
+                    &partition.orders,
+                    next_orders,
+                    |entity| crate::state::State::entity_weight(entity),
+                    budget - bytes,
+                ));
+                if bytes > budget {
+                    return bytes;
+                }
             }
         }
         bytes
@@ -311,8 +335,10 @@ impl OrderBookSnapshot {
                     book: book.clone(),
                     mode,
                 };
-                if let Some((key, partition)) = index.partitions.get_key_value(&key) {
-                    selected.partitions.insert(key.clone(), partition.clone());
+                if let Some((key, partition)) = index.partitions(mode).get_key_value(&key) {
+                    selected
+                        .partitions_mut(mode)
+                        .insert(key.clone(), partition.clone());
                     selected
                         .groups
                         .entry(group.clone())
@@ -366,14 +392,17 @@ impl BookIndex {
     }
     fn active(&self, book: &Book) -> bool {
         [ActiveMode::Ask, ActiveMode::Bid].into_iter().any(|mode| {
-            self.partitions.contains_key(&BookPartition {
+            self.partitions(mode).contains_key(&BookPartition {
                 book: book.clone(),
                 mode,
             })
         })
     }
     fn record(&self, partition: &BookPartition, key: &Key) -> Option<&Arc<w::Entity>> {
-        self.partitions.get(partition)?.orders.get(&key.id)
+        self.partitions(partition.mode)
+            .get(partition)?
+            .orders
+            .get(&key.id)
     }
     pub fn get(&self, key: &Key) -> Option<&Arc<w::Entity>> {
         self.record(self.locations.get(key)?, key)
@@ -412,7 +441,7 @@ impl BookIndex {
                 ranks(order(stored).ok_or_else(|| Status::data_loss("missing order"))?)?;
             if location.as_ref() == &next.partition {
                 let partition = self
-                    .partitions
+                    .partitions_mut(next.partition.mode)
                     .get_mut(&next.partition)
                     .ok_or_else(|| Status::data_loss("missing order partition"))?;
                 Arc::make_mut(partition).replace(&identity, previous_ranks, next.ranks, entity);
@@ -464,20 +493,21 @@ impl BookIndex {
             if let Some(blocks) = blocks.as_mut() {
                 blocks.push(digest.finish(key.block_id()));
             }
-            self.partitions.insert(key, Arc::new(partition));
+            self.partitions_mut(key.mode)
+                .insert(key, Arc::new(partition));
         }
     }
     fn insert_placed(&mut self, key: Arc<Key>, entity: &Arc<w::Entity>, next: OrderPlacement) {
         let location = self.locate(next.partition);
         let partition = self
-            .partitions
+            .partitions_mut(location.mode)
             .get_mut(&location)
             .expect("registered partition");
         Arc::make_mut(partition).insert(&key, next.ranks, entity);
         self.locations.insert(key, location);
     }
     fn locate(&mut self, partition: BookPartition) -> Arc<BookPartition> {
-        if let Some((location, _)) = self.partitions.get_key_value(&partition) {
+        if let Some((location, _)) = self.partitions(partition.mode).get_key_value(&partition) {
             Arc::clone(location)
         } else {
             let book = &partition.book;
@@ -489,7 +519,8 @@ impl BookIndex {
                     .insert(book.clone());
             }
             let location = Arc::new(partition);
-            self.partitions.insert(location.clone(), Arc::default());
+            self.partitions_mut(location.mode)
+                .insert(location.clone(), Arc::default());
             location
         }
     }
@@ -502,10 +533,11 @@ impl BookIndex {
         self.declared.insert(key.clone(), books);
     }
     fn remove_order(&mut self, key: &Arc<Key>, previous: &BookPartition, ranks: [Decimal; 3]) {
-        if let Some(partition) = self.partitions.get_mut(previous) {
+        let partitions = self.partitions_mut(previous.mode);
+        if let Some(partition) = partitions.get_mut(previous) {
             Arc::make_mut(partition).remove(key, ranks);
             if partition.is_empty() {
-                self.partitions.remove(previous);
+                partitions.remove(previous);
             }
         }
         let book = &previous.book;
@@ -615,7 +647,7 @@ impl BookIndex {
                 .into_iter()
                 .filter(|m| scope.modes.is_empty() || scope.modes.contains(&(*m).into()))
             {
-                if let Some(partition) = self.partitions.get(&BookPartition {
+                if let Some(partition) = self.partitions(mode).get(&BookPartition {
                     book: b.clone(),
                     mode,
                 }) {

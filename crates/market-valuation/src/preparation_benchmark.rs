@@ -7,6 +7,199 @@ use crate::{
 use market_hub_protocol::wire as w;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+#[ignore = "manual mixed-churn valuation benchmark"]
+async fn benchmark_delayed_gift_floor_under_mixed_churn() {
+    use crate::{
+        GiftFloor, Strategy, StrategyOutcome, StrategyValuation, ValuationError, ValuationQuery,
+        floors::BookCache, market::ValuationRead, test_support,
+    };
+    use std::{collections::BTreeMap, sync::Arc, sync::atomic::Ordering, time::Duration};
+
+    const ASKS: usize = 20_000;
+    const BIDS: usize = 20_000;
+    const BID_UPDATES: usize = 2_048;
+    const TICKS: usize = 90;
+    const MIB: usize = 1024 * 1024;
+    let (_dir, mut writer) = book();
+    let ask_row = |i: usize, price: &str| {
+        ask(
+            &format!("ask-{i}"),
+            "m",
+            "b",
+            price,
+            10_000 + i as i64,
+            None,
+        )
+    };
+    let bid_row = |i: usize, price: &str| {
+        entity(w::entity::Entity::Order(w::Order {
+            id: format!("bid-{i}"),
+            book: Some(w::BookKey {
+                venue_id: "venue".into(),
+                item_type_id: "gift".into(),
+                currency_id: "GRAM".into(),
+            }),
+            mode: w::OrderMode::Bid as i32,
+            quantity: "1".into(),
+            price: price.into(),
+            ..Default::default()
+        }))
+    };
+    let marker = |price: &str| ask("marker", "m", "b", price, 9999, None);
+    writer
+        .apply(w::Batch {
+            cursor: "benchmark-asks".into(),
+            changes: (0..ASKS)
+                .map(|i| ask_row(i, "100"))
+                .chain([marker("1")])
+                .collect(),
+        })
+        .unwrap();
+    writer
+        .apply(w::Batch {
+            cursor: "benchmark-bids".into(),
+            changes: (0..BIDS).map(|i| bid_row(i, "1")).collect(),
+        })
+        .unwrap();
+
+    let reader = writer.reader();
+    let seed_generation = reader.snapshot_identity().unwrap().generation();
+    let config = market_replica::SnapshotHistoryConfig {
+        max_bytes: 32 * MIB,
+        ..crate::required_snapshot_history().unwrap()
+    };
+    assert_eq!(
+        config.contents,
+        market_replica::SnapshotContents::AsksAndCatalog
+    );
+    let history = test_support::history::History::start(reader.clone(), config).await;
+    let runtime =
+        market_replica::ReadRuntime::new(reader.clone(), 2, CancellationToken::new()).unwrap();
+    let source = ValuationSource::new(runtime.handle());
+    let books = Arc::new(BookCache::default());
+    let query: ValuationQuery = serde_json::from_value(serde_json::json!({
+        "target": {"kind":"gift_attributes","collection_id":"gift","traits":{"model":"m","backdrop":"b"}},
+        "currency_id":"GRAM", "strategies":["gift_floor"]
+    })).unwrap();
+    let query = Arc::new(query.prepare().unwrap());
+    let evaluate = |previous: Option<Arc<ValuationRead>>| {
+        let query = query.clone();
+        let books = books.clone();
+        let source = source.clone();
+        async move {
+            source
+                .prepare(move |snapshot| {
+                    let read = ValuationRead::read(&snapshot, &query, &books, previous.as_ref())?;
+                    let selected = snapshot.select(GiftFloor::SNAPSHOT)?;
+                    assert!(selected.observed().elapsed() >= Duration::from_secs(60));
+                    Ok::<_, ValuationError>((
+                        read,
+                        selected.identity()?.generation(),
+                        selected.observed(),
+                    ))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    fn mark(read: &ValuationRead) -> &str {
+        match &read.report.results[..] {
+            [StrategyOutcome::Value(StrategyValuation::GiftFloor(result))] => {
+                result.final_mark.value().expect("priced gift").as_str()
+            }
+            outcomes => panic!("gift floor unavailable: {outcomes:?}"),
+        }
+    }
+
+    let first = evaluate(None).await.0;
+    assert_eq!(mark(&first), "1");
+    let preparations = books.preparations.load(Ordering::Relaxed);
+    test_support::refresh_interval().await;
+    let baseline = evaluate(Some(first)).await.0;
+    assert_eq!(mark(&baseline), "1");
+    let idle_preparations = books.preparations.load(Ordering::Relaxed) - preparations;
+
+    writer
+        .apply(w::Batch {
+            cursor: "bid-only".into(),
+            changes: vec![bid_row(0, "2")],
+        })
+        .unwrap();
+    let early = evaluate(Some(baseline.clone())).await.0;
+    assert!(Arc::ptr_eq(&baseline.report, &early.report));
+    let preparations = books.preparations.load(Ordering::Relaxed);
+    test_support::refresh_interval().await;
+    let (mut previous, _, mut report_observation) = evaluate(Some(early)).await;
+    assert_eq!(mark(&previous), "1");
+    let bid_only_preparations = books.preparations.load(Ordering::Relaxed) - preparations;
+    println!(
+        "ask preparations on refresh: {idle_preparations} with no updates, {bid_only_preparations} after bid-only update"
+    );
+
+    let mut expected = BTreeMap::from([
+        (seed_generation, "1".to_owned()),
+        (
+            reader.snapshot_identity().unwrap().generation(),
+            "1".to_owned(),
+        ),
+    ]);
+    let mut latencies = Vec::with_capacity(TICKS);
+    let mut refreshes = 0;
+    let mut max_age = Duration::ZERO;
+    let mut ask_updates = 0;
+    for tick in 1..=TICKS {
+        let ask_count = if tick.is_multiple_of(15) { 2_048 } else { 512 };
+        let marker_price = format!("1.{:02}", tick % 99 + 1);
+        let next_price = (100 + tick).to_string();
+        writer
+            .apply(w::Batch {
+                cursor: format!("churn-{tick}"),
+                changes: (0..ask_count)
+                    .map(|i| ask_row(i, &next_price))
+                    .chain(
+                        (0..BID_UPDATES)
+                            .map(|i| bid_row((tick * BID_UPDATES + i) % BIDS, &next_price)),
+                    )
+                    .chain([marker(&marker_price)])
+                    .collect(),
+            })
+            .unwrap();
+        ask_updates += ask_count + 1;
+        let price = market_gifts::Amount::new(marker_price).unwrap();
+        expected.insert(
+            reader.snapshot_identity().unwrap().generation(),
+            price.as_str().to_owned(),
+        );
+        history.capture_after(config.interval).await;
+        let started = Instant::now();
+        let (current, generation, observed_at) = evaluate(Some(previous.clone())).await;
+        latencies.push(started.elapsed());
+        let mark = mark(&current);
+        if !Arc::ptr_eq(&current.report, &previous.report) {
+            assert_eq!(mark, expected[&generation]);
+            report_observation = observed_at;
+            refreshes += 1;
+        }
+        max_age = max_age.max(report_observation.elapsed());
+        previous = current;
+    }
+    assert!(
+        refreshes > 1,
+        "churn must advance the delayed valuation reference"
+    );
+    latencies.sort_unstable();
+    let p95 = latencies[(latencies.len() * 95).div_ceil(100) - 1];
+    println!(
+        "asks-only: {ASKS} seeded asks, {BIDS} bids, {ask_updates} ask updates, {} bid updates, {TICKS}/{TICKS} gift-floor reads, {refreshes} report refreshes, p95={p95:?}, max observation age={max_age:?}, budget={} MiB",
+        TICKS * BID_UPDATES,
+        config.max_bytes / MIB
+    );
+    history.stop().await;
+    runtime.shutdown().await;
+}
 #[tokio::test]
 #[ignore = "manual preparation benchmark"]
 async fn benchmark_preparation() {

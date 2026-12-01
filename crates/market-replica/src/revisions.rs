@@ -277,6 +277,7 @@ impl ReplicaReader {
                         .as_ref()
                         .is_some_and(|selection| selection.executed_at.is_some()) =>
             {
+                view.execution_snapshot()?;
                 revisions.history
             }
             Some(w::selection::Source::Scope(scope))

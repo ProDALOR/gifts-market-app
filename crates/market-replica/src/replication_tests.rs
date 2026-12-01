@@ -470,7 +470,8 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
             2
         );
         let sale = view
-            .history
+            .execution_snapshot()
+            .unwrap()
             .execution(&crate::types::Position {
                 executed_at_ms: 42,
                 venue_id: "venue".into(),

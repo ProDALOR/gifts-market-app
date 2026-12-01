@@ -244,7 +244,11 @@ impl TestMarket {
             .await
             .unwrap();
         let stop = CancellationToken::new();
-        let history = history::History::start(replica.reader.clone()).await;
+        let history = history::History::start(
+            replica.reader.clone(),
+            market_valuation::required_snapshot_history().expect("delayed valuation configured"),
+        )
+        .await;
         let reads =
             market_replica::ReadRuntime::new(replica.reader, 8, stop.child_token()).unwrap();
         let data = MarketDataService::start_with_shutdown(reads.handle(), 8, stop.child_token())

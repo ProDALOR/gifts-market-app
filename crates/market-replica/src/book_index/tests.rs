@@ -113,7 +113,7 @@ fn enum_candidates_preserve_rank_ties_venue_isolation_shared_records_and_updates
 fn assert_shared_records(state: &State, expected: usize) {
     assert_eq!(state.books().locations.len(), expected);
     let mut stored = 0;
-    for (location, partition) in &state.books().partitions {
+    for (location, partition) in state.books().asks.iter().chain(&state.books().bids) {
         stored += partition.orders.len();
         for (id, record) in &partition.orders {
             let key = entity_key(record).unwrap();
@@ -131,7 +131,7 @@ fn assert_shared_records(state: &State, expected: usize) {
     assert_eq!(stored, expected);
     for sort in [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc] {
         let mut count = 0;
-        for (partition, indexes) in &state.books().partitions {
+        for (partition, indexes) in state.books().asks.iter().chain(&state.books().bids) {
             assert!(!indexes.is_empty(), "empty partitions must be removed");
             for (rank, indexed) in indexes.index(sort) {
                 let (value, key) = rank.entity();
@@ -167,7 +167,7 @@ fn ranked_indexes_share_one_payload_and_refresh_same_rank_updates() {
     assert!(state.books().references.ptr_eq(&pinned.books().references));
     assert!(state.books().groups.ptr_eq(&pinned.books().groups));
     assert!(state.books().declared.ptr_eq(&pinned.books().declared));
-    assert_eq!(state.books().partitions.len(), 1);
+    assert_eq!(state.books().asks.len() + state.books().bids.len(), 1);
     assert!(!Arc::ptr_eq(
         state.entity(&key).unwrap(),
         pinned.entity(&key).unwrap()
@@ -348,11 +348,11 @@ fn direct_replacement_updates_each_rank_without_changing_directory_or_other_part
         assert!(state.books().groups.ptr_eq(&pinned.books().groups));
         assert!(state.books().references.ptr_eq(&pinned.books().references));
         assert!(state.books().declared.ptr_eq(&pinned.books().declared));
-        assert_eq!(state.books().partitions.len(), 2);
+        assert_eq!(state.books().asks.len() + state.books().bids.len(), 2);
         assert!(state.books().locations.ptr_eq(&pinned.books().locations));
         assert!(Arc::ptr_eq(
-            state.books().partitions.get(&other).unwrap(),
-            pinned.books().partitions.get(&other).unwrap(),
+            state.books().partitions(other.mode).get(&other).unwrap(),
+            pinned.books().partitions(other.mode).get(&other).unwrap(),
         ));
         for (sort, expected) in [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc]
             .into_iter()
@@ -367,11 +367,18 @@ fn direct_replacement_updates_each_rank_without_changing_directory_or_other_part
             assert!(
                 state
                     .books()
-                    .partitions
+                    .partitions(other.mode)
                     .get(&other)
                     .unwrap()
                     .index(sort)
-                    .ptr_eq(pinned.books().partitions.get(&other).unwrap().index(sort))
+                    .ptr_eq(
+                        pinned
+                            .books()
+                            .partitions(other.mode)
+                            .get(&other)
+                            .unwrap()
+                            .index(sort)
+                    )
             );
         }
     }
@@ -403,7 +410,8 @@ fn invalid_replacements_leave_entities_indexes_and_directory_unchanged() {
                 .all(|((key, entity), (other_key, other))| key == &other_key
                     && Arc::ptr_eq(entity, other))
         );
-        assert!(state.books().partitions.ptr_eq(&pinned.books().partitions));
+        assert!(state.books().asks.ptr_eq(&pinned.books().asks));
+        assert!(state.books().bids.ptr_eq(&pinned.books().bids));
         assert!(state.books().locations.ptr_eq(&pinned.books().locations));
         assert!(state.books().references.ptr_eq(&pinned.books().references));
         assert!(state.books().groups.ptr_eq(&pinned.books().groups));
@@ -434,7 +442,7 @@ fn partition_replacement_keeps_feed_references_and_removes_empty_partitions() {
     // Moving the last ask to bids preserves exactly one active-book reference.
     value.mode = 2;
     state.upsert(entity(E::Order(value.clone()))).unwrap();
-    assert_eq!(state.books().partitions.len(), 1);
+    assert_eq!(state.books().asks.len() + state.books().bids.len(), 1);
     assert_eq!(state.books().references.get(&active_book), Some(&2));
     assert_eq!(state.books().references.get(&other_book), Some(&1));
     // Moving it to another book releases only the old active reference.
@@ -447,7 +455,7 @@ fn partition_replacement_keeps_feed_references_and_removes_empty_partitions() {
     value.mode = 3;
     value.executed_at_ms = Some(2000);
     state.upsert(entity(E::Order(value))).unwrap();
-    assert!(state.books().partitions.is_empty());
+    assert!(state.books().asks.is_empty() && state.books().bids.is_empty());
     assert!(state.books().groups.is_empty());
     assert_eq!(state.books().references.get(&active_book), Some(&1));
     assert_eq!(state.books().references.get(&other_book), Some(&1));
@@ -589,7 +597,7 @@ fn scoped_order_snapshot_shares_only_selected_partitions_and_survives_replacemen
     let mut selected = scope(&order("", "1", None).book.unwrap());
     selected.modes.insert(crate::types::OrderMode::Ask);
     let snapshot = OrderBookSnapshot::new(state.books(), selected);
-    assert_eq!(snapshot.index.partitions.len(), 2);
+    assert_eq!(snapshot.index.asks.len(), 2);
     assert!(
         snapshot.index.locations.is_empty(),
         "The scoped view does not retain global identity indexes"

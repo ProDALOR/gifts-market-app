@@ -135,6 +135,11 @@ impl ReplicaReader {
             validate(&self.pin(view.clone()), &request)?;
         }
         let filter = Filter::compile_with_options(&view.state, &request, options)?;
+        if view.history.is_none() && !ask_snapshot_query(&filter) {
+            return Err(Status::failed_precondition(
+                "this snapshot supports catalog and ranked ask reads",
+            ));
+        }
         if token
             .as_ref()
             .is_some_and(|t| t.selection != filter.fingerprint || t.sort != filter.sort)
@@ -219,6 +224,19 @@ impl ReplicaReader {
         })
     }
 }
+fn ask_snapshot_query(filter: &Filter) -> bool {
+    if filter.history() {
+        return false;
+    }
+    if let Some(scope) = &filter.scope {
+        return filter.sort != Sort::Identity
+            && scope.modes.len() == 1
+            && scope.modes.contains(&crate::types::OrderMode::Ask);
+    }
+    // The global order identity index lives only in the full view.
+    (!filter.kinds.is_empty() && !filter.kinds.contains(&EntityKind::Order))
+        || (!filter.keys.is_empty() && filter.keys.iter().all(|key| key.kind != EntityKind::Order))
+}
 struct ScanRow<'a> {
     rank: Option<rust_decimal::Decimal>,
     key: &'a Key,
@@ -234,19 +252,18 @@ fn scan(
     check: &dyn Fn() -> Result<(), Status>,
 ) -> Result<(Vec<w::Entity>, Option<Boundary>), Status> {
     if filter.history() {
+        let history = view.execution_snapshot()?;
         if filter.sort != Sort::Identity {
             let Boundary::SortedHistory(after) = boundary else {
                 return Err(Status::invalid_argument("invalid sorted history boundary"));
             };
-            let (data, next) = view.history.ranked_history(filter, after, limit, include)?;
+            let (data, next) = history.ranked_history(filter, after, limit, include)?;
             return Ok((data, next.map(|p| Boundary::SortedHistory(Some(p)))));
         }
         let Boundary::History(after) = boundary else {
             return Err(Status::invalid_argument("invalid history boundary"));
         };
-        let (data, next) = view
-            .history
-            .history(filter, after.as_ref(), limit, include)?;
+        let (data, next) = history.history(filter, after.as_ref(), limit, include)?;
         return Ok((data, next.map(|p| Boundary::History(Some(p)))));
     }
     let mut data = Vec::new();

@@ -3,7 +3,7 @@ use crate::ValuationSource;
 use market_replica::ReplicaReader;
 use tonic::Status;
 #[path = "../../market-replica/tests/support/history.rs"]
-mod history;
+pub(crate) mod history;
 pub struct MarketDataService {
     pub reader: ValuationSource,
     pub handle: market_actors::MarketDataHandle,
@@ -16,7 +16,11 @@ impl MarketDataService {
         queries: usize,
         subscriptions: usize,
     ) -> Result<Self, Status> {
-        let history = history::History::start(reader.clone()).await;
+        let history = history::History::start(
+            reader.clone(),
+            crate::required_snapshot_history().expect("delayed valuation configured"),
+        )
+        .await;
         let reads = market_replica::ReadRuntime::new(
             reader,
             queries,

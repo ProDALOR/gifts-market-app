@@ -7,7 +7,7 @@ fn view(state: State, writer: &ReplicaWriter) -> ReplicaView {
         change_sequence: 0,
         revisions: crate::revisions::Revisions::replaced(None, &state),
         state,
-        history: writer.store.snapshot().unwrap(),
+        history: Some(writer.store.snapshot().unwrap()),
         cursor: "test".into(),
         updated_at: None,
     }

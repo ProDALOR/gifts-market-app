@@ -21,11 +21,13 @@ fn replica() -> (tempfile::TempDir, ReplicaWriter) {
     (dir, writer)
 }
 fn price(reader: &ReplicaReader) -> String {
-    let view = reader.view().unwrap();
-    let key = crate::state::entity_key(&entity(w::entity::Entity::Order(order("one", "0", None))))
-        .unwrap();
-    crate::state::order(view.state.entity(&key).unwrap())
+    reader
+        .order_book_snapshot("gift", "GRAM", w::OrderMode::Ask)
         .unwrap()
+        .candidates(Default::default())
+        .filter_map(|entity| crate::state::order(entity))
+        .find(|order| order.id == "one")
+        .expect("ask")
         .price
         .clone()
 }
@@ -237,6 +239,153 @@ async fn delayed_execution_reads_stay_at_the_same_checkpoint_as_active_orders() 
                 .unwrap()
             )
             .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_market_observations_mature_during_archive_repair_and_survive_promotion() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let original = reader.view().unwrap();
+    let mut active = crate::active_recovery::ActiveRecovery::new(
+        reader.clone(),
+        Some(&original),
+        original.state.clone(),
+        original.execution_snapshot().unwrap().clone(),
+        original.cursor.clone(),
+        &|| Ok(()),
+    )
+    .unwrap();
+    writer.mark(SyncState::Syncing);
+    active.publish(true).unwrap();
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            contents: SnapshotContents::AsksAndCatalog,
+            protected_delay: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    let first = reader.snapshot_identity().unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let change = w::Batch {
+        cursor: "archive-catch-up".into(),
+        changes: vec![
+            upsert(entity(w::entity::Entity::Order(order("one", "20", None)))),
+            upsert(entity(w::entity::Entity::Order(order(
+                "sale",
+                "50",
+                Some(1000),
+            )))),
+        ],
+    };
+    let changed = active
+        .apply(std::slice::from_ref(&change))
+        .unwrap()
+        .unwrap();
+    active.publish(changed).unwrap();
+    writer.apply(change).unwrap();
+    task.capture().unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
+    let before_promotion = reader.snapshot_for(policy).unwrap();
+    assert_eq!(price(&reader), "20");
+    assert_eq!(price(&before_promotion.reader), "10");
+    assert_eq!(before_promotion.reader.snapshot_identity().unwrap(), first);
+    assert!(before_promotion.reader.view().unwrap().history.is_none());
+    let executions = crate::test_support::read(w::ReadMode::Live as i32, true);
+    assert_eq!(
+        before_promotion
+            .reader
+            .read(executions.clone())
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    writer.promote_active_recovery().unwrap();
+    task.capture().unwrap();
+    assert_eq!(reader.status().state, SyncState::Live);
+    assert_eq!(reader.read(executions).unwrap().page.entities.len(), 1);
+    assert_eq!(
+        reader.snapshot_for(policy).unwrap().observed_at,
+        before_promotion.observed_at
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let after_promotion = reader.snapshot_for(policy).unwrap();
+    assert_eq!(price(&after_promotion.reader), "20");
+    assert!(after_promotion.reader.view().unwrap().history.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn bids_and_executions_do_not_consume_the_ask_snapshot_budget() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let initial_read = Arc::downgrade(&reader.view().unwrap().execution_snapshot().unwrap().read);
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            contents: SnapshotContents::AsksAndCatalog,
+            max_bytes: FRAME_BYTES * 13,
+            protected_delay: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    let mut old_bid = None;
+    for tick in 1..=12 {
+        let mut bid = order("bid", &tick.to_string(), None);
+        bid.mode = w::OrderMode::Bid as i32;
+        writer
+            .apply(w::Batch {
+                cursor: format!("executions-{tick}"),
+                changes: (0..16)
+                    .map(|i| {
+                        upsert(entity(w::entity::Entity::Order(order(
+                            &format!("sale-{tick}-{i}"),
+                            "20",
+                            Some(1000 + tick),
+                        ))))
+                    })
+                    .chain([upsert(entity(w::entity::Entity::Order(bid)))])
+                    .collect(),
+            })
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        task.capture().unwrap();
+        if tick == 1 {
+            let view = reader.view().unwrap();
+            let key = crate::types::Key::order("venue".into(), "bid".into());
+            old_bid = view.state.entity(&key).map(Arc::downgrade);
+        }
+    }
+    writer.finish_persistence().unwrap();
+    assert!(
+        initial_read.upgrade().is_none(),
+        "the old archive transaction was released"
+    );
+    assert!(
+        old_bid.expect("first bid was live").upgrade().is_none(),
+        "delayed snapshots do not pin replaced bid payloads"
+    );
+    let delayed = reader
+        .snapshot_for(SnapshotPolicy::Delayed { seconds: 60 })
+        .unwrap();
+    assert_eq!(price(&delayed.reader), "10");
+    let bids = reader
+        .order_book_snapshot("gift", "GRAM", w::OrderMode::Bid)
+        .unwrap();
+    assert_eq!(bids.candidates(Default::default()).count(), 1);
+    assert!(
+        delayed
+            .reader
+            .order_book_snapshot("gift", "GRAM", w::OrderMode::Bid)
+            .is_err()
+    );
+    assert_eq!(
+        reader.0.history.retained.lock().unwrap().bytes,
+        FRAME_BYTES * 13
     );
 }
 

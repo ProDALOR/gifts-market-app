@@ -25,8 +25,8 @@ mod snapshot_history;
 pub use replication::ReplicationWorker;
 pub use runtime::ReplicaRuntime;
 pub use snapshot_history::{
-    SnapshotError, SnapshotHistoryConfig, SnapshotHistoryTask, SnapshotIdentity, SnapshotPolicy,
-    SnapshotRead,
+    SnapshotContents, SnapshotError, SnapshotHistoryConfig, SnapshotHistoryTask, SnapshotIdentity,
+    SnapshotPolicy, SnapshotRead,
 };
 mod pending_history;
 mod persistence;
@@ -79,9 +79,16 @@ struct ReplicaView {
     change_sequence: u64,
     revisions: revisions::Revisions,
     state: State,
-    history: Snapshot,
+    history: Option<Snapshot>,
     cursor: String,
     updated_at: Option<i64>,
+}
+impl ReplicaView {
+    fn execution_snapshot(&self) -> Result<&Snapshot, Status> {
+        self.history.as_ref().ok_or_else(|| {
+            Status::failed_precondition("this snapshot includes only asks and catalog")
+        })
+    }
 }
 struct RetainedView {
     view: Arc<ReplicaView>,
@@ -207,7 +214,7 @@ impl ReplicaWriter {
                 change_sequence: 0,
                 revisions,
                 state,
-                history,
+                history: Some(history),
                 cursor,
                 updated_at,
             }))
@@ -295,7 +302,13 @@ impl ReplicaReader {
             modes: vec![mode as i32],
             ..Default::default()
         })?;
-        Ok(OrderBookSnapshot::new(self.view()?.state.books(), scope))
+        let view = self.view()?;
+        if mode == w::OrderMode::Bid && view.history.is_none() {
+            return Err(Status::failed_precondition(
+                "this snapshot does not include bids",
+            ));
+        }
+        Ok(OrderBookSnapshot::new(view.state.books(), scope))
     }
     fn pin(&self, view: Arc<ReplicaView>) -> Self {
         let (status, _) = watch::channel(self.status_for(&view));
@@ -521,7 +534,7 @@ impl ReplicaWriter {
                 .change_sequence
                 .checked_add(1)
                 .expect("change sequence exhausted"),
-            history,
+            history: Some(history),
             cursor: checkpoint.cursor,
             updated_at: checkpoint.updated_at,
         });
@@ -693,7 +706,7 @@ impl ReplicaWriter {
             }),
             revisions,
             state,
-            history,
+            history: Some(history),
             cursor: checkpoint.cursor,
             updated_at: checkpoint.updated_at,
         })
@@ -792,7 +805,8 @@ impl ReplicaWriter {
             .as_ref()
             .expect("persistence")
             .next_sequence()?;
-        let (history, history_changed) = previous.history.stage(sequence, changes())?;
+        let (history, history_changed) =
+            previous.execution_snapshot()?.stage(sequence, changes())?;
         let revisions =
             previous
                 .revisions
@@ -805,7 +819,7 @@ impl ReplicaWriter {
                 .ok_or_else(|| Status::out_of_range("change sequence exhausted"))?,
             revisions,
             state,
-            history,
+            history: Some(history),
             cursor: last.cursor.clone(),
             updated_at: Some(now()),
         });
@@ -867,13 +881,20 @@ impl ReplicaWriter {
         };
         if let PublicationState::Prepared { view, .. } = &mut self.publication {
             *view = Arc::new(ReplicaView {
-                history: view.history.persisted(base, completed.sequence)?,
+                history: Some(
+                    view.execution_snapshot()?
+                        .persisted(base, completed.sequence)?,
+                ),
                 ..view.as_ref().clone()
             });
         } else if matches!(self.publication, PublicationState::Current) {
             let previous = self.complete_view()?;
             let view = Arc::new(ReplicaView {
-                history: previous.history.persisted(base, completed.sequence)?,
+                history: Some(
+                    previous
+                        .execution_snapshot()?
+                        .persisted(base, completed.sequence)?,
+                ),
                 ..previous.as_ref().clone()
             });
             let old = self

@@ -121,6 +121,11 @@ impl ReplicaReader {
         };
         let request = prepare(&reader, request)?;
         let view = reader.view()?;
+        if view.history.is_none() {
+            return Err(Status::failed_precondition(
+                "ranges require a full market snapshot",
+            ));
+        }
         let filter = Filter::compile_with_options(&view.state, &request, read.options)?;
         if filter.scope.is_none() {
             return Err(Status::invalid_argument("reads require an order scope"));
@@ -171,7 +176,7 @@ impl ReplicaReader {
         // bound only when it still occupies that exact observed ordering position.
         let pivot = if let Some(p) = &position {
             let existing = if filter.history() {
-                view.history
+                view.execution_snapshot()?
                     .execution(&p.history_position()?)?
                     .map(Arc::new)
             } else {
@@ -210,7 +215,7 @@ impl ReplicaReader {
                     .as_ref()
                     .map(|p| Ok::<_, Status>((p.rank.to_string(), p.history_position()?)))
                     .transpose()?;
-                let (rows, next) = view.history.ranked_history_between(
+                let (rows, next) = view.execution_snapshot()?.ranked_history_between(
                     &scan_filter,
                     after,
                     end,

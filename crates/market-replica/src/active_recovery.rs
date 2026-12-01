@@ -29,7 +29,7 @@ impl ActiveRecovery {
                 change_sequence: previous.map_or(0, |view| view.change_sequence),
                 revisions,
                 state,
-                history,
+                history: Some(history),
                 cursor,
                 updated_at: Some(now()),
             }),
@@ -48,7 +48,7 @@ impl ActiveRecovery {
         }
         let mut state = self.view.state.clone();
         state.apply(changes())?;
-        let (history, history_changed) = self.stage_history(changes());
+        let (history, history_changed) = self.stage_history(changes())?;
         let revisions =
             self.view
                 .revisions
@@ -58,7 +58,7 @@ impl ActiveRecovery {
             change_sequence: self.view.change_sequence,
             revisions,
             state,
-            history,
+            history: Some(history),
             cursor: last.cursor.clone(),
             updated_at: Some(now()),
         });
@@ -68,7 +68,8 @@ impl ActiveRecovery {
     fn stage_history<'a>(
         &mut self,
         changes: impl Iterator<Item = &'a w::Change> + Clone,
-    ) -> (Snapshot, bool) {
+    ) -> Result<(Snapshot, bool), Status> {
+        let history = self.view.execution_snapshot()?;
         if !self.history_paused {
             let mut sales = changes.filter_map(|change| {
                 let Some(w::change::Change::Upsert(entity)) = &change.change else {
@@ -77,7 +78,7 @@ impl ActiveRecovery {
                 state::order(entity).filter(|order| order.mode == w::OrderMode::Executed as i32)
             });
             let remaining =
-                HISTORY_TAIL_BYTES.saturating_sub(self.view.history.pending.retention_watermark());
+                HISTORY_TAIL_BYTES.saturating_sub(history.pending.retention_watermark());
             let mut bytes = 0;
             let within_budget = sales.clone().all(|order| {
                 bytes += snapshot_history::allocation_charge(
@@ -86,19 +87,19 @@ impl ActiveRecovery {
                 bytes <= remaining
             });
             if bytes == 0 {
-                return (self.view.history.clone(), false);
+                return Ok((history.clone(), false));
             }
             if within_budget {
                 // Reuse the ordinary execution tail. A conflict with old archive rows
                 // pauses partial sales; the canonical repair and replay validate them.
-                match self.view.history.stage_orders(0, &mut sales) {
-                    Ok(result) => return result,
+                match history.stage_orders(0, &mut sales) {
+                    Ok(result) => return Ok(result),
                     Err(error) => tracing::debug!(%error, "partial execution tail paused"),
                 }
             }
             self.history_paused = true;
         }
-        (self.view.history.clone(), false)
+        Ok((history.clone(), false))
     }
 
     pub(crate) fn publish(&self, changed: bool) -> Result<(), Status> {

@@ -324,9 +324,14 @@ mod tests {
             GiftFloor::SNAPSHOT,
             crate::SnapshotPolicy::Delayed { seconds: 60 }
         );
+        let history = crate::required_snapshot_history().unwrap();
         assert_eq!(
-            crate::required_snapshot_history().unwrap().protected_delay,
+            history.protected_delay,
             Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            history.contents,
+            market_replica::SnapshotContents::AsksAndCatalog
         );
         for id in ["ask_floor", "catalog_floor", "best_bid"] {
             assert_eq!(

@@ -132,9 +132,11 @@ impl ReplicaView {
         }
     }
     fn retention_watermark(&self) -> u128 {
-        self.state
-            .retention_watermark()
-            .saturating_add(self.history.pending.retention_watermark())
+        let pending = self
+            .history
+            .as_ref()
+            .map_or(0, |history| history.pending.retention_watermark());
+        self.state.retention_watermark().saturating_add(pending)
     }
     fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
         let allocated = next
@@ -152,16 +154,29 @@ impl ReplicaView {
         if state > budget {
             return state;
         }
-        state.saturating_add(
-            self.history
-                .pending
-                .retained_bytes(&next.history.pending, budget - state),
-        )
+        match (&self.history, &next.history) {
+            (Some(previous), Some(next)) => state.saturating_add(
+                previous
+                    .pending
+                    .retained_bytes(&next.pending, budget - state),
+            ),
+            _ => state,
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SnapshotContents {
+    /// Catalog and ranked asks. Can be sampled during execution archive repair.
+    AsksAndCatalog,
+    /// Catalog, active orderbooks and executions at one complete checkpoint.
+    #[default]
+    Full,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotHistoryConfig {
+    pub contents: SnapshotContents,
     pub interval: Duration,
     pub retention: Duration,
     pub max_snapshots: usize,
@@ -173,6 +188,7 @@ pub struct SnapshotHistoryConfig {
 impl Default for SnapshotHistoryConfig {
     fn default() -> Self {
         Self {
+            contents: SnapshotContents::Full,
             interval: Duration::from_secs(5),
             retention: Duration::from_secs(300),
             max_snapshots: 64,
@@ -472,9 +488,21 @@ impl SnapshotHistoryTask {
             let Some(view) = published.visible() else {
                 return Ok(());
             };
-            let live =
-                published.active.is_none() && self.reader.status().state == crate::SyncState::Live;
+            let status = self.reader.status();
+            let live = if published.active.is_some() {
+                self.config.contents == SnapshotContents::AsksAndCatalog && status.active_live
+            } else {
+                status.state == crate::SyncState::Live
+            };
             (view.clone(), Instant::now(), crate::now(), live)
+        };
+        let view = match self.config.contents {
+            SnapshotContents::AsksAndCatalog => Arc::new(ReplicaView {
+                state: view.state.ask_snapshot(),
+                history: None,
+                ..view.as_ref().clone()
+            }),
+            SnapshotContents::Full => view,
         };
         // One capture worker owns updates. Readers can keep using the old
         // window while this worker prunes it or compares older roots.
@@ -563,6 +591,7 @@ impl SnapshotHistoryTask {
         Ok(())
     }
     pub async fn run(self, stop: CancellationToken) -> Result<(), Status> {
+        tracing::info!(config = ?self.config, "starting replica snapshot history");
         let mut timer = tokio::time::interval(self.config.interval);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let task = Arc::new(self);

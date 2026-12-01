@@ -50,7 +50,7 @@ fn install(writer: &mut ReplicaWriter, name: &str) {
 
 fn verify(reader: &ReplicaReader, name: &str, cursor: &str, price: &str) {
     let view = reader.view().unwrap();
-    let checkpoint = view.history.checkpoint().unwrap();
+    let checkpoint = view.execution_snapshot().unwrap().checkpoint().unwrap();
     assert_eq!(view.cursor, cursor);
     assert_eq!(checkpoint.cursor, cursor);
     assert_eq!(checkpoint.updated_at, view.updated_at);

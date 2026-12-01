@@ -214,7 +214,8 @@ fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
     let reader = writer.reader();
     let previous = reader.view().unwrap();
     let before = previous
-        .history
+        .execution_snapshot()
+        .unwrap()
         .blocks_with_state(Some(&previous.state), || Ok(()))
         .unwrap();
 
@@ -271,7 +272,13 @@ fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
     );
     assert_eq!(writer.resume_cursor().unwrap(), "before");
     assert_eq!(
-        reader.view().unwrap().history.blocks(|| Ok(())).unwrap(),
+        reader
+            .view()
+            .unwrap()
+            .execution_snapshot()
+            .unwrap()
+            .blocks(|| Ok(()))
+            .unwrap(),
         before
     );
 
@@ -280,12 +287,27 @@ fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
         .repair_snapshot(&mut staged, &plan.replace, "after", &|| Ok(()))
         .unwrap();
     assert_eq!(reader.cursor().unwrap(), "after");
-    assert_eq!(previous.history.blocks(|| Ok(())).unwrap(), before);
+    assert_eq!(
+        previous
+            .execution_snapshot()
+            .unwrap()
+            .blocks(|| Ok(()))
+            .unwrap(),
+        before
+    );
     let current = reader.view().unwrap();
-    assert_eq!(current.history.blocks(|| Ok(())).unwrap(), remote.blocks);
     assert_eq!(
         current
-            .history
+            .execution_snapshot()
+            .unwrap()
+            .blocks(|| Ok(()))
+            .unwrap(),
+        remote.blocks
+    );
+    assert_eq!(
+        current
+            .execution_snapshot()
+            .unwrap()
             .blocks_with_state(Some(&current.state), || Ok(()))
             .unwrap(),
         remote.blocks
@@ -881,7 +903,8 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
             "sale removes the active order"
         );
         let found = |view: &crate::ReplicaView, id: &str, day| {
-            view.history
+            view.execution_snapshot()
+                .unwrap()
                 .execution(&crate::types::Position {
                     executed_at_ms: day * DAY_MS,
                     venue_id: "venue".into(),

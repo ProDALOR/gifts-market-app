@@ -24,6 +24,9 @@ pub trait Strategy {
     const PURPOSE: StrategyPurpose = StrategyPurpose::Estimate;
     /// All observations used by this algorithm come from one selected view.
     const SNAPSHOT: market_replica::SnapshotPolicy = market_replica::SnapshotPolicy::Live;
+    /// Data a delayed strategy needs in its retained observations.
+    const SNAPSHOT_CONTENTS: market_replica::SnapshotContents =
+        market_replica::SnapshotContents::Full;
     fn evaluate(
         &self,
         input: &Self::Input,
@@ -72,12 +75,14 @@ type Evaluate = fn(
 ) -> Result<StrategyValuation, ValuationError>;
 pub(crate) struct Registration {
     metadata: StrategyMetadata,
+    contents: market_replica::SnapshotContents,
     evaluate: Evaluate,
 }
 macro_rules! register {
     ($strategy:ident => $output:ident) => {
         Registration {
             metadata: StrategyMetadata::of::<$strategy>(),
+            contents: <$strategy as Strategy>::SNAPSHOT_CONTENTS,
             evaluate: |target, period, context| {
                 let input = <$strategy as Strategy>::Input::resolve(target, period)?;
                 $strategy
@@ -104,13 +109,21 @@ pub fn strategy(id: &str) -> Option<&'static StrategyMetadata> {
 }
 /// No capture worker or retained views are needed when every strategy reads live data.
 pub fn required_snapshot_history() -> Option<market_replica::SnapshotHistoryConfig> {
-    let delay = strategies()
-        .filter_map(|strategy| match strategy.snapshot {
-            market_replica::SnapshotPolicy::Delayed { seconds } => Some(seconds),
-            market_replica::SnapshotPolicy::Live => None,
-        })
-        .max()?;
+    use market_replica::{SnapshotContents, SnapshotPolicy};
+    let mut config = None::<(u32, SnapshotContents)>;
+    for entry in REGISTRY {
+        let SnapshotPolicy::Delayed { seconds } = entry.metadata.snapshot else {
+            continue;
+        };
+        let (delay, contents) = config.get_or_insert((seconds, entry.contents));
+        *delay = (*delay).max(seconds);
+        if entry.contents == SnapshotContents::Full {
+            *contents = SnapshotContents::Full;
+        }
+    }
+    let (delay, contents) = config?;
     Some(market_replica::SnapshotHistoryConfig {
+        contents,
         protected_delay: (delay != 0).then(|| std::time::Duration::from_secs(delay.into())),
         ..Default::default()
     })
@@ -134,6 +147,7 @@ impl Registration {
     {
         Self {
             metadata: StrategyMetadata::of::<S>(),
+            contents: S::SNAPSHOT_CONTENTS,
             evaluate: |target, period, context| {
                 S::default()
                     .evaluate(&S::Input::resolve(target, period)?, context)
