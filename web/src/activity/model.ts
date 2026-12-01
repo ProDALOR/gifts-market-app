@@ -15,6 +15,8 @@ export const activityKinds: Record<ActivityKind, string> = {
   bid_removed: "Bid removed",
 };
 export const emptyFilters = (): ActivityFilters => ({
+  significant_only: false,
+  below_estimate: false,
   collections: [],
   venues: [],
   currencies: [],
@@ -44,6 +46,7 @@ export function discount(event: ActivityEvent) {
   return {
     text: percent === 0 ? "0%" : `${percent > 0 ? "−" : "+"}${magnitude}%`,
     below: percent > 0,
+    compact: percent > 0 ? `${magnitude}% below estimate` : undefined,
     description:
       percent === 0
         ? "At the estimate at this event"
@@ -57,6 +60,8 @@ export function normalizeActivityFilters(
 ): ActivityFilters {
   const sorted = <T extends string>(values: T[]) => [...new Set(values)].sort();
   return {
+    significant_only: filters.significant_only === true,
+    below_estimate: filters.below_estimate === true,
     collections: sorted(filters.collections),
     currencies: sorted(filters.currencies),
     venues: sorted(filters.venues),
@@ -75,4 +80,103 @@ export function activityTime(event: ActivityEvent) {
   return event.kind === "sold"
     ? event.order.executed_at || event.observed_at
     : event.observed_at;
+}
+
+export const activityTabs = {
+  Latest: ["listed", "repriced", "sold", "bid_placed", "bid_changed"],
+  Listings: ["listed", "repriced", "removed", "updated"],
+  Sales: ["sold"],
+  Bids: ["bid_placed", "bid_changed", "bid_removed"],
+} satisfies Record<string, ActivityKind[]>;
+
+export function activityTab(
+  kinds: readonly ActivityKind[],
+): keyof typeof activityTabs | "Custom" {
+  if (kinds.length === 0) return "Latest";
+  const tabs = Object.entries(activityTabs) as [
+    keyof typeof activityTabs,
+    ActivityKind[],
+  ][];
+  return (
+    tabs.find(
+      ([, values]) =>
+        values.length === kinds.length &&
+        values.every((value) => kinds.includes(value)),
+    )?.[0] || "Custom"
+  );
+}
+
+export function priceDirection(event: ActivityEvent) {
+  if (!event.previous_price) return undefined;
+  const compare = (a: string, b: string) => {
+    const [wholeA, decimalA = ""] = a.split(".");
+    const [wholeB, decimalB = ""] = b.split(".");
+    return (
+      wholeA.length - wholeB.length ||
+      (wholeA === wholeB ? 0 : wholeA < wholeB ? -1 : 1) ||
+      (decimalA === decimalB ? 0 : decimalA < decimalB ? -1 : 1)
+    );
+  };
+  return compare(event.order.price, event.previous_price) < 0 ? "down" : "up";
+}
+
+export function activityLabel(event: ActivityEvent): string {
+  const direction = priceDirection(event);
+  if (event.kind === "repriced")
+    return direction === "down" ? "Price cut" : "Price raised";
+  if (event.kind === "bid_changed" && direction)
+    return direction === "down" ? "Bid lowered" : "Bid raised";
+  return activityKinds[event.kind];
+}
+
+export type ActivityRow =
+  | { key: string; event: ActivityEvent; nested?: boolean }
+  | { key: string; event: ActivityEvent; count: number; expanded: boolean };
+
+function canGroup(event: ActivityEvent) {
+  return event.kind !== "updated";
+}
+
+/** Only combine adjacent events within a short burst, preserving stream order. */
+export function activityRows(
+  events: readonly ActivityEvent[],
+  expanded: ReadonlySet<string>,
+): ActivityRow[] {
+  const rows: ActivityRow[] = [];
+  for (let first = 0; first < events.length;) {
+    const event = events[first];
+    const book = event.order.book;
+    const time = Date.parse(activityTime(event));
+    const direction = priceDirection(event);
+    let end = first + 1;
+    while (canGroup(event) && end < events.length) {
+      const next = events[end];
+      const scope = next.order.book;
+      if (
+        next.kind !== event.kind ||
+        scope.collection_id !== book.collection_id ||
+        scope.venue_id !== book.venue_id ||
+        scope.currency_id !== book.currency_id ||
+        Math.abs(time - Date.parse(activityTime(next))) > 30_000 ||
+        priceDirection(next) !== direction
+      )
+        break;
+      end++;
+    }
+    const count = end - first;
+    if (count >= 3) {
+      const key = "group:" + events[end - 1].id;
+      const open = expanded.has(key);
+      rows.push({ key, event, count, expanded: open });
+      if (open) {
+        for (let i = first; i < end; i++)
+          rows.push({ key: events[i].id, event: events[i], nested: true });
+      }
+    } else {
+      for (let i = first; i < end; i++)
+        rows.push({ key: events[i].id, event: events[i] });
+    }
+    first = end;
+  }
+  return rows;
 }

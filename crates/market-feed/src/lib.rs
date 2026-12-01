@@ -1,6 +1,8 @@
 //! Bounded observed activity. Ingestion is independent of query enrichment and replication.
+mod deals;
 mod history;
 mod project;
+mod quotes;
 mod types;
 mod valuation;
 use market_hub_protocol::wire as w;
@@ -50,6 +52,7 @@ impl std::fmt::Display for FeedError {
 }
 impl std::error::Error for FeedError {}
 struct Shared {
+    reader: ReplicaReader,
     history: Mutex<history::History>,
     changed: watch::Sender<bool>,
     stopped: CancellationToken,
@@ -86,6 +89,7 @@ impl FeedService {
         }
         let changes = reader.entity_changes();
         let handle = FeedHandle(Arc::new(Shared {
+            reader: reader.clone(),
             history: Mutex::new(history::History::new(config)),
             changed: watch::channel(false).0,
             stopped: CancellationToken::new(),
@@ -310,12 +314,15 @@ impl FeedHandle {
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
         }
-        let page = self
+        let mut page = self
             .0
             .history
             .lock()
             .map_err(|_| FeedError::Stopped)?
             .query_after(query, after)?;
+        if query.filters.below_estimate {
+            deals::retain_active(&self.0.reader, &mut page.events)?;
+        }
         if query.include_valuation {
             // A cold estimate never blocks ingestion. Cancelled callers release admission.
             tokio::select! {biased;
@@ -325,6 +332,10 @@ impl FeedHandle {
         }
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
+        }
+        if query.filters.below_estimate {
+            page.events.retain(|event| deals::below_estimate(event));
+            deals::retain_active(&self.0.reader, &mut page.events)?;
         }
         // Reject resets/evictions observed while enrichment was running.
         self.0
@@ -355,6 +366,7 @@ impl FeedHandle {
         let current = self.read(&query, query.after).await?;
         Ok(FeedWatch {
             handle: self.clone(),
+            next_deals_read: query.filters.below_estimate.then(deals::next_refresh),
             query,
             current,
             changed,
@@ -366,6 +378,7 @@ pub struct FeedWatch {
     handle: FeedHandle,
     query: FeedQuery,
     current: FeedPage,
+    next_deals_read: Option<tokio::time::Instant>,
     changed: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -380,6 +393,27 @@ impl FeedWatch {
         }
     }
     pub async fn changed(&mut self) -> Result<&FeedPage, FeedError> {
+        if let Some(mut next) = self.next_deals_read {
+            loop {
+                tokio::select! {biased;
+                    _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),
+                    _=tokio::time::sleep_until(next)=>{},
+                }
+                let page = self.handle.read(&self.query, None).await?;
+                next = deals::next_refresh();
+                self.next_deals_read = Some(next);
+                if page.cursor.epoch != self.current.cursor.epoch
+                    || !page.events.iter().map(|e| e.id).eq(self
+                        .current
+                        .events
+                        .iter()
+                        .map(|e| e.id))
+                {
+                    self.current = page;
+                    return Ok(&self.current);
+                }
+            }
+        }
         // Bound empty checkpoint traffic as well as event bursts; drain paged backlog immediately.
         if !self.current.more {
             self.coalesce().await?;

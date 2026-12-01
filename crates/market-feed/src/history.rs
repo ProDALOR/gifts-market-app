@@ -1,5 +1,28 @@
 use crate::*;
 use std::collections::{HashSet, VecDeque};
+
+const MAX_SALE_AGE_MS: i64 = 60 * 60 * 1000;
+
+/// Use execution time for age, then let it advance with the observer's monotonic clock.
+fn recent(event: &Activity, now: tokio::time::Instant) -> bool {
+    if event.kind != ActivityKind::Sold {
+        return true;
+    }
+    let Some(executed) = event.order.executed_at else {
+        return false;
+    };
+    let elapsed = i64::try_from(
+        now.saturating_duration_since(event.observation.1)
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    let age = event
+        .observed_at
+        .as_millisecond()
+        .saturating_sub(executed.as_millisecond())
+        .saturating_add(elapsed);
+    (0..=MAX_SALE_AGE_MS).contains(&age)
+}
 type Execution = (
     market_gifts::VenueId,
     market_gifts::OrderId,
@@ -23,6 +46,7 @@ pub(crate) struct History {
     events: VecDeque<Arc<Activity>>,
     config: FeedConfig,
     executions: HashSet<Execution>,
+    quotes: quotes::Quotes,
 }
 impl History {
     pub fn new(config: FeedConfig) -> Self {
@@ -34,6 +58,7 @@ impl History {
             events: VecDeque::new(),
             config,
             executions: HashSet::new(),
+            quotes: Default::default(),
         }
     }
     /// Return old ownership so the caller can release it outside the history lock.
@@ -56,10 +81,16 @@ impl History {
     }
     pub fn append(&mut self, mut event: Activity) -> bool {
         self.trim();
-        if let Some(key) = execution(&event) {
-            if !self.executions.insert(key) {
-                return false;
-            }
+        if !recent(&event, tokio::time::Instant::now()) {
+            return false;
+        }
+        if let Some(key) = execution(&event)
+            && !self.executions.insert(key)
+        {
+            return false;
+        }
+        if !self.quotes.should_publish(&mut event) {
+            return false;
         }
         self.sequence = self
             .sequence
@@ -110,11 +141,50 @@ impl History {
             self.events
                 .partition_point(|event| event.id.sequence < before.sequence)
         });
+        let now = tokio::time::Instant::now();
+        let matches = |event: &Activity| recent(event, now) && query.filters.matches(event);
+        if query.filters.below_estimate {
+            let mut seen = HashSet::new();
+            let mut candidates = Vec::new();
+            for event in self.events.iter().rev() {
+                if !matches(event)
+                    || !matches!(event.kind, ActivityKind::Listed | ActivityKind::Repriced)
+                {
+                    continue;
+                }
+                let order = &event.order;
+                if !seen.insert((&order.book.venue_id, &order.id)) {
+                    continue;
+                }
+                if !matches!(order.target, market_gifts::GiftTarget::Gift { .. })
+                    || event
+                        .previous_price
+                        .as_ref()
+                        .is_some_and(|previous| previous.decimal() <= order.price.decimal())
+                {
+                    continue;
+                }
+                candidates.push(event.clone());
+                if candidates.len() == query.limit as usize {
+                    break;
+                }
+            }
+            candidates.reverse();
+            return Ok(FeedPage {
+                include_valuation: true,
+                events: candidates,
+                cursor: FeedCursor {
+                    epoch: self.epoch,
+                    sequence: self.sequence,
+                },
+                more: false,
+            });
+        }
         let mut events = Vec::new();
         let mut more = false;
         if after.is_some() {
             for event in self.events.range(start..end) {
-                if !query.filters.matches(event) {
+                if !matches(event) {
                     continue;
                 }
                 if events.len() == query.limit as usize {
@@ -125,7 +195,7 @@ impl History {
             }
         } else {
             for event in self.events.range(start..end).rev() {
-                if !query.filters.matches(event) {
+                if !matches(event) {
                     continue;
                 }
                 if events.len() == query.limit as usize {

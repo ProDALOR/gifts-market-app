@@ -1,19 +1,17 @@
 import type { LiveSocket, LiveFrame } from "../live-socket.ts";
 import { ApiFailure } from "../api-error.ts";
 import { activityQuery, normalizeActivityFilters } from "./model.ts";
-import type {
-  ActivityEvent,
-  ActivityFilters,
-  ActivityPage,
-  ActivityQuery,
-} from "./model.ts";
+import type { ActivityEvent, ActivityFilters, ActivityQuery } from "./model.ts";
 export const MAX_ACTIVITY_EVENTS = 4096;
+const MAX_PENDING_EVENTS = 512;
 type Transport = Pick<
   LiveSocket,
   "subscribe" | "remember" | "request" | "retry"
 >;
 export type ActivityState = {
   events: ActivityEvent[];
+  pendingCount: number;
+  pendingOverflow: boolean;
   status:
     | "Connecting"
     | "Reconnecting"
@@ -30,6 +28,8 @@ export type ActivityState = {
 };
 const initial = (): ActivityState => ({
   events: [],
+  pendingCount: 0,
+  pendingOverflow: false,
   status: "Connecting",
   ready: false,
   loadingMore: false,
@@ -49,6 +49,10 @@ export class ActivityController {
   private page?: AbortController;
   private generation = 0;
   private active = false;
+  private pending: ActivityEvent[] = [];
+  private deals: ActivityEvent[] = [];
+  private replacing = false;
+  private paused = false;
   private readonly id = "activity.watch";
   constructor(private socket: Transport) {}
   readonly getSnapshot = () => this.state;
@@ -81,9 +85,12 @@ export class ActivityController {
     if (key !== this.key) {
       this.key = key;
       this.cursor = null;
+      this.pending = [];
+      this.deals = [];
       this.state = initial();
     }
     this.query = activityQuery(filters);
+    this.replacing = filters.below_estimate === true;
     this.active = true;
     const generation = this.generation;
     this.publish({ status: "Connecting", ready: false, error: "" });
@@ -91,7 +98,7 @@ export class ActivityController {
       {
         type: "feed.watch",
         id: this.id,
-        params: { ...this.query, after: this.cursor },
+        params: { ...this.query, after: this.replacing ? null : this.cursor },
       },
       (frame, command) => {
         if (
@@ -123,9 +130,11 @@ export class ActivityController {
     this.cancelPage();
     if (this.state.loadingMore) this.publish({ loadingMore: false });
   }
-  private reset() {
+  private reset(notice = "Feed history changed. Showing the latest activity.") {
     this.cancelPage();
     this.cursor = null;
+    this.pending = [];
+    this.deals = [];
     this.socket.remember({
       type: "feed.watch",
       id: this.id,
@@ -136,7 +145,9 @@ export class ActivityController {
       loadingMore: false,
       hasMore: false,
       pageError: "",
-      notice: "Feed history changed. Showing the latest activity.",
+      notice,
+      pendingCount: 0,
+      pendingOverflow: false,
       status: "Reconnecting",
     });
   }
@@ -159,7 +170,9 @@ export class ActivityController {
       return;
     }
     if (frame.type !== "feed.snapshot" && frame.type !== "feed.events") return;
-    const baseline = frame.type === "feed.snapshot" && !after;
+    const baseline =
+      frame.type === "feed.snapshot" &&
+      (this.replacing ? !this.cursor : !after);
     if (baseline) {
       this.cancelPage();
     }
@@ -167,33 +180,62 @@ export class ActivityController {
     this.socket.remember({
       type: "feed.watch",
       id: this.id,
-      params: { ...this.query!, after: this.cursor },
+      params: { ...this.query!, after: this.replacing ? null : this.cursor },
     });
-    const events = this.merge(
-      baseline ? [] : this.state.events,
-      frame.data,
-      true,
-    );
+    let events = this.state.events;
+    let pendingOverflow = this.state.pendingOverflow;
+    if (this.replacing) {
+      this.deals = [...frame.data.events].reverse();
+      if (baseline || (!this.paused && !this.pending.length)) {
+        events = this.deals;
+        this.pending = [];
+      } else {
+        const current = new Set(this.deals.map((event) => event.id));
+        const visible = new Set(events.map((event) => event.id));
+        events = events.filter((event) => current.has(event.id));
+        this.pending = this.deals.filter((event) => !visible.has(event.id));
+      }
+    } else if (baseline) {
+      this.pending = [];
+      pendingOverflow = false;
+      events = this.merge([], frame.data.events, true);
+    } else if ((this.paused && events.length > 0) || this.pending.length) {
+      if (frame.data.events.length) {
+        const visible = new Set(events.map((event) => event.id));
+        const incoming = frame.data.events.filter(
+          (event) => !visible.has(event.id),
+        );
+        const pending = this.merge(this.pending, incoming, true);
+        pendingOverflow ||= pending.length > MAX_PENDING_EVENTS;
+        this.pending = pending.slice(0, MAX_PENDING_EVENTS);
+      }
+    } else {
+      events = this.merge(events, frame.data.events, true);
+    }
     const capped = events.length >= MAX_ACTIVITY_EVENTS;
     if (capped) this.cancelPage();
     this.publish({
       events,
+      pendingCount: this.pending.length,
+      pendingOverflow,
       ready: true,
       error: "",
       status: !baseline && frame.data.more ? "Catching up" : "Live",
-      ...(baseline
-        ? { hasMore: frame.data.more, loadingMore: false, pageError: "" }
+      ...(baseline || this.replacing
+        ? {
+            hasMore: !this.replacing && frame.data.more,
+            loadingMore: false,
+            pageError: "",
+          }
         : {}),
       ...(capped ? { hasMore: false, loadingMore: false, pageError: "" } : {}),
     });
   }
   /** Incoming pages are chronological; visible rows are newest first. Never compare opaque IDs. */
-  private merge(old: ActivityEvent[], page: ActivityPage, newer: boolean) {
-    if (!page.events.length) return old;
+  private merge(old: ActivityEvent[], rows: ActivityEvent[], newer: boolean) {
+    if (!rows.length) return old;
     const ids = new Set(old.map((event) => event.id));
-    const incoming = page.events
-      .filter((event) => !ids.has(event.id))
-      .reverse();
+    const incoming = rows.filter((event) => !ids.has(event.id)).reverse();
     if (!incoming.length) return old;
     return (newer ? [...incoming, ...old] : [...old, ...incoming]).slice(
       0,
@@ -222,7 +264,7 @@ export class ActivityController {
       );
       if (!this.active || generation !== this.generation || this.page !== abort)
         return;
-      const events = this.merge(this.state.events, page, false);
+      const events = this.merge(this.state.events, page.events, false);
       this.publish({
         events,
         hasMore: page.more && events.length < MAX_ACTIVITY_EVENTS,
@@ -246,6 +288,30 @@ export class ActivityController {
         this.publish({ loadingMore: false });
       }
     }
+  };
+  readonly setPaused = (paused: boolean) => {
+    this.paused = paused;
+  };
+  readonly reveal = () => {
+    if (!this.pending.length) return;
+    if (this.state.pendingOverflow) {
+      this.reset("");
+      this.retry();
+      return;
+    }
+    const events = this.replacing
+      ? this.deals
+      : this.merge(this.state.events, [...this.pending].reverse(), true);
+    if (events.length >= MAX_ACTIVITY_EVENTS) this.cancelPage();
+    this.pending = [];
+    this.publish({
+      events,
+      pendingCount: 0,
+      pendingOverflow: false,
+      ...(events.length >= MAX_ACTIVITY_EVENTS
+        ? { hasMore: false, loadingMore: false }
+        : {}),
+    });
   };
   readonly retry = () => this.socket.retry(this.id);
 }

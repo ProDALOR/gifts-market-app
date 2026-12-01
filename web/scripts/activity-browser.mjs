@@ -84,7 +84,7 @@ const patterns = [
 const event = (n, kind = "listed") => ({
   id: cursor(n),
   kind,
-  observed_at: new Date(Date.now() - n * 1000).toISOString(),
+  observed_at: new Date(Date.now() - n * 31_000).toISOString(),
   order: {
     id: `order-${n % 10}`,
     kind:
@@ -93,7 +93,7 @@ const event = (n, kind = "listed") => ({
     quantity: 1,
     observed_at: new Date().toISOString(),
     ...(kind === "sold"
-      ? { executed_at: new Date(Date.now() - 3 * 86400_000).toISOString() }
+      ? { executed_at: new Date(Date.now() - n * 31_000).toISOString() }
       : {}),
     book: { collection_id: "gift", currency_id: "GRAM", venue_id: "venue" },
     target: kind.startsWith("bid_")
@@ -262,19 +262,24 @@ try {
           send(socket, {
             type: "feed.snapshot",
             id: frame.id,
-            data: frame.params.after
-              ? pageData([event(101)], 101)
-              : pageData(
-                  Array.from({ length: 60 }, (_, i) =>
-                    event(
-                      i + 41,
-                      frame.params.filters.kinds[0] ||
-                        (i % 5 === 0 ? "repriced" : "listed"),
+            data: frame.params.filters.below_estimate
+              ? pageData([event(201, "repriced")], 201)
+              : frame.params.after
+                ? pageData([], 150)
+                : pageData(
+                    Array.from({ length: 60 }, (_, i) =>
+                      event(
+                        i + 41,
+                        frame.params.filters.kinds.length === 1
+                          ? frame.params.filters.kinds[0]
+                          : i % 5 === 0
+                            ? "repriced"
+                            : "listed",
+                      ),
                     ),
+                    100,
+                    true,
                   ),
-                  100,
-                  true,
-                ),
           });
         }
         if (frame.type === "request" && frame.method === "feed.query") {
@@ -351,6 +356,17 @@ try {
           .querySelector('[aria-label="Feed events"]')
           ?.getAttribute("data-order-count") === "60",
     );
+    assert.equal(
+      await page
+        .locator(".activity-timeline")
+        .evaluate(
+          (element) =>
+            getComputedStyle(element).gridTemplateColumns.split(" ").length,
+        ),
+      1,
+      "Feed uses a single timeline column even on desktop",
+    );
+    assert.equal(watches.at(-1).params.filters.significant_only, true);
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
     assert.equal(
       watches.length,
@@ -367,7 +383,10 @@ try {
       await page.locator('.app-navigation [aria-current="page"]').textContent(),
       "Feed",
     );
-    await page.locator(".activity-card .card-open").first().click();
+    await page
+      .locator(".activity-row-trigger[aria-haspopup=dialog]")
+      .first()
+      .click();
     await page.getByRole("dialog").waitFor();
     await page
       .getByRole("link", { name: "View model asks", exact: true })
@@ -415,7 +434,10 @@ try {
       0,
       "Programmatic scrolling is not a paging gesture",
     );
-    await page.locator(".activity-card .card-open").last().click();
+    await page
+      .locator(".activity-row-trigger[aria-haspopup=dialog]")
+      .last()
+      .click();
     await page.getByRole("dialog").waitFor();
     await page
       .getByRole("dialog")
@@ -446,14 +468,15 @@ try {
     );
     assert.equal(requests.length, 1);
     const anchor = await page.evaluate(() => {
-      const card = [...document.querySelectorAll(".activity-card")].find(
+      const card = [...document.querySelectorAll(".activity-row")].find(
         (card) => {
           const r = card.getBoundingClientRect();
           return r.top >= 0 && r.bottom < innerHeight - 80;
         },
       );
       return {
-        name: card.querySelector("button.card-open").getAttribute("aria-label"),
+        id: card.querySelector("button.activity-row-trigger").dataset
+          .activityId,
         top: card.getBoundingClientRect().top,
       };
     });
@@ -462,14 +485,15 @@ try {
       id: live.id,
       data: pageData([event(101, "sold")], 101),
     });
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector('[aria-label="Feed events"]')
-          ?.getAttribute("data-order-count") === "61",
+    await page
+      .getByRole("button", { name: "1 new update", exact: true })
+      .waitFor();
+    assert.equal(
+      await page.locator(".activity-timeline").getAttribute("data-order-count"),
+      "60",
     );
     const shifted = await page
-      .getByRole("button", { name: anchor.name, exact: true })
+      .locator(`[data-activity-id="${anchor.id}"]`)
       .evaluate((button) => button.closest("li").getBoundingClientRect().top);
     assert.ok(
       Math.abs(shifted - anchor.top) <= 1,
@@ -481,7 +505,7 @@ try {
       () =>
         document
           .querySelector('[aria-label="Feed events"]')
-          ?.getAttribute("data-order-count") === "101",
+          ?.getAttribute("data-order-count") === "100",
     );
     assert.equal(requests[0].params.before, cursor(41));
     // Empty progress checkpoints, then transport loss: resume from checkpoint, retaining older pages.
@@ -496,16 +520,24 @@ try {
       () =>
         document
           .querySelector('[aria-label="Feed events"]')
-          ?.getAttribute("data-order-count") === "101",
+          ?.getAttribute("data-order-count") === "100",
     );
     for (let i = 0; i < 100 && watches.length < 2; i++)
       await page.waitForTimeout(100);
     assert.ok(watches.length >= 2, "Reconnected watch starts");
     assert.equal(watches.at(-1).params.after, cursor(150));
     assert.equal(requests.length, 1);
-    // Restore visible controls and switch filters, then ignore old operations.
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await page.getByRole("button", { name: "Sold", exact: true }).click();
+    await page
+      .getByRole("button", { name: "1 new update", exact: true })
+      .click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(".activity-timeline")
+          ?.getAttribute("data-order-count") === "101" && scrollY === 0,
+    );
+    await page.getByRole("button", { name: "Sales", exact: true }).click();
+    await page.getByRole("link", { name: "Market history" }).waitFor();
     await page.waitForFunction(
       () =>
         document
@@ -528,6 +560,7 @@ try {
       await page.locator(".activity-notice").textContent(),
       /history changed/,
     );
+    await page.getByRole("button", { name: "Filters", exact: true }).click();
     await page
       .getByRole("button", { name: "Resistance Dog", exact: true })
       .click();
@@ -543,11 +576,28 @@ try {
       .click();
     assert.deepEqual(watches.at(-1).params.filters.models, []);
     const cellsFit = await page
-      .locator(".activity-card-meta")
+      .locator(".activity-meta")
       .evaluateAll((nodes) =>
         nodes.every((node) => node.scrollWidth <= node.clientWidth + 1),
       );
     assert.ok(cellsFit, "Event labels and discounts fit compact cards");
+    await page
+      .getByRole("checkbox", { name: "Active asks below estimate" })
+      .check();
+    await page.waitForURL(/below=1/);
+    await page.getByText("20% below estimate", { exact: true }).waitFor();
+    assert.equal(watches.at(-1).params.filters.below_estimate, true);
+    send(live.socket, {
+      type: "feed.events",
+      id: live.id,
+      data: pageData([], 202),
+    });
+    await page.getByText("No recent active asks below estimate").waitFor();
+    await page
+      .getByRole("checkbox", { name: "Active asks below estimate" })
+      .uncheck();
+    await page.getByRole("button", { name: "Filters", exact: false }).click();
+    await page.locator(".activity-row").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
     const last = live.id;
     await page.getByRole("link", { name: "Market", exact: true }).click();
@@ -557,7 +607,7 @@ try {
       "Leaving feed releases its subscription",
     );
     await page.getByRole("link", { name: "Feed", exact: true }).click();
-    await page.locator(".activity-card").first().waitFor();
+    await page.locator(".activity-row").first().waitFor();
     assert.equal(
       watches.at(-1).params.after,
       cursor(100),
@@ -585,13 +635,33 @@ try {
     await page
       .getByRole("button", { name: "Clear filters", exact: true })
       .click();
-    await page.locator(".activity-card").first().waitFor();
+    await page.locator(".activity-row").first().waitFor();
     assert.equal(watches.length, beforeInvalidLink + 1);
+    const observed = new Date().toISOString();
+    send(live.socket, {
+      type: "feed.events",
+      id: live.id,
+      data: pageData(
+        [501, 502, 503].map((id) => ({
+          ...event(id, "repriced"),
+          observed_at: observed,
+        })),
+        503,
+      ),
+    });
+    const burst = page.getByRole("button", { name: /3 prices cut/ });
+    await burst.waitFor();
+    assert.equal(await burst.getAttribute("aria-expanded"), "false");
+    await burst.click();
+    assert.equal(await burst.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.locator(".activity-nested").count(), 3);
+    await burst.click();
+    assert.equal(await page.locator(".activity-nested").count(), 0);
     assert.deepEqual(errors, []);
     await page.close();
   }
   console.log(
-    "Feed mobile/desktop: cards, details, filters, live paging, reconnect, reset and navigation passed.",
+    "Feed mobile/desktop: timeline, details, filters, queued updates, live paging, reconnect, reset and navigation passed.",
   );
 } finally {
   await browser?.close();

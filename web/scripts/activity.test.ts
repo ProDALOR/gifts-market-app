@@ -8,6 +8,8 @@ import {
   emptyFilters,
   discount,
   activityTime,
+  activityRows,
+  activityLabel,
   normalizeActivityFilters,
 } from "../src/activity/model.ts";
 import type { ActivityEvent, ActivityPage } from "../src/activity/model.ts";
@@ -416,4 +418,101 @@ test("late sales show execution age and zero discount stays compact and neutral"
   });
   assert.equal(mark?.text, "0%");
   assert.match(mark!.description, /^At the estimate/);
+});
+
+test("viewing older rows queues arrivals across paging and reconnect", async () => {
+  const s = setup();
+  s.send("feed.snapshot", page([5, 6], 6, true));
+  s.controller.setPaused(true);
+  const older = s.controller.loadMore();
+  s.send("feed.events", page([7, 8], 8));
+  const state = () => s.controller.getSnapshot();
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [6, 5].map(cursor),
+  );
+  assert.equal(state().pendingCount, 2);
+  s.requests[0].resolve(page([3, 4], 999));
+  await older;
+  s.reconnect();
+  s.send("feed.snapshot", page([8, 9], 9));
+  assert.equal(state().pendingCount, 3);
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [6, 5, 4, 3].map(cursor),
+  );
+  s.controller.setPaused(false);
+  s.controller.reveal();
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [9, 8, 7, 6, 5, 4, 3].map(cursor),
+  );
+  assert.equal(state().pendingCount, 0);
+});
+
+test("below-estimate updates replace eligibility while keeping new asks queued", () => {
+  const s = setup();
+  s.controller.start({ ...emptyFilters(), below_estimate: true });
+  s.send("feed.snapshot", page([1, 2], 2));
+  s.controller.setPaused(true);
+  s.send("feed.events", page([2, 3], 3));
+  const state = () => s.controller.getSnapshot();
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [cursor(2)],
+  );
+  assert.equal(state().pendingCount, 1);
+  s.reconnect();
+  assert.equal(s.remembered, null);
+  s.send("feed.snapshot", page([3, 4], 4));
+  assert.deepEqual(state().events, []);
+  assert.equal(state().pendingCount, 2);
+  s.controller.reveal();
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [4, 3].map(cursor),
+  );
+  assert.equal(state().hasMore, false);
+});
+
+test("burst headers only combine adjacent events in the same scope and direction", () => {
+  const drops = [5, 4, 3].map((n) => ({
+    ...event(n),
+    kind: "repriced" as const,
+    previous_price: "10",
+  }));
+  const increase = { ...drops[0], id: cursor(6), previous_price: "7" };
+  const older = {
+    ...drops[0],
+    id: cursor(2),
+    observed_at: "2026-11-28T23:59:00Z",
+  };
+  const otherBook = {
+    ...drops[0],
+    id: cursor(1),
+    order: {
+      ...drops[0].order,
+      book: { ...drops[0].order.book, currency_id: "XTR" },
+    },
+  };
+  const events = [increase, ...drops, older, otherBook];
+  const groupKey = "group:" + cursor(3);
+  assert.deepEqual(
+    activityRows(events, new Set()).map((row) => row.key),
+    [cursor(6), groupKey, cursor(2), cursor(1)],
+  );
+  assert.deepEqual(
+    activityRows(events, new Set([groupKey])).map((row) => row.key),
+    [
+      cursor(6),
+      groupKey,
+      cursor(5),
+      cursor(4),
+      cursor(3),
+      cursor(2),
+      cursor(1),
+    ],
+  );
+  assert.equal(activityLabel(drops[0]), "Price cut");
+  assert.equal(activityLabel(increase), "Price raised");
 });

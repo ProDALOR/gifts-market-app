@@ -57,10 +57,23 @@ pub enum ActivityKind {
     BidRemoved,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 pub struct FeedFilters {
+    /// Hide routine condition changes and removals from the general timeline.
+    #[serde(skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "schema", schema(required = false))]
+    pub significant_only: bool,
+    /// Latest active, positively discounted asks among up to limit recent candidate quotes.
+    #[serde(skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "schema", schema(required = false))]
+    pub below_estimate: bool,
+
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub collections: Vec<CollectionId>,
@@ -87,6 +100,14 @@ impl FeedFilters {
     pub(crate) fn matches(&self, event: &Activity) -> bool {
         fn accepts<T: PartialEq>(selected: &[T], actual: &T) -> bool {
             selected.is_empty() || selected.contains(actual)
+        }
+        if self.significant_only
+            && (matches!(
+                event.kind,
+                ActivityKind::Updated | ActivityKind::Removed | ActivityKind::BidRemoved
+            ) || (event.kind == ActivityKind::BidChanged && event.previous_price.is_none()))
+        {
+            return false;
         }
         let order = &event.order;
         if !accepts(&self.collections, &order.book.collection_id)
@@ -158,6 +179,13 @@ impl FeedQuery {
         if self.limit == 0 || self.limit > 100 || (self.after.is_some() && self.before.is_some()) {
             return Err(crate::FeedError::Invalid(
                 "Use a limit of 1..=100 and at most one feed bound",
+            ));
+        }
+        if self.filters.below_estimate
+            && (self.after.is_some() || self.before.is_some() || !self.include_valuation)
+        {
+            return Err(crate::FeedError::Invalid(
+                "Below-estimate snapshots need valuation and do not accept feed bounds",
             ));
         }
         if [

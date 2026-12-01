@@ -45,13 +45,19 @@ pub(crate) fn activity(
             },
             order,
         ),
+        (Some(old), Some(order)) if old.book != order.book || old.kind != order.kind => (
+            if order.kind == K::Bid {
+                ActivityKind::BidPlaced
+            } else {
+                ActivityKind::Listed
+            },
+            order,
+        ),
         (Some(old), Some(order)) => {
-            if old.kind == order.kind
-                && old.price == order.price
+            if old.price == order.price
                 && old.quantity == order.quantity
                 && old.target == order.target
                 && old.expires_at == order.expires_at
-                && old.book == order.book
             {
                 return None;
             }
@@ -121,7 +127,10 @@ pub(crate) fn activity(
         kind,
         previous_price: before
             .as_ref()
-            .filter(|old| old.price != order.price)
+            .filter(|old| {
+                matches!(kind, ActivityKind::Repriced | ActivityKind::BidChanged)
+                    && old.price != order.price
+            })
             .map(|old| old.price.clone()),
         order: Arc::new(order),
         observed_at: jiff::Timestamp::from_millisecond(observed_at_ms).ok()?,

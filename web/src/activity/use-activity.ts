@@ -6,6 +6,8 @@ import { normalizeActivityFilters } from "./model";
 import type { ActivityFilters } from "./model";
 const disabled = {
   events: [],
+  pendingCount: 0,
+  pendingOverflow: false,
   status: "Choose filters",
   ready: false,
   hasMore: false,
@@ -32,5 +34,7 @@ export function useActivity(filters: ActivityFilters | null) {
     ...(filters ? state : disabled),
     loadMore: controller.loadMore,
     retry: controller.retry,
+    setPaused: controller.setPaused,
+    reveal: controller.reveal,
   };
 }

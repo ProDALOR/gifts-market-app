@@ -34,6 +34,10 @@ function subscribe(listener: () => void) {
 }
 const snapshot = () => now;
 
+export function useRelativeClock() {
+  return useSyncExternalStore(subscribe, snapshot);
+}
+
 export function RelativeAge({
   at,
   className = "execution-age",
@@ -45,7 +49,7 @@ export function RelativeAge({
   ago?: boolean;
   label?: string;
 }) {
-  const current = useSyncExternalStore(subscribe, snapshot);
+  const current = useRelativeClock();
   const timestamp = Date.parse(at);
   if (!Number.isFinite(timestamp)) return null;
   const age = compactAge(timestamp, current);

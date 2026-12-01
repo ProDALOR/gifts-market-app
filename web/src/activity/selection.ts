@@ -2,6 +2,8 @@ import type { TraitFilters } from "../market.ts";
 import { selectionFromParams, selectionParams } from "../market-selection.ts";
 import {
   activityKinds,
+  activityTabs,
+  activityTab,
   emptyFilters,
   normalizeActivityFilters,
 } from "./model.ts";
@@ -11,6 +13,7 @@ export type ActivityChoice = {
   venue: string;
   traits: TraitFilters;
   kinds: ActivityKind[];
+  belowEstimate?: boolean;
   error?: string;
 };
 export function readActivityChoice(params: URLSearchParams): ActivityChoice {
@@ -38,6 +41,7 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
         patterns: filters.patterns,
       },
       kinds: [...new Set(kinds)] as ActivityKind[],
+      ...(params.get("below") === "1" ? { belowEstimate: true } : {}),
     };
   } catch (error) {
     return {
@@ -60,6 +64,7 @@ export function activityParams(choice: ActivityChoice, currency: string) {
     },
   });
   params.delete("mode");
+  if (choice.belowEstimate) params.set("below", "1");
   if (choice.kinds.length)
     params.set("events", [...new Set(choice.kinds)].sort().join(","));
   return params;
@@ -87,7 +92,14 @@ export function activityFilters(
     collections: collection ? [collection] : [],
     currencies: [currency],
     venues: choice.venue ? [choice.venue] : [],
-    kinds: choice.kinds,
+    kinds: choice.belowEstimate
+      ? ["listed", "repriced"]
+      : choice.kinds.length
+        ? choice.kinds
+        : activityTabs.Latest,
+    significant_only:
+      !choice.belowEstimate && activityTab(choice.kinds) === "Latest",
+    below_estimate: choice.belowEstimate === true,
     models: traits.models || [],
     backdrops: traits.backdrops || [],
     patterns: traits.patterns || [],

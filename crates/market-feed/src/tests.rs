@@ -675,3 +675,140 @@ async fn source_lag_restarts_once_without_replaying_a_partial_buffered_suffix() 
     drop(fresh);
     rig.finish().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn small_price_changes_accumulate_and_a_day_only_publishes_a_new_change() {
+    let (_dir, writer) = replica();
+    let identity = writer.reader().snapshot_identity().unwrap();
+    let mut history = history::History::new(Default::default());
+    let make = |id: &str, before: Option<&str>, after: &str, mode| {
+        project::activity(
+            &market_replica::EntityChange {
+                before: before.map(|price| order(id, price, mode)),
+                after: Some(order(id, after, mode)),
+            },
+            identity,
+            tokio::time::Instant::now(),
+            1000,
+        )
+        .unwrap()
+    };
+    assert!(history.append(make("ask", None::<&str>, "100", 1)));
+    assert!(!history.append(make("ask", Some("100"), "99", 1)));
+    assert!(!history.append(make("ask", Some("99"), "98", 1)));
+    assert!(history.append(make("ask", Some("98"), "97.8", 1)));
+    let page = history.query(&FeedQuery::default()).unwrap();
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(
+        page.events[1].previous_price.as_ref().unwrap().as_str(),
+        "100"
+    );
+    assert!(history.append(make("bid", None::<&str>, "100", 2)));
+    assert!(!history.append(make("bid", Some("100"), "100.01", 2)));
+    tokio::time::advance(Duration::from_secs(24 * 3600)).await;
+    assert!(
+        history
+            .query(&FeedQuery::default())
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert!(!history.append(make("bid", Some("100.01"), "100", 2)));
+    assert!(history.append(make("bid", Some("100"), "100.02", 2)));
+    let page = history.query(&FeedQuery::default()).unwrap();
+    assert_eq!(page.events[0].kind, ActivityKind::BidChanged);
+    assert_eq!(
+        page.events[0].previous_price.as_ref().unwrap().as_str(),
+        "100"
+    );
+
+    let mut changed = make("bid", None::<&str>, "100.02", 2);
+    changed.kind = ActivityKind::BidChanged;
+    assert!(
+        !FeedFilters {
+            significant_only: true,
+            ..Default::default()
+        }
+        .matches(&changed)
+    );
+    assert!(FeedFilters::default().matches(&changed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn feed_sales_use_execution_time_for_admission_and_read_freshness() {
+    let (_dir, writer) = replica();
+    let identity = writer.reader().snapshot_identity().unwrap();
+    let mut history = history::History::new(Default::default());
+    let make = |id, age_ms: i64| {
+        project::activity(
+            &market_replica::EntityChange {
+                before: None,
+                after: Some(order(id, "10", 3)),
+            },
+            identity,
+            tokio::time::Instant::now(),
+            1000 + age_ms,
+        )
+        .unwrap()
+    };
+    assert!(!history.append(make("yesterday", 86_400_000)));
+    assert!(history.append(make("recent", 3_599_000)));
+    let page = history.query(&FeedQuery::default()).unwrap();
+    assert_eq!(page.events.len(), 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let next = history.query(&FeedQuery::default()).unwrap();
+    assert!(next.events.is_empty());
+    assert_eq!(next.cursor, page.cursor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
+    let mut rig = RunningFeed::new(Default::default()).await;
+    rig.start();
+    let normal = FeedQuery {
+        include_valuation: false,
+        ..Default::default()
+    };
+    let mut feed_watch = rig.feed.watch(normal.clone()).await.unwrap();
+    rig.apply("deal-listed", vec![listing("deal", "100")]);
+    feed_watch.changed().await.unwrap();
+    let event = feed_watch.current().events[0].clone();
+    event
+        .valuation
+        .set(FeedValuation::Value {
+            estimate: "110".into(),
+            observed_at: event.observed_at,
+            discount_percent: "9.09".into(),
+        })
+        .unwrap();
+    let deal_query = FeedQuery {
+        filters: FeedFilters {
+            below_estimate: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut deals = rig.feed.watch(deal_query.clone()).await.unwrap();
+    assert_eq!(deals.current().events.len(), 1);
+    assert!(!deals.current().more);
+    assert!(matches!(
+        rig.feed
+            .query(FeedQuery {
+                after: Some(deals.current().cursor),
+                ..deal_query
+            })
+            .await,
+        Err(FeedError::Invalid(_))
+    ));
+    // The active quote no longer describes the published deal, even without a new feed event.
+    rig.apply("quiet-price", vec![listing("deal", "101")]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), feed_watch.changed())
+            .await
+            .is_err()
+    );
+    assert!(deals.changed().await.unwrap().events.is_empty());
+    drop(feed_watch);
+    drop(deals);
+    rig.finish().await;
+}

@@ -54,6 +54,7 @@ export function VirtualGiftGrid<T>({
   className = "",
   label = "Gifts",
   busy,
+  placeholder,
   visible,
 }: {
   orders: T[];
@@ -62,6 +63,7 @@ export function VirtualGiftGrid<T>({
   className?: string;
   label?: string;
   busy: boolean;
+  placeholder?: ReactNode;
   visible: (start: number, end: number, anchor?: number) => void;
 }) {
   const host = useRef<HTMLUListElement>(null);
@@ -218,7 +220,7 @@ export function VirtualGiftGrid<T>({
           {render(item, rendered.start + index)}
         </Fragment>
       ))}
-      {!orders.length && busy && <GiftGridSkeleton />}
+      {!orders.length && busy && (placeholder ?? <GiftGridSkeleton />)}
     </ul>
   );
 }

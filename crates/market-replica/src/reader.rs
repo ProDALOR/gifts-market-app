@@ -30,6 +30,23 @@ fn decode(text: &str) -> Result<Continuation, Status> {
     serde_json::from_slice(&bytes).map_err(|_| Status::invalid_argument("invalid page token"))
 }
 impl ReplicaReader {
+    /// Resolve active orders from one published view, in the same order as the supplied keys.
+    pub fn active_orders<'a>(
+        &self,
+        keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Vec<Option<Arc<w::Entity>>>, Status> {
+        self.check_cancelled()?;
+        let view = self.view()?;
+        Ok(keys
+            .into_iter()
+            .map(|(venue, id)| {
+                view.state
+                    .entity(&crate::types::Key::order(venue.into(), id.into()))
+                    .cloned()
+            })
+            .collect())
+    }
+
     /// Public tokens contain validated keyset boundaries, never upstream credentials or view IDs.
     pub fn read(&self, request: w::ReadRequest) -> Result<ReadResult, Status> {
         self.read_inner(

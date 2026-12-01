@@ -71,3 +71,12 @@ test("scoped native IDs and resolved aliases work; unresolved aliases and oversi
     1,
   );
 });
+
+test("links preserve the below-estimate filter and constrain it to ask events", () => {
+  const selected = { ...choice(), belowEstimate: true };
+  const decoded = readActivityChoice(activityParams(selected, "GRAM"));
+  assert.equal(decoded.belowEstimate, true);
+  const filters = activityFilters(decoded, "gift", "GRAM");
+  assert.equal(filters.below_estimate, true);
+  assert.deepEqual(filters.kinds, ["listed", "repriced"]);
+});

@@ -42,7 +42,7 @@ impl<'a> From<&'a market_feed::FeedPage> for FeedResponse<'a> {
         }
     }
 }
-#[utoipa::path(post,path="/feed/query",operation_id="feed_query",tag="Feed",summary="Read recent observed market activity",description="Bounded process-local activity, not a durable trade journal. Canonical typed IDs filter collections, venues, currencies and gift traits. No bound selects the latest matching events. before pages older events using the first event ID; after resumes forward using the returned cursor. Events are chronological. more indicates another page in the requested direction; forward cursors advance through nonmatching changes. Initial/before results return the current forward resume cursor. Expired cursors, source gaps and dataset replacements return 409 restart_read. include_valuation enriches only returned concrete gifts using the shared gift_floor strategy with a cutoff relative to event observation; it never falls back to later prices. Cold enrichment has a two-second best-effort budget and may be omitted. Removed does not imply sold; only explicit executions produce sold events.",request_body=market_feed::FeedQuery,responses((status=200,body=FeedResponse),(status=400,body=crate::error::ErrorResponse),(status=409,body=crate::error::ErrorResponse),(status=429,body=crate::error::ErrorResponse),(status=503,body=crate::error::ErrorResponse)))]
+#[utoipa::path(post,path="/feed/query",operation_id="feed_query",tag="Feed",summary="Read recent observed market activity",description="Bounded process-local activity, not a durable trade journal. Canonical typed IDs filter collections, venues, currencies and gift traits. No bound selects the latest matching events. before pages older events using the first event ID; after resumes forward using the returned cursor. Events are chronological. more indicates another page in the requested direction; forward cursors advance through nonmatching changes. Initial/before results return the current forward resume cursor. Expired cursors, source gaps and dataset replacements return 409 restart_read. include_valuation enriches only returned concrete gifts using the shared gift_floor strategy with a cutoff relative to event observation; it never falls back to later prices. Cold enrichment has a two-second best-effort budget and may be omitted. Price moves publish after a change greater than 2% or after 24 hours since the last published quote. Only explicit executions from the last hour produce sold events. significant_only hides routine changes and removals. below_estimate returns a bounded snapshot of active, discounted asks and requires valuation without pagination bounds.",request_body=market_feed::FeedQuery,responses((status=200,body=FeedResponse),(status=400,body=crate::error::ErrorResponse),(status=409,body=crate::error::ErrorResponse),(status=429,body=crate::error::ErrorResponse),(status=503,body=crate::error::ErrorResponse)))]
 pub(crate) async fn query(
     state: actix_web::web::Data<crate::MarketApi>,
     query: actix_web::web::Json<market_feed::FeedQuery>,
@@ -63,6 +63,9 @@ mod tests {
     fn feed_schema_defaults_bounds_and_shared_order_payload_match_runtime() {
         use utoipa::OpenApi;
         let schema = serde_json::to_value(crate::ApiDoc::openapi()).unwrap();
+        let filters = &schema["components"]["schemas"]["FeedFilters"];
+        assert_eq!(filters["properties"]["significant_only"]["default"], false);
+        assert_eq!(filters["properties"]["below_estimate"]["default"], false);
         let query = &schema["components"]["schemas"]["FeedQuery"];
         assert!(
             query
