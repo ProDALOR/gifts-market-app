@@ -6,9 +6,10 @@ import { ShareIcon } from "./ui/icons";
 export function useSharing(context: TelegramContext, scope: string) {
   const session = useSession();
   const publicUrl = session.config?.public_url || undefined;
+  const botUsername = session.config?.bot_username || undefined;
   const controller = useMemo(
-    () => new SharingController(context.app, publicUrl),
-    [context.app, publicUrl],
+    () => new SharingController(context.app, publicUrl, botUsername),
+    [context.app, publicUrl, botUsername],
   );
   const state = useSyncExternalStore(controller.subscribe, controller.current);
   useEffect(() => () => controller.cancel(), [controller, scope]);

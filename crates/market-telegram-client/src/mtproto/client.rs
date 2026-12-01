@@ -618,7 +618,7 @@ mod tests {
             })
             .ok()
             .unwrap();
-        let payload = "v_Zj1jJTNEdGcuZ2lmdC41OTk5Mjc3NTYxMDYwNzg3MTY2JTdDYiUzRCU0MG5hbWUlM0FCbGFjayZjdXJyZW5jeT1HUkFNJm1vZGU9YXNrJnNvcnQ9cHJpY2VfYXNj";
+        let payload = "market-asks__c-MythMask__b-Black__sort-price-asc";
         let reply = Reply {
             buttons: vec![vec![crate::ReplyButton::OpenApp {
                 text: "Open market".into(),

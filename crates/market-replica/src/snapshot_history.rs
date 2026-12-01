@@ -247,13 +247,22 @@ impl Retention {
                 .iter()
                 .rposition(|entry| entry.at <= cutoff)
                 .unwrap_or(0);
-            // Prefer the freshest eligible root. A previous root can share
-            // more with the live view after a large change reverses.
-            if anchor < remove
-                && (self.compact(config, anchor, view, captured)
-                    || (anchor > 0 && self.compact(config, 0, view, captured)))
-            {
-                return;
+            if anchor < remove {
+                // Keep the fast paths. If both fail, root sharing may still
+                // allow an intermediate frame to survive a burst. Search the
+                // bounded retained window before discarding the delayed history.
+                if self.compact(config, anchor, view, captured, true)
+                    || (anchor > 0 && self.compact(config, 0, view, captured, anchor > 1))
+                {
+                    return;
+                }
+                // Each candidate's immediate successor has already failed
+                // alone. A pair has even less room for that successor's delta.
+                for candidate in (1..anchor).rev() {
+                    if self.compact(config, candidate, view, captured, false) {
+                        return;
+                    }
+                }
             }
         }
         self.entries.drain(..remove);
@@ -266,6 +275,7 @@ impl Retention {
         anchor: usize,
         view: &ReplicaView,
         captured: bool,
+        consider_successor: bool,
     ) -> bool {
         let mut first = self.entries[anchor].clone();
         let latest = self.entries.len() - 1;
@@ -273,7 +283,7 @@ impl Retention {
         let pair = self
             .entries
             .get(successor)
-            .filter(|_| config.max_snapshots >= 2)
+            .filter(|_| consider_successor && config.max_snapshots >= 2)
             .and_then(|second| {
                 let between = second.watermark - first.watermark;
                 // Small transitions used a conservative allocation estimate.
@@ -557,5 +567,7 @@ impl Drop for SnapshotHistoryTask {
     }
 }
 
+#[cfg(test)]
+mod benchmark;
 #[cfg(test)]
 mod tests;

@@ -6,6 +6,13 @@ import {
 } from "./market-selection.ts";
 import type { MarketSelection } from "./market-selection.ts";
 import type { PortfolioSort } from "./portfolio/model.ts";
+import {
+  activityParams,
+  activitySelectionKeys,
+  readActivityChoice,
+} from "./activity/selection.ts";
+import type { ActivityChoice } from "./activity/selection.ts";
+import { readableLaunch, readableLaunchParams } from "./launch-codec.ts";
 export type PortfolioLink = {
   user_id: number;
   currency_id: string;
@@ -21,6 +28,7 @@ export type PortfolioLink = {
 export type Target =
   | { type: "gift"; slug: string; currency_id: string }
   | { type: "market"; selection: MarketSelection }
+  | { type: "feed"; choice: ActivityChoice; currency_id: string }
   | { type: "portfolio"; target: PortfolioLink };
 const currency = (value: string) =>
   ({ TON: "GRAM", STARS: "XTR" })[value.toUpperCase()] ?? value.toUpperCase();
@@ -55,6 +63,14 @@ export function targetParams(target: Target): URLSearchParams {
       selectionFromParams(selectionParams(target.selection)),
     ))
       p.append(k, v);
+  } else if (target.type === "feed") {
+    const selectedCurrency = currency(target.currency_id);
+    const params = activityParams(target.choice, selectedCurrency);
+    const checked = readActivityChoice(params);
+    if (target.choice.error || checked.error)
+      throw Error(target.choice.error || checked.error);
+    p = new URLSearchParams({ t: "feed" });
+    for (const [key, value] of params) p.append(key, value);
   } else if (target.type === "gift") {
     const checked = selectionFromParams(
       new URLSearchParams({
@@ -112,6 +128,13 @@ export function targetFromParams(input: URLSearchParams): Target {
           : "market");
   p.delete("t");
   p.set("currency", currency(p.get("currency") || "GRAM"));
+  if (type === "feed") {
+    if ([...p.keys()].some((key) => !activitySelectionKeys.has(key)))
+      throw Error("Invalid feed target");
+    const choice = readActivityChoice(p);
+    if (choice.error) throw Error(choice.error);
+    return { type, choice, currency_id: p.get("currency")! };
+  }
   if (
     (type === "gift" || type === "market") &&
     [...p.keys()].some(
@@ -177,49 +200,30 @@ export function targetFromParams(input: URLSearchParams): Target {
     },
   };
 }
-export function encodeTarget(target: Target, limit = 512): string | null {
+const LAUNCH_LIMIT = 512;
+
+export function encodeTarget(
+  target: Target,
+  limit = LAUNCH_LIMIT,
+): string | null {
   try {
-    const bytes = new TextEncoder().encode(targetParams(target).toString());
-    if (bytes.length > Math.floor(((limit - 2) * 3) / 4)) return null;
-    const result =
-      "t_" +
-      btoa(String.fromCharCode(...bytes))
-        .replaceAll("+", "-")
-        .replaceAll("/", "_")
-        .replace(/=+$/, "");
-    return result.length <= limit ? result : null;
+    return readableLaunch(targetParams(target), Math.min(limit, LAUNCH_LIMIT));
   } catch {
     return null;
   }
 }
 export function decodeTarget(value: string): Target | null {
-  if (value.length > 512) return null;
+  if (value.length > LAUNCH_LIMIT) return null;
   try {
-    if (/^portfolio_\d+$/.test(value))
-      return targetFromParams(
-        new URLSearchParams({
-          t: "portfolio",
-          user: String(Number(value.slice(10))),
-        }),
-      );
-    if (!/^[tvp]_[A-Za-z0-9_-]+$/.test(value)) return null;
-    const bytes = Uint8Array.from(
-      atob(value.slice(2).replaceAll("-", "+").replaceAll("_", "/")),
-      (c) => c.charCodeAt(0),
-    );
-    const p = new URLSearchParams(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-    );
-    if (value.startsWith("v_") || value.startsWith("p_")) {
-      if (p.has("t")) return null;
-      p.set("t", value.startsWith("v_") ? "market" : "portfolio");
-    } else if (!p.has("t")) return null;
-    return targetFromParams(p);
+    const params = readableLaunchParams(value);
+    return params ? targetFromParams(params) : null;
   } catch {
     return null;
   }
 }
-export function targetInlineQuery(target: Target): string {
+export function targetInlineQuery(
+  target: Exclude<Target, { type: "feed" }>,
+): string {
   const p = targetParams(target);
   if (target.type === "gift") return `${p.get("gift")} ${p.get("currency")}`;
   p.delete("t");
@@ -238,6 +242,8 @@ export function targetWebsiteUrl(target: Target, origin: string): string {
   if (target.type === "portfolio") {
     url.pathname = `${url.pathname.replace(/\/$/, "")}/portfolio/${target.target.user_id}`;
     p.delete("user");
+  } else if (target.type === "feed") {
+    url.pathname = `${url.pathname.replace(/\/$/, "")}/feed`;
   }
   // An explicit attribute scope prevents Telegram launch state leaking into a direct gift URL.
   if (target.type === "gift") p.set("f", "");
@@ -250,7 +256,7 @@ function botBase(username: string): URL {
   return new URL(`https://t.me/${username}`);
 }
 export function targetBotUrl(
-  target: Target,
+  target: Exclude<Target, { type: "feed" }>,
   username: string,
   origin?: string,
 ): string {

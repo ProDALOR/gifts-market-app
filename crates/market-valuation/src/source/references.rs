@@ -16,7 +16,13 @@ struct Reference {
 #[derive(Default)]
 pub(super) struct ReferenceCache {
     // Keep only reference metadata. Idle valuations must not pin old database versions.
-    entries: std::sync::Mutex<(u64, BTreeMap<SnapshotPolicy, Reference>)>,
+    entries: std::sync::Mutex<References>,
+}
+#[derive(Default)]
+struct References {
+    used: u64,
+    by_policy: BTreeMap<SnapshotPolicy, Reference>,
+    warned_at: Option<Instant>,
 }
 impl ReferenceCache {
     pub fn select(
@@ -53,9 +59,9 @@ impl ReferenceCache {
             .entries
             .lock()
             .map_err(|_| crate::ValuationError::unavailable("Snapshot selection is unavailable"))?;
-        cache.0 = cache.0.wrapping_add(1);
-        let used = cache.0;
-        let cached = cache.1.get_mut(&policy).filter(|entry| {
+        cache.used = cache.used.wrapping_add(1);
+        let used = cache.used;
+        let cached = cache.by_policy.get_mut(&policy).filter(|entry| {
             Instant::now() < entry.refresh_after
                 && entry.identity.not_newer_than(identity)
                 && cutoff.is_some_and(|cutoff| entry.observed_at <= cutoff)
@@ -78,11 +84,23 @@ impl ReferenceCache {
             if lost {
                 // Retention pressure can remove a reference before its refresh deadline.
                 // Rebase once to an eligible delayed frame instead of retrying a lost one.
-                cache.1.remove(&policy);
+                cache.by_policy.remove(&policy);
                 cached = None;
                 reference = root.reference.at();
                 read = root.reader.snapshot_for_at(policy, reference);
             }
+        }
+        let now = Instant::now();
+        if matches!(&read, Err(SnapshotError::Evicted))
+            && cache
+                .warned_at
+                .is_none_or(|at| now - at >= crate::floors::REFRESH_INTERVAL)
+        {
+            cache.warned_at = Some(now);
+            tracing::warn!(
+                ?policy,
+                "no eligible delayed snapshot retained for current valuation"
+            );
         }
         let read = read.map_err(history_error)?;
         let selected_identity = read.reader.snapshot_identity()?;
@@ -91,23 +109,23 @@ impl ReferenceCache {
             |entry| entry.refresh_after,
         );
         if cached.is_none()
-            && cache.1.get(&policy).is_none_or(|previous| {
+            && cache.by_policy.get(&policy).is_none_or(|previous| {
                 read.observed_at >= previous.observed_at
                     && (!selected_identity.same_dataset(previous.identity)
                         || selected_identity.generation() >= previous.identity.generation())
             })
         {
-            if cache.1.len() >= LIMIT && !cache.1.contains_key(&policy) {
+            if cache.by_policy.len() >= LIMIT && !cache.by_policy.contains_key(&policy) {
                 if let Some(oldest) = cache
-                    .1
+                    .by_policy
                     .iter()
                     .min_by_key(|(_, entry)| entry.used)
                     .map(|(policy, _)| *policy)
                 {
-                    cache.1.remove(&oldest);
+                    cache.by_policy.remove(&oldest);
                 }
             }
-            cache.1.insert(
+            cache.by_policy.insert(
                 policy,
                 Reference {
                     reference,
@@ -317,7 +335,10 @@ mod tests {
         for seconds in 0..16 {
             old.select(SnapshotPolicy::Delayed { seconds }).unwrap();
         }
-        assert_eq!(source.references.entries.lock().unwrap().1.len(), LIMIT);
+        assert_eq!(
+            source.references.entries.lock().unwrap().by_policy.len(),
+            LIMIT
+        );
         let replacement = writer
             .begin_snapshot()
             .unwrap()

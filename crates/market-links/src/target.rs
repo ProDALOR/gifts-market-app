@@ -1,6 +1,5 @@
 //! Public navigation targets. No actor, session, report-cache or Telegram-client dependency.
 use crate::*;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use market_gifts::*;
 use market_gifts_hub::input::{
     BackdropRef, CatalogSelector, CollectionRef, GiftFilters, ModelRef, PatternRef,
@@ -233,40 +232,13 @@ impl Target {
         Ok(target)
     }
     pub fn launch(&self, limit: usize) -> Result<Option<String>> {
-        let query = self.query()?;
-        if query.len().saturating_mul(4).div_ceil(3).saturating_add(2) > limit {
-            return Ok(None);
-        }
-        let payload = format!("t_{}", URL_SAFE_NO_PAD.encode(query));
-        Ok((payload.len() <= limit).then_some(payload))
+        crate::launch::encode(&self.query()?, limit.min(LAUNCH_LIMIT))
     }
     pub fn from_launch(payload: &str) -> Result<Self> {
         if payload.len() > LAUNCH_LIMIT {
             return Err(LinkError::TooLarge);
         }
-        if let Some(user) = payload.strip_prefix("portfolio_") {
-            let user = UserId::new(user.parse().map_err(|_| invalid())?).map_err(|_| invalid())?;
-            return Self::from_query(&format!("t=portfolio&user={}", user.get()));
-        }
-        let data = payload
-            .strip_prefix("t_")
-            .or_else(|| payload.strip_prefix("v_"))
-            .or_else(|| payload.strip_prefix("p_"))
-            .ok_or_else(invalid)?;
-        let bytes = URL_SAFE_NO_PAD.decode(data).map_err(|_| invalid())?;
-        {
-            let query = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-            if payload.starts_with("v_") {
-                Self::from_query(&format!("t=market&{query}"))
-            } else if payload.starts_with("p_") {
-                Self::from_query(&format!("t=portfolio&{query}"))
-            } else {
-                if !url::form_urlencoded::parse(query.as_bytes()).any(|(k, _)| k == "t") {
-                    return Err(invalid());
-                }
-                Self::from_query(query)
-            }
-        }
+        Self::from_query(&crate::launch::decode(payload)?)
     }
     pub fn website_url(&self, origin: &url::Url) -> Result<url::Url> {
         let mut url = crate::codec::website_base(origin)?;

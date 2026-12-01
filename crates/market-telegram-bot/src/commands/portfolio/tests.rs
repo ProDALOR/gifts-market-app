@@ -612,7 +612,7 @@ fn reports_expose_partial_inventory_and_plain_text_fallback() {
             .buttons
             .iter()
             .flatten()
-            .any(|b| matches!(b,ReplyButton::OpenApp{payload,..} if payload.starts_with("t_")))
+            .any(|b| matches!(b,ReplyButton::OpenApp{payload,..} if payload.starts_with("portfolio-")))
     );
 }
 

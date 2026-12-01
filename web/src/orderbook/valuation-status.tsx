@@ -15,6 +15,8 @@ export function ValuationStatus({
 }) {
   const { report, loading, error } = state;
   if (!report) return null;
+  const failure = valuation?.refreshError || error;
+  const evaluatedAt = valuation?.evaluatedAt ?? report.evaluated_at;
   return (
     <>
       {loading && detailed && (
@@ -22,18 +24,22 @@ export function ValuationStatus({
           Refreshing estimate…
         </p>
       )}
-      {error && (
+      {failure && (
         <div className="valuation-note" role="alert">
-          <p>{error}</p>
-          <p>Previous estimate shown.</p>
+          <p>{failure}</p>
+          <p>
+            {valuation?.strategy.purpose === "reference"
+              ? "Previous value shown."
+              : "Previous estimate shown."}
+          </p>
         </div>
       )}
       {detailed && (
         <>
           <p className="valuation-note">
             Calculated{" "}
-            <time dateTime={report.evaluated_at}>
-              {new Date(report.evaluated_at).toLocaleTimeString([], {
+            <time dateTime={evaluatedAt}>
+              {new Date(evaluatedAt).toLocaleTimeString([], {
                 hour: "2-digit",
                 minute: "2-digit",
               })}

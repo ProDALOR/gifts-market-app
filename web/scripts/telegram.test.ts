@@ -50,7 +50,9 @@ test("Telegram links restore market selection without credentials", () => {
     },
     params,
   )!;
-  assert.ok(link.startsWith("https://t.me/test_market_bot?startapp=t_"));
+  assert.ok(
+    link.startsWith("https://t.me/test_market_bot?startapp=market-bids__"),
+  );
   assert.ok(!link.includes("private"));
 });
 test("Malformed or excessive launch parameters cannot create arbitrary routes", () => {

@@ -7,6 +7,7 @@ import {
 } from "./freshness.ts";
 import { liveSocket } from "../live-socket.ts";
 import { ApiFailure, valuation } from "../market";
+import { retryableCode } from "../retry.ts";
 import type {
   ValuationResponse,
   ValuationQuery,
@@ -20,6 +21,16 @@ import { isBestBid } from "./best-bid";
 import { sameSlug } from "./slug.ts";
 import type { ValuationSubject } from "../order-target";
 import { criteriaPresentation, giftPresentation } from "../order-target.ts";
+
+function temporaryResultError(result: ValuationResponse["results"][number]) {
+  if ("error" in result) {
+    const error = result.error;
+    // Snapshot warmup is a strategy error. Sparse-market outcomes are metrics
+    // inside a valid result and replace the previous estimate normally.
+    if (error.code === "not_enough_data" || retryableCode(error.code))
+      return error.message;
+  }
+}
 
 /** One request/response model for concrete gifts and complete bid conditions. */
 export function useOrderValuation(
@@ -84,7 +95,12 @@ export function useOrderValuation(
     let running = false;
     let refreshGeneration = liveSocket.statusSnapshot().generation;
     let nextRefresh = 0;
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const retrySoon = () => {
+      nextRefresh =
+        Date.now() + Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3));
+    };
     const schedule = () => {
       clearTimeout(timer);
       if (
@@ -189,16 +205,51 @@ export function useOrderValuation(
           return {
             strategy,
             result,
+            evaluatedAt: report.evaluated_at,
             ...presentation,
             primaryFields: presentation.fields.filter((field) => field.primary),
           };
         });
-        setState({ key, report, valuations, generation, pending: false });
+        if (valuations.some((row) => temporaryResultError(row.result)))
+          retrySoon();
+        else failures = 0;
+        setState((previous) => {
+          const sameTarget =
+            previous.key === key &&
+            previous.report &&
+            JSON.stringify(previous.report.target) ===
+              JSON.stringify(report.target);
+          return {
+            key,
+            report,
+            generation,
+            pending: false,
+            valuations: valuations.map((row) => {
+              const refreshError = temporaryResultError(row.result);
+              const last =
+                refreshError &&
+                sameTarget &&
+                previous.valuations?.find(
+                  (entry) =>
+                    entry.strategy.id === row.strategy.id &&
+                    entry.strategy.revision === row.strategy.revision &&
+                    entry.primaryFields.some(
+                      (field) =>
+                        field.value.kind === "currency" ||
+                        field.value.kind === "number",
+                    ),
+                );
+              return last ? { ...last, refreshError } : row;
+            }),
+          };
+        });
       } catch (error) {
         if (!stop.signal.aborted) {
           // A cached catalog can outlive a deployment. Retry should discover current contracts.
           if (error instanceof ApiFailure && error.code === "invalid_query")
             strategyClient.invalidate();
+          if (error instanceof ApiFailure && retryableCode(error.code))
+            retrySoon();
           setState((previous) => ({
             ...(previous.key === key ? previous : { key }),
             pending: false,
@@ -253,6 +304,7 @@ export function useOrderValuation(
     (valuation) => ({
       ...valuation,
       stale:
+        !!valuation.refreshError ||
         outdated ||
         !!(
           valuation.strategy.purpose === "estimate" &&
@@ -280,5 +332,7 @@ export type OrderValuation = {
   fields: PresentedField[];
   evidence: string[];
   primaryFields: PresentedField[];
+  evaluatedAt: string;
+  refreshError?: string;
   stale: boolean;
 };

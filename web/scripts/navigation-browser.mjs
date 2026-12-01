@@ -25,7 +25,7 @@ import React from 'react';import{createRoot}from'react-dom/client';import{AppShe
 window.inlineShares=[];window.websiteLinks=[];window.fixtureInstance=Math.random();window.nativeBack={visible:false,handlers:new Set()};window.tapNativeBack=()=>[...window.nativeBack.handlers].forEach(f=>f());
 window.startupScreens=0;new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes)if(node.nodeType===1&&(node.matches('.startup-loading')||node.querySelector('.startup-loading')))window.startupScreens++;}).observe(document.getElementById('root'),{childList:true,subtree:true});
 const launch=new URLSearchParams(location.search);
-const context={initData:'fixture',app:{isVersionAtLeast(){return true},openLink(url){window.websiteLinks.push(url)},switchInlineQuery(query){window.inlineShares.push(query)},initData:'fixture',initDataUnsafe:{start_param:launch.get('tgWebAppStartParam')||(launch.has('ordinary')?'':'portfolio_7')},themeParams:{},colorScheme:'dark',onEvent(){},offEvent(){},BackButton:{show(){window.nativeBack.visible=true},hide(){window.nativeBack.visible=false},onClick(f){window.nativeBack.handlers.add(f)},offClick(f){window.nativeBack.handlers.delete(f)}}}};
+const context={initData:'fixture',app:{isVersionAtLeast(){return true},openLink(url){window.websiteLinks.push(url)},switchInlineQuery(query){window.inlineShares.push(query)},initData:'fixture',initDataUnsafe:{start_param:launch.get('tgWebAppStartParam')||(launch.has('ordinary')?'':'portfolio-7')},themeParams:{},colorScheme:'dark',onEvent(){},offEvent(){},BackButton:{show(){window.nativeBack.visible=true},hide(){window.nativeBack.visible=false},onClick(f){window.nativeBack.handlers.add(f)},offClick(f){window.nativeBack.handlers.delete(f)}}}};
 createRoot(document.getElementById('root')).render(React.createElement(AppShell,{context,market:React.createElement(MarketPage,{context})}));</script></body></html>`;
 
 const server = await createServer({
@@ -816,14 +816,8 @@ try {
       fullPage: false,
     });
     await page.evaluate(() => sessionStorage.clear());
-    const returnParams = new URLSearchParams({
-      user: "7",
-      currency: "XTR",
-      f: "c=gift|m=model|b=back|n=1",
-      sort: "number_desc",
-    });
     const payload =
-      "p_" + Buffer.from(returnParams.toString()).toString("base64url");
+      "portfolio-7__currency-XTR__ci-gift__mi-model__bi-back__n-1__sort-number-desc";
     await page.goto(
       server.resolvedUrls.local[0] +
         "__navigation?tgWebAppStartParam=" +

@@ -1,4 +1,5 @@
 import { applyAppearance } from "./app/appearance.ts";
+import { activitySelectionKeys } from "./activity/selection.ts";
 import {
   portfolioParams,
   portfolioFiltersFromParams,
@@ -9,6 +10,7 @@ import {
   targetAppUrl,
   targetBotUrl,
 } from "./targets.ts";
+import type { Target } from "./targets.ts";
 import type { components } from "./gen/api";
 // Mini App schemas are absent from API-only builds; keep the dormant adapter type-safe.
 export type OptionalSchema<
@@ -203,6 +205,13 @@ export function launchTarget(
   );
 }
 export function selectionTarget(selection: URLSearchParams) {
+  if (selection.get("page") === "feed") {
+    const p = new URLSearchParams(
+      [...selection].filter(([key]) => activitySelectionKeys.has(key)),
+    );
+    p.set("t", "feed");
+    return targetFromParams(p);
+  }
   const p =
     selection.get("page") === "portfolio"
       ? portfolioParams(
@@ -218,12 +227,14 @@ export function selectionTarget(selection: URLSearchParams) {
 }
 export function telegramLink(
   config: TelegramConfig | undefined,
-  selection: URLSearchParams,
+  selection: URLSearchParams | Target,
 ): string | null {
   if (!config?.bot_username) return null;
   try {
     return targetAppUrl(
-      selectionTarget(selection),
+      selection instanceof URLSearchParams
+        ? selectionTarget(selection)
+        : selection,
       config.bot_username,
       config.public_url ?? undefined,
     );
@@ -240,8 +251,10 @@ export function telegramReopenLink(
   const link = telegramLink(config, selection);
   if (link && new URL(link).hostname === "t.me") return link;
   try {
+    const target = selectionTarget(selection);
+    if (target.type === "feed") return link;
     return targetBotUrl(
-      selectionTarget(selection),
+      target,
       config.bot_username,
       config.public_url ?? undefined,
     );
@@ -255,8 +268,10 @@ export function telegramBotLink(
 ): string | null {
   if (!config?.bot_username) return null;
   try {
+    const target = selectionTarget(selection);
+    if (target.type === "feed") return null;
     return targetBotUrl(
-      selectionTarget(selection),
+      target,
       config.bot_username,
       config.public_url ?? undefined,
     );

@@ -13,6 +13,7 @@ import {
   portfolioLaunch,
   decodedPortfolio,
 } from "./navigation-helpers.ts";
+import { telegramLink } from "../src/telegram.ts";
 import type { TelegramContext } from "../src/telegram.ts";
 const context = (start: string): TelegramContext => ({
   initData: "",
@@ -45,7 +46,7 @@ test("market return controls restore from local history, never link query parame
 });
 test("profile routes use the current session and discard market and launch parameters", () => {
   const result = initialLocation(
-    context("portfolio_123"),
+    context("portfolio-123"),
     new URL(
       "https://market.test/profile/?currency=XTR&user=456&gift=Gift-7&tgWebAppData=private&f=c=gift",
     ),
@@ -58,7 +59,7 @@ test("profile routes use the current session and discard market and launch param
   assert.equal(pagePath("portfolio", 123), "/portfolio/123");
 });
 test("portfolio launch targets apply once and explicit routes override persistent Mini App start parameters", () => {
-  const ctx = context("portfolio_123");
+  const ctx = context("portfolio-123");
   assert.deepEqual(
     initialLocation(ctx, new URL("https://market.test/"), null).route,
     { page: "portfolio", user: 123, index: 0 },
@@ -139,7 +140,7 @@ test("portfolio routes and identities reject invalid or lossy identifiers", () =
   });
   assert.equal(
     initialLocation(
-      context("portfolio_0"),
+      context("portfolio-0"),
       new URL("https://market.test/"),
       null,
     ).route.page,
@@ -151,7 +152,7 @@ test("portfolio routes and identities reject invalid or lossy identifiers", () =
     }).route.index,
     0,
   );
-  const signed = { initData: "start_param=portfolio_123" };
+  const signed = { initData: "start_param=portfolio-123" };
   assert.equal(
     initialLocation(signed, new URL("https://market.test/"), null).route.user,
     123,
@@ -168,7 +169,7 @@ test("portfolio message links restore owner currency filters and sorting while e
     sort: "position_desc",
   });
   const payload = portfolioLaunch(params)!;
-  assert.ok(payload.startsWith("t_"));
+  assert.ok(payload.startsWith("portfolio-123__"));
   assert.ok(payload.length <= 512);
   const first = initialLocation(
     context(payload),
@@ -237,7 +238,7 @@ test("feed routes preserve filters without consuming Mini App portfolio launches
   assert.deepEqual(pathRoute("/feed/"), { page: "feed" });
   assert.equal(pagePath("feed"), "/feed");
   const result = initialLocation(
-    context("portfolio_123"),
+    context("portfolio-123"),
     new URL(
       "https://market.test/feed?f=c%3Dgift&currency=XTR&events=listed,sold&venue=tonnel&tgWebAppData=secret",
     ),
@@ -254,6 +255,47 @@ test("feed routes preserve filters without consuming Mini App portfolio launches
       giftsMarket: { page: "market", index: 1, returnTo: "feed" },
     }).route.returnTo,
     "feed",
+  );
+});
+
+test("Telegram Feed links restore the selected tab and filters ahead of a saved view", () => {
+  const filters = new URLSearchParams({
+    page: "feed",
+    f: "c=@slug:MythMask|m=@name:Dogfather|b=@name:Black|s=@name:Sun",
+    currency: "XTR",
+    venue: "tonnel",
+    events: "sold",
+    activity: "interesting",
+    tgWebAppData: "private",
+  });
+  const link = new URL(
+    telegramLink({ auth_enabled: true, bot_username: "fixture_bot" }, filters)!,
+  );
+  assert.equal(link.origin, "https://t.me");
+  const launch = link.searchParams.get("startapp")!;
+  const result = initialLocation(
+    context(launch),
+    new URL("https://market.test/"),
+    null,
+    { href: "/?f=c%3Dgift", scrollTop: 400 },
+  );
+  assert.deepEqual(result.route, { page: "feed", index: 0 });
+  assert.equal(result.scrollTop, 0);
+  const reopened = new URL(result.href, "https://market.test");
+  assert.equal(reopened.pathname, "/feed");
+  filters.delete("page");
+  filters.delete("tgWebAppData");
+  assert.deepEqual(
+    Object.fromEntries(reopened.searchParams),
+    Object.fromEntries(filters),
+  );
+  assert.equal(
+    initialLocation(
+      context(launch),
+      new URL("https://market.test/?f=c=gift"),
+      null,
+    ).route.page,
+    "market",
   );
 });
 
@@ -292,7 +334,7 @@ test("explicit page, selection, and Telegram launch links take precedence over r
     );
   }
   const launched = initialLocation(
-    context("portfolio_123"),
+    context("portfolio-123"),
     new URL("https://market.test/"),
     null,
     saved,

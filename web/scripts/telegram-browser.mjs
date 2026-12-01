@@ -228,7 +228,7 @@ try {
     assert.equal(
       await page.locator(".account-button").getAttribute("aria-current"),
       "page",
-      "Profile highlights the avatar instead of either main tab",
+      "Profile highlights the avatar",
     );
     assert.equal(
       await page.locator('.app-navigation [aria-current="page"]').count(),
@@ -244,10 +244,11 @@ try {
       0,
       "profile replaces the account menu",
     );
-    assert.equal(
-      await page.locator(".app-navigation a").count(),
-      2,
-      "Market and Portfolio remain the main tabs",
+    assert.deepEqual(
+      (await page.locator(".app-navigation a").allTextContents()).map((label) =>
+        label.trim(),
+      ),
+      ["Market", "Feed", "Portfolio"],
     );
     assert.equal(
       await page
@@ -294,13 +295,8 @@ try {
     );
     const draft = changed.searchParams.get("text");
     const launch = changed.searchParams.get("start");
-    const params = launch
-      ? new URLSearchParams(
-          Buffer.from(launch.slice(2), "base64url").toString(),
-        )
-      : new URLSearchParams();
     assert(
-      draft?.includes("currency=XTR") || params.get("currency") === "XTR",
+      draft?.includes("currency=XTR") || launch?.includes("__currency-XTR"),
       "profile bot links follow the current currency",
     );
     assert.equal(new URL(page.url()).searchParams.get("currency"), "XTR");
@@ -448,7 +444,7 @@ try {
     .click();
   assert.match(
     await expiry.page.evaluate(() => reopened[0]),
-    /^https:\/\/t.me\/fixture_bot\?startapp=t_/,
+    /^https:\/\/t.me\/fixture_bot\?startapp=market-/,
   );
   assert.deepEqual(expiry.calls(), { configs: 1, signins: 1 });
   await expiry.page.close();

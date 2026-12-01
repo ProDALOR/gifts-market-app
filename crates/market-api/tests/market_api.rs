@@ -854,8 +854,13 @@ async fn telegram_react_bridge_sign_in_launch_theme_back_button_and_reload() {
     let address = server.local_addr().unwrap();
     let api_stop = CancellationToken::new();
     let api_task = tokio::spawn(server.run(api_stop.child_token()));
-    let selection = "collection=tg.gift.123&currency=GRAM&mode=ask&sort=price_desc&max=2";
-    let payload = format!("v_{}", URL_SAFE_NO_PAD.encode(selection));
+    let payload = market_links::Target::from_query(
+        "t=market&collection=tg.gift.123&currency=GRAM&mode=ask&sort=price_desc&max=2",
+    )
+    .unwrap()
+    .launch(market_links::LAUNCH_LIMIT)
+    .unwrap()
+    .unwrap();
     let values: std::collections::BTreeMap<String, String> = [
         (
             "auth_date".into(),

@@ -413,7 +413,7 @@ mod tests {
         let reply = Reply {
             buttons: vec![vec![ReplyButton::OpenApp {
                 text: "Open portfolio".into(),
-                payload: "p_cG9ydGZvbGlv".into(),
+                payload: "portfolio-7".into(),
             }]],
             ..Reply::text("Portfolio")
         };
@@ -422,8 +422,8 @@ mod tests {
             .to_bytes();
         assert!(
             native
-                .windows(b"https://t.me/gift_bot?startapp=p_cG9ydGZvbGlv".len())
-                .any(|part| part == b"https://t.me/gift_bot?startapp=p_cG9ydGZvbGlv")
+                .windows(b"https://t.me/gift_bot?startapp=portfolio-7".len())
+                .any(|part| part == b"https://t.me/gift_bot?startapp=portfolio-7")
         );
         for rich in [
             None,
@@ -448,8 +448,8 @@ mod tests {
             .to_bytes();
         assert!(
             website
-                .windows(b"https://app.example/?tgWebAppStartParam=p_cG9ydGZvbGlv".len())
-                .any(|part| part == b"https://app.example/?tgWebAppStartParam=p_cG9ydGZvbGlv")
+                .windows(b"https://app.example/?tgWebAppStartParam=portfolio-7".len())
+                .any(|part| part == b"https://app.example/?tgWebAppStartParam=portfolio-7")
         );
         assert!(markup(&reply, None, None, true).is_none());
     }
@@ -625,7 +625,7 @@ mod tests {
             rich_html: Some("<h3>Gift-123</h3><p><tg-emoji emoji-id=\"123\">💎</tg-emoji> <b>18 TON</b></p><details><summary>🕘 Recent sales</summary><p>Observed executions</p></details>".into()),
             buttons: vec![vec![ReplyButton::OpenApp {
                 text: "Open preview".into(),
-                payload: "v_Z2lmdD1HaWZ0LTEyMw".into(),
+                payload: "gift-Gift-123".into(),
             }]],
             ..Default::default()
         }

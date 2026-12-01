@@ -22,8 +22,7 @@ test("Rust and GUI use identical target queries, launches and inline text", () =
     assert.equal(targetParams(target).toString(), f.query);
     assert.equal(targetInlineQuery(target), f.inline);
     assert.equal(encodeTarget(target), f.launch);
-    if (f.launch)
-      assert.equal(targetParams(decodeTarget(f.launch)!).toString(), f.query);
+    assert.equal(targetParams(decodeTarget(f.launch)!).toString(), f.query);
     const website = new URL(targetWebsiteUrl(target, "https://app.example/"));
     assert.equal(website.search, "");
     // Portfolio URLs carry their owner in the route, rather than the fragment.
@@ -37,18 +36,57 @@ test("Rust and GUI use identical target queries, launches and inline text", () =
     assert(!/version=|offset=|token=/.test(website.hash));
   }
 });
-test("legacy launch decoding is retained without legacy writers", () => {
-  for (const [prefix, query] of [
-    ["v_", "collection=gift&gift=Gift-123&currency=XTR"],
-    ["p_", "user=7&currency=XTR&f=&sort=value_desc"],
+test("retired launch formats are rejected", () => {
+  for (const launch of [
+    "t_dD1naWZ0JmdpZnQ9R2lmdC0x",
+    "v_Y3VycmVuY3k9R1JBTQ",
+    "p_dXNlcj03",
+    "portfolio_7",
+  ])
+    assert.equal(decodeTarget(launch), null);
+});
+
+test("readable Market and Feed launches preserve tabs, currency and filters", () => {
+  for (const [query, readable] of [
+    [
+      "t=market&mode=executed&f=c%3D%40slug%3AMythMask",
+      "market-sales__c-MythMask",
+    ],
+    [
+      "t=feed&f=b%3D%40name%3ABlack&events=listed,repriced,removed,updated&activity=interesting",
+      "feed-asks__b-Black",
+    ],
+    [
+      "t=feed&events=sold&activity=all&currency=XTR&venue=my_venue",
+      "feed-sales__currency-XTR__venue-my_5Fvenue__activity-all",
+    ],
+    [
+      "t=feed&events=listed,sold&activity=interesting",
+      "feed-custom__events-listed_2Csold",
+    ],
+    [
+      "t=market&f=c%3D%40slug%3AMythMask%7Cm%3D%40name%3AA__B%2Ctg.gift.model.1",
+      "market-asks__c-MythMask__m-A_5F_5FB__mi-tg_2Egift_2Emodel_2E1",
+    ],
   ]) {
-    const target = decodeTarget(
-      prefix + Buffer.from(query).toString("base64url"),
+    const target = targetFromParams(new URLSearchParams(query));
+    assert.equal(encodeTarget(target), readable);
+    assert.equal(
+      targetParams(decodeTarget(readable)!).toString(),
+      targetParams(target).toString(),
     );
-    assert(target);
-    assert(encodeTarget(target)?.startsWith("t_"));
   }
-  assert.equal(decodeTarget("portfolio_7")?.type, "portfolio");
+  assert.equal(decodeTarget("feed-custom"), null);
+  assert.equal(decodeTarget("feed-asks__events-sold"), null);
+  assert.equal(decodeTarget("market-sales__ci-gift__c-MythMask"), null);
+  assert.equal(decodeTarget("market-bids__currency-GRAM__currency-XTR"), null);
+  assert.equal(decodeTarget("market-asks__b-Black_FF"), null);
+  assert.equal(decodeTarget("gift-Gift-1__c-MythMask"), null);
+  assert.equal(decodeTarget("portfolio-7__n-1_7Cb-Black"), null);
+  assert.equal(decodeTarget("market-sales__sort-identity"), null);
+  assert.equal(decodeTarget("feed-custom__events-unknown"), null);
+  assert.equal(decodeTarget("feed-all__activity-unsupported"), null);
+  assert.equal(decodeTarget("feed-all__gift-Gift-123"), null);
 });
 test("bot deep links dispatch short launches and preserve large drafts", () => {
   const gift = targetFromParams(new URLSearchParams({ gift: "Gift-1" })),
@@ -67,16 +105,4 @@ test("bot deep links dispatch short launches and preserve large drafts", () => {
   assert(draft.searchParams.get("text")?.includes("model-99"));
   assert(!draft.searchParams.has("startapp"));
   assert.throws(() => targetBotUrl(gift, "bad/name"));
-});
-
-test("launch prefixes cannot hide another target type or silently drop its subject", () => {
-  for (const [prefix, query] of [
-    ["t_", "currency=GRAM"],
-    ["p_", "gift=Gift-123"],
-    ["v_", "t=portfolio&user=7"],
-  ])
-    assert.equal(
-      decodeTarget(prefix + Buffer.from(query).toString("base64url")),
-      null,
-    );
 });

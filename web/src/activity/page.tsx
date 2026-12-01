@@ -100,6 +100,10 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     context,
     JSON.stringify([choice, currency, selected?.id]),
   );
+  const shareTarget = useMemo(
+    () => ({ type: "feed" as const, choice, currency_id: currency }),
+    [choice, currency],
+  );
   const share = sharing.available
     ? (slug: string, currency_id: string) => {
         void sharing.share({ type: "gift", slug, currency_id });
@@ -302,6 +306,15 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               context={context}
               currencies={currencies}
               currency={currency}
+              share={
+                !choice.error
+                  ? {
+                      controller: sharing,
+                      target: shareTarget,
+                      label: "Share Feed filters",
+                    }
+                  : undefined
+              }
               changeCurrency={(next) => {
                 if (next !== currency) {
                   setSelected(undefined);

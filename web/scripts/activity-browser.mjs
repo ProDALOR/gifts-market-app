@@ -1178,6 +1178,30 @@ try {
       assert.equal(watches.at(-1).params.after, null);
       await page.goto(
         server.resolvedUrls.local[0] +
+          "feed?f=c%3Dgift%7Cm%3D%40name%3ADogfather&venue=venue&activity=interesting&events=sold",
+      );
+      await mark("5% above the estimate").waitFor();
+      const telegram = page.getByRole("link", {
+        name: "Open in Telegram",
+        exact: true,
+      });
+      await telegram.waitFor();
+      const link = new URL(await telegram.getAttribute("href"));
+      assert.equal(link.origin, "https://t.me");
+      const launch = link.searchParams.get("startapp");
+      assert.equal(launch, "feed-sales__ci-gift__m-Dogfather__venue-venue");
+      const root = new URL(server.resolvedUrls.local[0]);
+      root.searchParams.set("tgWebAppStartParam", launch);
+      await page.goto(root.href);
+      await mark("5% above the estimate").waitFor();
+      assert.equal(new URL(page.url()).pathname, "/feed");
+      assert.equal(await tab("Sales").getAttribute("aria-pressed"), "true");
+      assert.equal(await interesting.getAttribute("aria-pressed"), "true");
+      assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+      assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
+      assert.deepEqual(watches.at(-1).params.filters.kinds, ["sold"]);
+      await page.goto(
+        server.resolvedUrls.local[0] +
           "feed?events=listed,repriced,removed,updated",
       );
       assert.equal(await tab("Asks").getAttribute("aria-pressed"), "true");

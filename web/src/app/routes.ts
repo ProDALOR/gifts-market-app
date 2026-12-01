@@ -7,7 +7,10 @@ import {
 import { mergeTargetParams } from "../targets.ts";
 import { cleanSelection, launchTarget } from "../telegram.ts";
 import type { TelegramContext } from "../telegram.ts";
-import { readActivityChoice } from "../activity/selection.ts";
+import {
+  activitySelectionKeys,
+  readActivityChoice,
+} from "../activity/selection.ts";
 import { portfolioFiltersFromParams } from "../portfolio/links.ts";
 import type { LastView } from "./last-view.ts";
 export type Page = "market" | "feed" | "portfolio" | "profile";
@@ -45,15 +48,7 @@ export function pathRoute(path: string): Omit<Route, "index"> {
 }
 
 const pageKeys = {
-  feed: new Set([
-    "currency",
-    "f",
-    "collection",
-    "filters",
-    "venue",
-    "events",
-    "activity",
-  ]),
+  feed: activitySelectionKeys,
   portfolio: new Set(["currency", "f", "collection", "filters", "sort"]),
   profile: new Set(["currency"]),
 };
@@ -123,6 +118,7 @@ export function initialLocation(
       : null;
   if (launch?.type === "portfolio")
     route = { page: "portfolio", user: launch.target.user_id };
+  if (launch?.type === "feed") route = { page: "feed" };
   const saved = savedView(url, last);
   const resume =
     saved &&

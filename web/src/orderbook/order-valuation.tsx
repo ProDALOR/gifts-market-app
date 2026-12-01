@@ -107,6 +107,13 @@ function StrategyRow({
         </div>
         <div className="valuation-primary-result">
           <ValuationFields fields={primaryFields} compact />
+          {valuation.refreshError && (
+            <small className="valuation-note" title={valuation.refreshError}>
+              {strategy.purpose === "estimate"
+                ? "Previous estimate"
+                : "Previous value"}
+            </small>
+          )}
           {!primaryFields.length && (
             <p className="valuation-note">See calculation details</p>
           )}

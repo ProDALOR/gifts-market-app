@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SharingController } from "../src/sharing.ts";
 import type { Target } from "../src/targets.ts";
-import { targetFromParams } from "../src/targets.ts";
+import {
+  decodeTarget,
+  targetFromParams,
+  targetParams,
+} from "../src/targets.ts";
 import type { WebApp } from "../src/telegram.ts";
 const gift: Target = { type: "gift", slug: "Gift-123", currency_id: "GRAM" };
 test("sharing uses inline directly without signing in or preparing a message", async () => {
@@ -80,6 +84,54 @@ test("large selections share complete fragment URLs instead of truncating or usi
   assert(url.hash.includes("model-299"));
   assert.equal(controller.current().error, "");
 });
+test("Feed shares a Telegram launch and falls back to a complete website link for large filters", async () => {
+  const opened: string[] = [];
+  const controller = new SharingController(
+    {
+      switchInlineQuery() {
+        assert.fail("Feed shares a navigation link");
+      },
+      openTelegramLink(url: string) {
+        opened.push(url);
+      },
+    } as unknown as WebApp,
+    "https://app.example/",
+    "gift_bot",
+  );
+  const params = new URLSearchParams({
+    t: "feed",
+    currency: "XTR",
+    events: "listed,repriced,removed,updated",
+    activity: "all",
+    f: "c=gift|b=@name:Black",
+  });
+  const target = targetFromParams(params);
+  const sharedLink = () =>
+    new URL(new URL(opened.at(-1)!).searchParams.get("url")!);
+  await controller.share(target);
+  const link = sharedLink();
+  assert.equal(link.pathname, "/gift_bot");
+  assert.equal(
+    targetParams(decodeTarget(link.searchParams.get("startapp")!)!).toString(),
+    targetParams(target).toString(),
+  );
+
+  params.set(
+    "f",
+    "c=gift|m=" +
+      Array.from({ length: 20 }, (_, i) => `model-${i}-${"x".repeat(24)}`).join(
+        ",",
+      ),
+  );
+  await controller.share(targetFromParams(params));
+  const fallback = sharedLink();
+  assert.equal(fallback.origin, "https://app.example");
+  assert.equal(fallback.pathname, "/feed");
+  const retained = new URLSearchParams(fallback.hash.slice(1));
+  assert.equal(retained.get("f"), params.get("f"));
+  assert.equal(retained.get("activity"), "all");
+});
+
 test("unsupported clients and invalid targets report errors without unhandled click rejections", async () => {
   for (const app of [
     undefined,

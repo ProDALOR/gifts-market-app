@@ -8,6 +8,15 @@ import {
 import type { ActivityFilters, ActivityKind } from "./model.ts";
 export const ACTIVITY_TRAIT_LIMIT = 32;
 export const ACTIVITY_TRAIT_LIMIT_MESSAGE = `Choose up to ${ACTIVITY_TRAIT_LIMIT} values per attribute`;
+export const activitySelectionKeys = new Set([
+  "currency",
+  "f",
+  "collection",
+  "filters",
+  "venue",
+  "events",
+  "activity",
+]);
 export type ActivityChoice = {
   collection: string;
   venue: string;

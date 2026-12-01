@@ -5,8 +5,8 @@ import {
   portfolioFiltersFromParams,
   portfolioParams,
 } from "../src/portfolio/links.ts";
-import { targetParams, targetFromParams } from "../src/targets.ts";
 import { telegramLink } from "../src/telegram.ts";
+import { encodeTarget, targetFromParams } from "../src/targets.ts";
 test("portfolio links use the shared readable filter codec and fall back to a stateless website URL", () => {
   const filters = {
     collection: "gift",
@@ -52,13 +52,12 @@ test("malformed and ambiguous portfolio links cannot create valid launch payload
   for (const user of ["0", "-1", "9007199254740992", "1e3"]) {
     assert.equal(portfolioLaunch(new URLSearchParams({ user })), null);
   }
-  for (const query of [
-    "user=123&currency=GRAM&f=&sort=unknown",
-    "user=123&currency=GRAM&f=&f=&sort=value_desc",
-    "user=123&user=456&currency=GRAM&f=&sort=value_desc",
-    "user=123&currency=GRAM&f=&sort=value_desc&sort=number_desc",
+  for (const payload of [
+    "portfolio-123__sort-unknown",
+    "portfolio-123__c-MythMask__ci-gift",
+    "portfolio-123__user-456",
+    "portfolio-123__sort-value-desc__sort-number-desc",
   ]) {
-    const payload = "p_" + Buffer.from(query).toString("base64url");
     assert.equal(decodedPortfolio(payload), null);
   }
 });
@@ -79,29 +78,30 @@ test("Main Mini App return links do not need a separate public origin", () => {
   assert.ok(decodedPortfolio(new URL(url).searchParams.get("startapp")!));
 });
 
-test("portfolio launch encoding respects the exact 512-character base64url boundary", () => {
-  const found = new Set<number>();
-  for (let n = 1; n <= 180; n++) {
+test("readable portfolio launches respect the exact 512-character boundary", () => {
+  const header = "portfolio-123__ci-gift__mi-" + "a".repeat(240) + "__mi-";
+  const suffix = "__sort-position-asc";
+  for (const length of [512, 513]) {
+    const model = "b".repeat(length - header.length - suffix.length);
     const params = portfolioParams(
       {
         collection: "gift",
-        traits: { models: ["a".repeat(200), "b".repeat(n)] },
+        traits: { models: ["a".repeat(240), model] },
         number: "",
         sort: "position_asc",
       },
       "GRAM",
     );
     params.set("user", "123");
-    const bytes = new TextEncoder().encode(
-      targetParams(targetFromParams(params)).toString(),
-    ).length;
-    if (bytes !== 382 && bytes !== 383) continue;
-    found.add(bytes);
     const payload = portfolioLaunch(params);
-    if (bytes === 382) {
-      assert.equal(payload?.length, 512);
+    if (length === 512) {
+      assert.equal(payload, header + model + suffix);
       assert.ok(decodedPortfolio(payload!));
-    } else assert.equal(payload, null);
+    } else {
+      assert.equal(payload, null);
+      assert.equal(decodedPortfolio(header + model + suffix), null);
+      params.set("t", "portfolio");
+      assert.equal(encodeTarget(targetFromParams(params), 1024), null);
+    }
   }
-  assert.deepEqual([...found], [382, 383]);
 });

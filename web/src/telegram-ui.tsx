@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { request } from "./market";
 import { applyTheme, miniappEnabled, telegramLink } from "./telegram";
 import type { TelegramContext } from "./telegram";
+import type { Target } from "./targets";
 import { TelegramSessionController } from "./telegram-session";
 import { AppLink, useNavigation } from "./app/navigation";
 import { SharedIcon, VenueIcon } from "./ui/icons";
@@ -79,7 +80,7 @@ export function TelegramAccount({
 }: {
   telegram: ReturnType<typeof useTelegram>;
   context: TelegramContext;
-  selection: URLSearchParams;
+  selection: URLSearchParams | Target;
   appActions?: ReactNode;
 }) {
   const profileActive = useNavigation()?.route.page === "profile";
@@ -119,7 +120,7 @@ export function TelegramAccount({
     );
   const link = telegramLink(telegram.config, selection);
   const isTelegram = link && new URL(link).hostname === "t.me";
-  const label = isTelegram ? "Open in Telegram" : "Open market";
+  const label = isTelegram ? "Open in Telegram" : "Open website";
   return (
     <>
       {link && (

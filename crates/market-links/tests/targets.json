@@ -2,26 +2,26 @@
   {
     "query": "t=gift&gift=SakuraFlower-59197&currency=GRAM",
     "inline": "SakuraFlower-59197 GRAM",
-    "launch": "t_dD1naWZ0JmdpZnQ9U2FrdXJhRmxvd2VyLTU5MTk3JmN1cnJlbmN5PUdSQU0"
+    "launch": "gift-SakuraFlower-59197"
   },
   {
     "query": "t=market&f=c%3D%40slug%3AResistanceDog%7Cm%3D%40name%3ADark%2520Knight%2C%40name%3AA%252BB%7Cb%3D%40name%3ABlack%257CWhite%7Cs%3D%40name%3A%25E2%2598%2580%2520Sun%7Cn%3D10..99&currency=XTR&mode=bid&bid_match=any&sort=price_desc&min=1.2&max=999",
     "inline": "market f=c=@slug:ResistanceDog|m=@name:Dark%20Knight,@name:A%2BB|b=@name:Black%7CWhite|s=@name:%E2%98%80%20Sun|n=10..99 currency=XTR mode=bid bid_match=any sort=price_desc min=1.2 max=999",
-    "launch": "t_dD1tYXJrZXQmZj1jJTNEJTQwc2x1ZyUzQVJlc2lzdGFuY2VEb2clN0NtJTNEJTQwbmFtZSUzQURhcmslMjUyMEtuaWdodCUyQyU0MG5hbWUlM0FBJTI1MkJCJTdDYiUzRCU0MG5hbWUlM0FCbGFjayUyNTdDV2hpdGUlN0NzJTNEJTQwbmFtZSUzQSUyNUUyJTI1OTglMjU4MCUyNTIwU3VuJTdDbiUzRDEwLi45OSZjdXJyZW5jeT1YVFImbW9kZT1iaWQmYmlkX21hdGNoPWFueSZzb3J0PXByaWNlX2Rlc2MmbWluPTEuMiZtYXg9OTk5"
+    "launch": "market-bids__c-ResistanceDog__m-Dark_20Knight__m-A_2BB__b-Black_7CWhite__s-_E2_98_80_20Sun__n-10_2E_2E99__currency-XTR__match-any__sort-price-desc__min-1_2E2__max-999"
   },
   {
     "query": "t=portfolio&user=361959653&currency=GRAM&f=c%3Dgift%7Cm%3D%40name%3AModel%2520A%7Cb%3D%40name%3ABlack%7Cs%3D%40name%3A100%2525%7Cn%3D42&sort=number_desc",
     "inline": "portfolio user=361959653 currency=GRAM f=c=gift|m=@name:Model%20A|b=@name:Black|s=@name:100%25|n=42 sort=number_desc",
-    "launch": "t_dD1wb3J0Zm9saW8mdXNlcj0zNjE5NTk2NTMmY3VycmVuY3k9R1JBTSZmPWMlM0RnaWZ0JTdDbSUzRCU0MG5hbWUlM0FNb2RlbCUyNTIwQSU3Q2IlM0QlNDBuYW1lJTNBQmxhY2slN0NzJTNEJTQwbmFtZSUzQTEwMCUyNTI1JTdDbiUzRDQyJnNvcnQ9bnVtYmVyX2Rlc2M"
+    "launch": "portfolio-361959653__ci-gift__m-Model_20A__b-Black__s-100_25__n-42__sort-number-desc"
   },
   {
     "query": "t=market&f=c%3Dgift%7Cm%3D%40name%3ARed%2520Fox%7Cb%3D%40name%3ABlack&currency=XTR&mode=bid&bid_match=all&sort=price_desc&gift=Gift-123",
     "inline": "market f=c=gift|m=@name:Red%20Fox|b=@name:Black currency=XTR mode=bid bid_match=all sort=price_desc gift=Gift-123",
-    "launch": "t_dD1tYXJrZXQmZj1jJTNEZ2lmdCU3Q20lM0QlNDBuYW1lJTNBUmVkJTI1MjBGb3glN0NiJTNEJTQwbmFtZSUzQUJsYWNrJmN1cnJlbmN5PVhUUiZtb2RlPWJpZCZiaWRfbWF0Y2g9YWxsJnNvcnQ9cHJpY2VfZGVzYyZnaWZ0PUdpZnQtMTIz"
+    "launch": "market-bids__ci-gift__m-Red_20Fox__b-Black__currency-XTR__sort-price-desc__gift-Gift-123"
   },
   {
     "query": "t=market&f=c%3Dgift&currency=GRAM&venue=Venue+%2B+caf%C3%A9+%26+partners&mode=executed&from=2026-11-01T00%3A00%3A00Z&until=2026-11-02T00%3A00%3A00Z",
     "inline": "market f=c=gift currency=GRAM venue=Venue+%2B+caf%C3%A9+%26+partners mode=executed from=2026-11-01T00%3A00%3A00Z until=2026-11-02T00%3A00%3A00Z",
-    "launch": "t_dD1tYXJrZXQmZj1jJTNEZ2lmdCZjdXJyZW5jeT1HUkFNJnZlbnVlPVZlbnVlKyUyQitjYWYlQzMlQTkrJTI2K3BhcnRuZXJzJm1vZGU9ZXhlY3V0ZWQmZnJvbT0yMDI2LTExLTAxVDAwJTNBMDAlM0EwMFomdW50aWw9MjAyNi0xMS0wMlQwMCUzQTAwJTNBMDBa"
+    "launch": "market-sales__ci-gift__venue-Venue_20_2B_20caf_C3_A9_20_26_20partners__from-2026-11-01T00_3A00_3A00Z__until-2026-11-02T00_3A00_3A00Z"
   }
 ]

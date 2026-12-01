@@ -1,4 +1,3 @@
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use market_links::{ShareDestination, Target};
 #[test]
 fn targets_use_the_same_queries_launches_and_inline_text_as_the_gui() {
@@ -16,10 +15,9 @@ fn targets_use_the_same_queries_launches_and_inline_text_as_the_gui() {
             Target::parse_text(f["inline"].as_str().unwrap(), 7).unwrap(),
             target
         );
-        if let Some(launch) = f["launch"].as_str() {
-            assert_eq!(target.launch(512).unwrap().unwrap(), launch);
-            assert_eq!(Target::from_launch(launch).unwrap(), target);
-        }
+        let launch = f["launch"].as_str().unwrap();
+        assert_eq!(target.launch(512).unwrap().unwrap(), launch);
+        assert_eq!(Target::from_launch(launch).unwrap(), target);
         assert_eq!(
             Target::from_url(&target.website_url(&origin).unwrap()).unwrap(),
             target
@@ -27,27 +25,29 @@ fn targets_use_the_same_queries_launches_and_inline_text_as_the_gui() {
     }
 }
 #[test]
-fn legacy_launches_still_decode_but_writers_use_one_format() {
-    for query in [
-        "collection=gift&gift=Gift-123&currency=XTR",
-        "f=c%3Dgift&currency=GRAM",
+fn retired_launches_are_rejected() {
+    for payload in [
+        "t_dD1naWZ0JmdpZnQ9R2lmdC0x",
+        "v_Y3VycmVuY3k9R1JBTQ",
+        "p_dXNlcj03",
+        "portfolio_7",
     ] {
-        let old = format!("v_{}", URL_SAFE_NO_PAD.encode(query));
-        let target = Target::from_launch(&old).unwrap();
-        assert!(matches!(target, Target::Market { .. }));
-        assert!(target.launch(512).unwrap().unwrap().starts_with("t_"));
+        assert!(Target::from_launch(payload).is_err(), "{payload}");
     }
-    for old in [
-        format!(
-            "p_{}",
-            URL_SAFE_NO_PAD.encode("user=7&currency=XTR&f=&sort=value_desc")
-        ),
-        "portfolio_7".into(),
+}
+
+#[test]
+fn readable_launches_reject_ambiguous_or_malformed_fields() {
+    for payload in [
+        "market-sales__ci-gift__c-MythMask",
+        "market-sales__sort-identity",
+        "market-bids__currency-GRAM__currency-XTR",
+        "market-asks__b-Black_FF",
+        "gift-Gift-1__c-MythMask",
+        "portfolio-7__venue-fragment",
+        "portfolio-7__n-1_7Cb-Black",
     ] {
-        assert!(matches!(
-            Target::from_launch(&old).unwrap(),
-            Target::Portfolio { .. }
-        ));
+        assert!(Target::from_launch(payload).is_err(), "{payload}");
     }
 }
 #[test]
@@ -89,7 +89,7 @@ fn navigation_targets_reject_versions_pagination_and_ambiguous_inputs() {
 }
 
 #[test]
-fn website_links_preserve_direct_overrides_and_read_old_launch_wrappers() {
+fn website_links_preserve_direct_overrides_and_read_telegram_launch_wrappers() {
     let launch =
         Target::from_query("t=portfolio&user=123&currency=GRAM&f=&sort=number_desc").unwrap();
     let mut url = url::Url::parse("https://app.example/").unwrap();
@@ -114,7 +114,6 @@ fn website_links_preserve_direct_overrides_and_read_old_launch_wrappers() {
     assert!(
         Target::from_url(&url::Url::parse("https://app.example/?f=&f=c%3Dgift").unwrap()).is_err()
     );
-    assert!(Target::from_launch("portfolio_7&currency=XTR").is_err());
 }
 
 #[test]
@@ -135,14 +134,7 @@ fn shares_never_rely_on_telegram_truncating_a_large_draft() {
 }
 
 #[test]
-fn malformed_prefixes_and_share_snapshot_fields_cannot_change_the_subject() {
-    for payload in [
-        format!("t_{}", URL_SAFE_NO_PAD.encode("currency=GRAM")),
-        format!("p_{}", URL_SAFE_NO_PAD.encode("gift=Gift-123")),
-        format!("v_{}", URL_SAFE_NO_PAD.encode("t=portfolio&user=7")),
-    ] {
-        assert!(Target::from_launch(&payload).is_err(), "{payload}");
-    }
+fn share_snapshot_fields_cannot_change_the_subject() {
     let target = serde_json::json!({"type":"portfolio","target":{"user_id":7,"currency_id":"GRAM","filters":{},"sort":"value_desc"}});
     assert!(serde_json::from_value::<Target>(target.clone()).is_ok());
     for (key, value) in [
@@ -154,6 +146,24 @@ fn malformed_prefixes_and_share_snapshot_fields_cannot_change_the_subject() {
         invalid["target"][key] = value;
         assert!(serde_json::from_value::<Target>(invalid).is_err());
     }
+}
+
+#[test]
+fn readable_launch_limits_are_symmetric_and_capped() {
+    let target = Target::from_query("t=market&f=c%3Dgift").unwrap();
+    let launch = target.launch(512).unwrap().unwrap();
+    assert_eq!(
+        target.launch(launch.len()).unwrap().as_deref(),
+        Some(launch.as_str())
+    );
+    assert!(target.launch(launch.len() - 1).unwrap().is_none());
+
+    let mut selection = market_links::MarketSelection::from_query("collection=gift").unwrap();
+    selection.filters.models = (0..100)
+        .map(|i| format!("model-{i}").try_into().unwrap())
+        .collect();
+    let large = Target::Market { selection };
+    assert!(large.launch(1024).unwrap().is_none());
 }
 
 #[test]

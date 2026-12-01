@@ -11,10 +11,10 @@ const ATOM: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'-')
     .remove(b'~');
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, ATOM).to_string()
 }
-fn decode(value: &str) -> Result<String> {
+pub(crate) fn decode(value: &str) -> Result<String> {
     let b = value.as_bytes();
     for i in 0..b.len() {
         if b[i] == b'%'

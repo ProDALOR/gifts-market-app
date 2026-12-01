@@ -1,5 +1,6 @@
 //! Public market navigation, independent of HTTP, Telegram transport and replica state.
 mod codec;
+mod launch;
 mod selection;
 mod target;
 pub use codec::{LAUNCH_LIMIT, MAX_SELECTION_BYTES};

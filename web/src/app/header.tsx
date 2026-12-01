@@ -39,6 +39,7 @@ export function AppHeader({
   const selection = selectionAt(location);
   const route = pathRoute(location.pathname);
   selection.set("currency", currency);
+  if (route.page === "feed") selection.set("page", "feed");
   if (route.page === "portfolio") {
     const user = route.user ?? portfolioUser(telegram.identity?.user.id);
     selection.set("page", "portfolio");
@@ -48,13 +49,6 @@ export function AppHeader({
   const website = useMemo(() => {
     try {
       const base = telegram.config?.public_url || location.origin;
-      if (route.page === "feed") {
-        const url = new URL(base);
-        url.pathname = `${url.pathname.replace(/\/$/, "")}/feed`;
-        url.search = new URLSearchParams(selection).toString();
-        url.hash = "";
-        return url.href;
-      }
       const link = targetWebsiteUrl(
         share?.target ?? selectionTarget(selection),
         base,
@@ -102,7 +96,7 @@ export function AppHeader({
         <TelegramAccount
           telegram={telegram}
           context={context}
-          selection={selection}
+          selection={share?.target.type === "feed" ? share.target : selection}
           appActions={
             <>
               {website && (

@@ -620,6 +620,71 @@ async fn protected_delay_keeps_an_older_reference_when_a_burst_reverses() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn protected_delay_keeps_a_compatible_middle_capture_after_a_burst() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let max_bytes = 166 * 1024;
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            max_bytes,
+            protected_delay: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .unwrap();
+    let update = |id: &str, letter: &str, size: usize| {
+        upsert(entity(w::entity::Entity::Venue(w::Venue {
+            id: id.into(),
+            name: letter.repeat(size * 1024),
+        })))
+    };
+    let mut captures = Vec::new();
+    // A run of newer captures with the same hot data makes the only fitting
+    // observation neither an endpoint nor close to the latest capture.
+    for (index, revision) in ["a", "b", "c", "c", "c", "c", "c"].into_iter().enumerate() {
+        let mut changes = vec![update("hot", revision, 12)];
+        if index == 0 {
+            changes.push(update("large", "x", 27));
+        }
+        writer
+            .apply(w::Batch {
+                cursor: format!("capture-{index}"),
+                changes,
+            })
+            .unwrap();
+        task.capture().unwrap();
+        captures.push(reader.view().unwrap());
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    assert_eq!(
+        reader.0.history.retained.lock().unwrap().entries.len(),
+        captures.len()
+    );
+    tokio::time::advance(Duration::from_secs(55)).await;
+    writer
+        .apply(w::Batch {
+            cursor: "burst".into(),
+            changes: vec![update("hot", "b", 12), update("large", "y", 27)],
+        })
+        .unwrap();
+    let current = reader.view().unwrap();
+    for (index, capture) in captures.iter().enumerate() {
+        let bytes = capture.retained_root_bytes(&current, max_bytes) + FRAME_BYTES;
+        assert_eq!(
+            bytes <= max_bytes,
+            index == 1,
+            "capture {index}: {bytes} bytes"
+        );
+    }
+    task.capture().unwrap();
+    let delayed = reader
+        .snapshot_for(SnapshotPolicy::Delayed { seconds: 60 })
+        .unwrap();
+    assert!(Arc::ptr_eq(&delayed.reader.view().unwrap(), &captures[1]));
+    assert!(delayed.observed_at.elapsed() >= Duration::from_secs(60));
+    assert!(reader.0.history.retained.lock().unwrap().bytes <= max_bytes);
+}
+
+#[tokio::test(start_paused = true)]
 async fn protected_delay_respects_count_limit_and_dataset_replacement() {
     let (_dir, mut writer) = replica();
     let reader = writer.reader();

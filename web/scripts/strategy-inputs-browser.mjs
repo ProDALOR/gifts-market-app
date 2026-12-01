@@ -11,7 +11,7 @@ const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/style
 import React,{useState}from'react';import{createRoot}from'react-dom/client';
 import{useOrderValuation}from'/src/valuation/use-order-valuation.ts';import{OrderValuationSummary}from'/src/orderbook/order-valuation.tsx';
 const gift=n=>({id:'order-'+n,kind:'ask',book:{collection_id:'collection',currency_id:'GRAM',venue_id:'venue'},price:'12',quantity:1,observed_at:'2026-01-01T00:00:00Z',target:{kind:'gift',id:'gift-'+n,number:n,traits:{}}});
-function Details({order}){const state=useOrderValuation(order);return React.createElement('div',null,React.createElement('output',null,state.report?.target.kind==='gift_attributes'?(state.report.target.number??'attributes'):state.report?.target.kind),React.createElement(OrderValuationSummary,{state}));}
+function Details({order}){const state=useOrderValuation(order);return React.createElement('div',null,React.createElement('output',null,state.report?.target.kind==='gift_attributes'?(state.report.target.number??'attributes'):state.report?.target.kind),React.createElement(OrderValuationSummary,{state,price:order.kind==='ask'?order.price:undefined,currency:order.book.currency_id}));}
 function App(){const[order,select]=useState();window.choose=n=>select(n==='criteria'||n==='executed_criteria'?{...gift(1),kind:n==='criteria'?'bid':'executed',target:{kind:'criteria',models:[],backdrops:[],patterns:[]}}:n==='unnumbered'?{...gift(1),target:{...gift(1).target,number:undefined}}:n?gift(n):undefined);return order?React.createElement(Details,{order}):null;}
 createRoot(document.getElementById('fixture')).render(React.createElement(App));
 </script></body></html>`;
@@ -106,12 +106,20 @@ try {
       body: "# Generic strategy guide",
     });
   });
+  await page.route("**/media/icons/**", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"/>',
+    }),
+  );
   const queries = [],
     cancelled = [];
   let held,
     rejectRemoved = false,
     deployAfterDiscovery = false,
-    incompatibleDefinition = false;
+    incompatibleDefinition = false,
+    temporaryGiftFailure = false,
+    sparseGift = false;
   const peers = [];
   await page.routeWebSocket("**/ws", (ws) => {
     peers.push(ws);
@@ -193,6 +201,25 @@ try {
           code: "not_enough_data",
           message: "No comparable gifts",
         };
+      }
+      if (n === 12) {
+        const gift = data.results.find((row) => row.strategy === rows[1].id);
+        const selection = data.results.find(
+          (row) => row.strategy === "future_selection",
+        );
+        if (temporaryGiftFailure) {
+          delete gift.data;
+          gift.error = {
+            code: "unavailable",
+            message: "Delayed estimate temporarily unavailable",
+          };
+          selection.data.mark.value = "11";
+        } else if (sparseGift) {
+          gift.data.mark = {
+            error: { code: "not_enough_data", message: "No matching asks" },
+          };
+          selection.data.mark.value = "12";
+        }
       }
       const send = () =>
         ws.send(
@@ -415,9 +442,9 @@ try {
     await page.getByRole("button", { name: "Recalculate valuation" }).count(),
     0,
   );
-  await page.clock.fastForward(59_999);
+  await page.clock.fastForward(59_000);
   assert.equal(queries.length, initial, "No refresh before a minute");
-  await page.clock.fastForward(1);
+  await page.clock.fastForward(1_000);
   for (let i = 0; queries.length === initial && i < 100; i++)
     await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(
@@ -645,6 +672,58 @@ try {
     queries.length,
     beforePreparing + 1,
     "Work prepared for the recovered generation needs no follow-up query",
+  );
+  await page.evaluate(() => window.choose(12));
+  const giftEstimate = page.locator(`[data-strategy="${rows[1].id}"]`);
+  const giftPrice = giftEstimate.locator(
+    ".valuation-primary-result .quote-amount",
+  );
+  await page.waitForFunction(
+    () => document.querySelector("output")?.textContent === "12",
+  );
+  assert.equal(await giftPrice.textContent(), "240");
+  const beforeFailure = queries.length;
+  assert.equal(await giftEstimate.locator(".price-comparison").count(), 1);
+  await giftEstimate
+    .getByRole("button", { name: `How is ${rows[1].name} calculated?` })
+    .click();
+  const popup = page.getByRole("dialog", { name: "Calculation guide" });
+  const calculatedAt = await popup.locator("time").getAttribute("datetime");
+  temporaryGiftFailure = true;
+  await refresh();
+  await giftEstimate.getByText("Previous estimate", { exact: true }).waitFor();
+  assert.equal(await giftPrice.textContent(), "240");
+  assert.equal(await selectionRow.locator(".quote-amount").textContent(), "11");
+  assert.equal(await giftEstimate.locator(".price-comparison").count(), 0);
+  assert.equal(
+    await popup.locator("time").getAttribute("datetime"),
+    calculatedAt,
+  );
+  assert.equal(queries.length, beforeFailure + 1);
+  temporaryGiftFailure = false;
+  await page.clock.fastForward(5_000);
+  await giftEstimate
+    .getByText("Previous estimate", { exact: true })
+    .waitFor({ state: "hidden" });
+  assert.equal(queries.length, beforeFailure + 2);
+  assert.notEqual(
+    await popup.locator("time").getAttribute("datetime"),
+    calculatedAt,
+  );
+  await popup
+    .getByRole("button", { name: "Close calculation guide", exact: true })
+    .click();
+  await popup.waitFor({ state: "detached" });
+  sparseGift = true;
+  await refresh();
+  await giftEstimate
+    .locator(".valuation-primary-result")
+    .getByText("Not enough data", { exact: true })
+    .waitFor();
+  assert.equal(await giftPrice.count(), 0);
+  assert.equal(
+    await giftEstimate.getByText("Previous estimate", { exact: true }).count(),
+    0,
   );
   await page.evaluate(() => window.choose(undefined));
   assert.deepEqual(errors, []);

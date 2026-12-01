@@ -1,12 +1,16 @@
 import { ApiFailure } from "./api-error.ts";
 
 export function retryableFailure(error: unknown) {
-  return (
-    !(error instanceof ApiFailure) ||
-    ["unavailable", "capacity_exceeded", "restart_read", "timed_out"].includes(
-      error.code,
-    )
-  );
+  return !(error instanceof ApiFailure) || retryableCode(error.code);
+}
+
+export function retryableCode(code: string) {
+  return [
+    "unavailable",
+    "capacity_exceeded",
+    "restart_read",
+    "timed_out",
+  ].includes(code);
 }
 /** Bounded exponential retry with jitter; never used for successful catalog reads. */
 export function retryDelay(attempt: number, random = Math.random) {
