@@ -238,7 +238,7 @@ test("discount uses only immutable event marks, preserves missing values and han
   assert.equal(discount(event(1))?.text, "−20%");
   const bid = event(1);
   bid.order.kind = "bid";
-  assert.equal(discount(bid)?.compact, undefined);
+  assert.equal(discount(bid)?.favorable, false);
   assert.equal(discount({ ...event(1), valuation: undefined }), undefined);
   assert.equal(
     discount({
@@ -444,12 +444,69 @@ test("viewing older rows queues arrivals across paging and reconnect", async () 
     [6, 5, 4, 3].map(cursor),
   );
   s.controller.setPaused(false);
-  s.controller.reveal();
   assert.deepEqual(
     state().events.map((item) => item.id),
     [9, 8, 7, 6, 5, 4, 3].map(cursor),
   );
   assert.equal(state().pendingCount, 0);
+});
+
+test("the pending counter ignores late sales and expires queued sales", () => {
+  const s = setup();
+  s.send("feed.snapshot", page([], 10));
+  s.controller.setPaused(true);
+  const now = Date.now();
+  const sale = (id: number, ageMinutes: number): ActivityEvent => ({
+    ...event(id),
+    kind: "sold",
+    order: {
+      ...event(id).order,
+      kind: "executed",
+      executed_at: new Date(now - ageMinutes * 60_000).toISOString(),
+    },
+  });
+  const recent = sale(12, 59);
+  s.send("feed.events", {
+    ...page([], 13),
+    events: [sale(11, 61), recent, event(13)],
+  });
+  const state = s.controller.getSnapshot;
+  assert.equal(state().pendingCount, 2);
+  assert.equal(state().events.length, 0);
+  s.send("feed.events", { ...page([], 14), events: [recent] });
+  assert.equal(state().pendingCount, 2);
+  s.controller.expirePendingSales(now + 120_000);
+  assert.equal(state().pendingCount, 1);
+  s.controller.setPaused(false);
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [cursor(13)],
+  );
+  assert.equal(state().pendingCount, 0);
+});
+
+test("returning to the head after an overflow requests one fresh snapshot", () => {
+  const s = setup();
+  s.send("feed.snapshot", page([1], 1));
+  s.controller.setPaused(true);
+  for (let n = 2; n < 600; n += 100)
+    s.send("feed.events", page(Array.from({ length: 100 }, (_, i) => n + i)));
+  const state = s.controller.getSnapshot;
+  assert.ok(state().pendingOverflow);
+  assert.equal(state().events.length, 1);
+  s.controller.setPaused(false);
+  s.controller.setPaused(false);
+  assert.equal(s.retries, 1);
+  assert.equal(s.remembered, null);
+  assert.equal(state().events.length, 1);
+  assert.equal(state().pendingCount, 0);
+  assert.equal(state().pendingOverflow, false);
+  s.reconnect();
+  s.send("feed.snapshot", page([699, 700], 700));
+  assert.deepEqual(
+    state().events.map((item) => item.id),
+    [700, 699].map(cursor),
+  );
 });
 
 function giftEvent(n: number, giftNumber = n): ActivityEvent {
@@ -493,7 +550,7 @@ test("interesting snapshots replace quotes for visible gifts and queue newly eli
   s.send("feed.snapshot", { ...page([], 5), events: [newGift, newSibling] });
   assert.deepEqual(state().events, []);
   assert.equal(state().pendingCount, 2);
-  s.controller.reveal();
+  s.controller.setPaused(false);
   assert.deepEqual(
     state().events.map((item) => item.id),
     [5, 4].map(cursor),
@@ -519,7 +576,11 @@ test("interesting rows use execution time for sales and label premiums by their 
     interestingRows([sale, ask]).map((row) => row.event.id),
     [2, 1].map(cursor),
   );
-  assert.equal(discount(sale)?.compact, "5% above estimate");
+  assert.equal(discount(sale)?.text, "+5%");
+  assert.equal(
+    discount(sale)?.description,
+    "5% above the estimate at this event",
+  );
   const bid = {
     ...sale,
     kind: "bid_placed" as const,
@@ -534,7 +595,11 @@ test("interesting rows use execution time for sales and label premiums by their 
       },
     },
   };
-  assert.equal(discount(bid)?.compact, "5% above ask floor");
+  assert.equal(discount(bid)?.text, "+5%");
+  assert.equal(
+    discount(bid)?.description,
+    "5% above the ask floor at this event",
+  );
 });
 
 test("burst headers only combine adjacent events in the same scope and direction", () => {

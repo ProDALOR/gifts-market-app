@@ -3,6 +3,7 @@ import { ApiFailure } from "../api-error.ts";
 import {
   activityQuery,
   activitySnapshotKey,
+  isRecentActivity,
   normalizeActivityFilters,
 } from "./model.ts";
 import type { ActivityEvent, ActivityFilters, ActivityQuery } from "./model.ts";
@@ -191,8 +192,11 @@ export class ActivityController {
     let events = this.state.events;
     let pendingOverflow = this.state.pendingOverflow;
     if (this.replacing) {
-      this.snapshot = [...frame.data.events].reverse();
-      if (baseline || (!this.paused && !this.pending.length)) {
+      const now = Date.now();
+      this.snapshot = frame.data.events
+        .filter((event) => isRecentActivity(event, now))
+        .reverse();
+      if (baseline || !this.paused) {
         events = this.snapshot;
         this.pending = [];
       } else {
@@ -213,11 +217,12 @@ export class ActivityController {
       this.pending = [];
       pendingOverflow = false;
       events = this.merge([], frame.data.events, true);
-    } else if ((this.paused && events.length > 0) || this.pending.length) {
+    } else if (this.paused) {
       if (frame.data.events.length) {
+        const now = Date.now();
         const visible = new Set(events.map((event) => event.id));
         const incoming = frame.data.events.filter(
-          (event) => !visible.has(event.id),
+          (event) => !visible.has(event.id) && isRecentActivity(event, now),
         );
         const pending = this.merge(this.pending, incoming, true);
         pendingOverflow ||= pending.length > MAX_PENDING_EVENTS;
@@ -303,19 +308,32 @@ export class ActivityController {
       }
     }
   };
+  readonly expirePendingSales = (now: number) => {
+    if (this.pending.every((event) => isRecentActivity(event, now))) return;
+    this.pending = this.pending.filter((event) => isRecentActivity(event, now));
+    this.publish({ pendingCount: this.pending.length });
+  };
   readonly setPaused = (paused: boolean) => {
     this.paused = paused;
+    if (!paused && this.active) this.reveal();
   };
-  readonly reveal = () => {
-    if (!this.pending.length) return;
+  private reveal() {
     if (this.state.pendingOverflow) {
       this.reset("");
       this.retry();
       return;
     }
+    if (!this.pending.length) return;
+    const now = Date.now();
     const events = this.replacing
-      ? this.snapshot
-      : this.merge(this.state.events, [...this.pending].reverse(), true);
+      ? this.snapshot.filter((event) => isRecentActivity(event, now))
+      : this.merge(
+          this.state.events,
+          this.pending
+            .filter((event) => isRecentActivity(event, now))
+            .reverse(),
+          true,
+        );
     if (events.length >= MAX_ACTIVITY_EVENTS) this.cancelPage();
     this.pending = [];
     this.publish({
@@ -326,6 +344,6 @@ export class ActivityController {
         ? { hasMore: false, loadingMore: false }
         : {}),
     });
-  };
+  }
   readonly retry = () => this.socket.retry(this.id);
 }

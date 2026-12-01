@@ -19,8 +19,16 @@ import {
 import type { ReactNode, Dispatch, SetStateAction } from "react";
 import type { TelegramContext } from "../telegram";
 import { useTelegramBack } from "../telegram-ui";
-import { initialLocation, pagePath, pathRoute, returnPage } from "./routes";
+import {
+  initialLocation,
+  lastViewHref,
+  pagePath,
+  pathRoute,
+  returnPage,
+} from "./routes";
 import type { Page, Route } from "./routes";
+import { lastViewKey, readLastView, writeLastView } from "./last-view";
+import type { LastView } from "./last-view";
 export type { Page } from "./routes";
 type Memory = Map<string, unknown>;
 type Navigation = {
@@ -39,19 +47,25 @@ export const useNavigation = () => useContext(Context);
 export function NavigationProvider({
   context,
   children,
+  startAt,
 }: {
   context: TelegramContext;
   children: (route: Route) => ReactNode;
+  startAt?: ReturnType<typeof initialLocation>;
 }) {
+  const storageKey = useMemo(() => lastViewKey(context), [context]);
   const initial = useRef<ReturnType<typeof initialLocation> | undefined>(
     undefined,
   );
   if (!initial.current) {
-    initial.current = initialLocation(
-      context,
-      new URL(location.href),
-      history.state,
-    );
+    initial.current =
+      startAt ??
+      initialLocation(
+        context,
+        new URL(location.href),
+        history.state,
+        readLastView(storageKey),
+      );
     history.replaceState(
       { ...history.state, giftsMarket: initial.current.route },
       "",
@@ -66,8 +80,13 @@ export function NavigationProvider({
     feed: "/feed",
     portfolio: "/portfolio",
     profile: "/profile",
+    [initial.current.route.page]: initial.current.href,
   });
-  const scrolls = useRef(new Map<number, number>());
+  const scrolls = useRef(
+    new Map([[initial.current.route.index, initial.current.scrollTop]]),
+  );
+  const restoring = useRef<number | undefined>(initial.current.scrollTop);
+  const persisted = useRef<LastView | undefined>(undefined);
   const pageScrolls = useRef(new Map<string, number>());
   const pageKey = (value: Route) => `${value.page}:${value.user ?? ""}`;
   const current = useRef(route);
@@ -94,13 +113,50 @@ export function NavigationProvider({
     else if (route.index > 0) history.back();
   });
   const [locationVersion, setLocationVersion] = useState(0);
+  const saveView = useCallback(() => {
+    const href = lastViewHref(new URL(location.href));
+    if (!href) return;
+    const scrollTop = Math.max(0, Math.round(restoring.current ?? scrollY));
+    if (
+      persisted.current?.href === href &&
+      persisted.current.scrollTop === scrollTop
+    )
+      return;
+    const view = { href, scrollTop };
+    persisted.current = view;
+    writeLastView(storageKey, view);
+  }, [storageKey]);
   const rememberLocation = useCallback(() => {
     const next = location.pathname + location.search + location.hash;
     if (urls.current[current.current.page] !== next) {
       urls.current[current.current.page] = next;
       setLocationVersion((v) => v + 1);
     }
-  }, []);
+    saveView();
+  }, [saveView]);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      saveView();
+    };
+    const scroll = () => {
+      timer ??= setTimeout(flush, 500);
+    };
+    const visibility = () => {
+      if (document.hidden) flush();
+    };
+    window.addEventListener("scroll", scroll, { passive: true });
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("scroll", scroll);
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [saveView]);
   const rememberScroll = useCallback(() => {
     scrolls.current.set(current.current.index, scrollY);
     pageScrolls.current.delete(pageKey(current.current));
@@ -206,14 +262,21 @@ export function NavigationProvider({
   }, []);
   useLayoutEffect(() => {
     const target = scrolls.current.get(route.index) ?? 0;
+    restoring.current = target;
+    saveView();
     let done = false;
     const stop = () => {
       done = true;
+      restoring.current = undefined;
       observer.disconnect();
       clearTimeout(deadline);
-      window.removeEventListener("wheel", stop);
-      window.removeEventListener("touchstart", stop);
+      window.removeEventListener("wheel", finish);
+      window.removeEventListener("touchstart", finish);
       window.removeEventListener("keydown", key);
+    };
+    const finish = () => {
+      stop();
+      saveView();
     };
     const key = (event: KeyboardEvent) => {
       if (
@@ -227,25 +290,25 @@ export function NavigationProvider({
           " ",
         ].includes(event.key)
       )
-        stop();
+        finish();
     };
     const restore = () => {
       if (done) return;
       window.scrollTo(0, target);
-      if (Math.abs(scrollY - target) < 2) stop();
+      if (Math.abs(scrollY - target) < 2) finish();
     };
     const observer = new ResizeObserver(restore);
     observer.observe(document.body);
-    const deadline = setTimeout(stop, 5000);
-    window.addEventListener("wheel", stop, { passive: true });
-    window.addEventListener("touchstart", stop, { passive: true });
+    const deadline = setTimeout(finish, 5000);
+    window.addEventListener("wheel", finish, { passive: true });
+    window.addEventListener("touchstart", finish, { passive: true });
     window.addEventListener("keydown", key);
     const frame = requestAnimationFrame(restore);
     return () => {
       cancelAnimationFrame(frame);
       stop();
     };
-  }, [route.index, route.page, route.user]);
+  }, [route.index, route.page, route.user, saveView]);
   const href = useCallback(
     (page: Page, user?: number) => {
       const url = new URL(

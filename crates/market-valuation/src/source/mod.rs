@@ -129,6 +129,14 @@ impl ValuationSnapshot {
         &self,
         policy: market_replica::SnapshotPolicy,
     ) -> std::result::Result<Self, crate::ValuationError> {
+        // An event batch keeps its exact capture even if retention advances during evaluation.
+        if self.fixed_reference()
+            && self.policy == policy
+            && policy != market_replica::SnapshotPolicy::Live
+        {
+            self.check_cancelled()?;
+            return Ok(self.clone());
+        }
         self.references.select(self, policy)
     }
 

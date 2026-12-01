@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TelegramContext } from "../telegram";
 import type { TraitKey } from "../market";
 import {
@@ -28,7 +21,7 @@ import { TraitPickers } from "../collections/trait-pickers";
 import { TraitPreview } from "../previews/trait-preview";
 import { FloorsProvider } from "../valuation/floors";
 import { VirtualGiftGrid } from "../orderbook/virtual-gift-grid";
-import { TimelineRow } from "./timeline";
+import { ActivityCard } from "./activity-card";
 import { OrderDetails } from "../orderbook/order-details";
 import { ScrollLoader } from "../orderbook/scroll-loader";
 import { RelativeAge, useRelativeClock } from "../ui/relative-age";
@@ -48,6 +41,7 @@ import {
   discount,
   activityPriceReference,
   interestingRows,
+  isRecentActivity,
 } from "./model";
 import type { ActivityEvent, ActivityRow, ActivityTab } from "./model";
 import "./activity.css";
@@ -61,7 +55,6 @@ import {
 import type { ActivityChoice } from "./selection";
 const feedTabs = Object.keys(activityTabs) as ActivityTab[];
 const keyOf = (row: ActivityRow) => row.key;
-const SALE_MAX_AGE = 60 * 60 * 1000;
 
 function checkSelection(
   choice: ActivityChoice,
@@ -98,8 +91,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     () => new Set(),
   );
   const now = useRelativeClock();
-  const tabs = useRef<HTMLDivElement>(null);
-  const shouldScrollToTop = useRef(false);
+  const feedHead = useRef<HTMLElement>(null);
   const [selected, setSelected] = useHistoryState<ActivityEvent | undefined>(
     "activity.preview",
     () => undefined,
@@ -139,38 +131,26 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     [choice, collection, currency, traits.models],
   );
   const filters = selection.filters;
-  const feed = useActivity(filters);
+  const feed = useActivity(filters, now);
   const tab = activityTab(choice.kinds);
   const rows = useMemo(() => {
-    const recent = feed.events.filter(
-      (event) =>
-        event.kind !== "sold" ||
-        Date.parse(activityTime(event)) >= now - SALE_MAX_AGE,
-    );
+    const recent = feed.events.filter((event) => isRecentActivity(event, now));
     return choice.interesting
       ? interestingRows(recent)
       : activityRows(recent, expanded);
   }, [feed.events, expanded, now, choice.interesting]);
-  useLayoutEffect(() => {
-    const refresh = () =>
-      feed.setPaused(!!selected || !!open || window.scrollY > 48);
-    refresh();
-    window.addEventListener("scroll", refresh, { passive: true });
-    return () => window.removeEventListener("scroll", refresh);
-  }, [feed.setPaused, selected, open]);
-  useLayoutEffect(() => {
-    if (!shouldScrollToTop.current || feed.pendingCount) return;
-    shouldScrollToTop.current = false;
-    window.scrollTo({ top: 0, behavior: "instant" });
-    tabs.current
-      ?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')
-      ?.focus({ preventScroll: true });
-  }, [rows, feed.pendingCount]);
+  const followHead = useCallback(
+    (atHead: boolean) => feed.setPaused(!atHead || !!selected || !!open),
+    [feed.setPaused, selected, open],
+  );
+  const hasPending = feed.pendingCount > 0 || feed.pendingOverflow;
   const availability = useMarketStatus();
   const status =
-    feed.status === "Live" && availability.status !== "available"
-      ? "Waiting for updates"
-      : feed.status;
+    choice.interesting && feed.status === "Connecting"
+      ? "Loading highlights"
+      : feed.status === "Live" && availability.status !== "available"
+        ? "Waiting for updates"
+        : feed.status;
   const liveStatus = (
     <span role="status" className={`status${status === "Live" ? " live" : ""}`}>
       <i />
@@ -231,21 +211,24 @@ export function FeedPage({ context }: { context: TelegramContext }) {
       venue: keepVenue ? choice.venue : "",
     });
   };
-  const visible = useCallback(
-    (start: number, end: number) => {
-      const ids = [
-        ...new Set(
-          rows
-            .slice(start, end)
-            .map((row) => row.event.order.book.collection_id),
-        ),
-      ];
+  const visible = useMemo(() => {
+    let previousStart = -1;
+    let previousEnd = -1;
+    return (start: number, end: number) => {
+      if (start === previousStart && end === previousEnd) return;
+      previousStart = start;
+      previousEnd = end;
+      const collections = new Set<string>();
+      for (let index = start; index < end; index++)
+        collections.add(rows[index].event.order.book.collection_id);
+      const ids = [...collections];
       setVisibleCollections((old) =>
-        JSON.stringify(old) === JSON.stringify(ids) ? old : ids,
+        old.length === ids.length && old.every((id, index) => id === ids[index])
+          ? old
+          : ids,
       );
-    },
-    [rows],
-  );
+    };
+  }, [rows]);
   const collections = useMemo(
     () => catalog.types.map((row) => row.id),
     [catalog.types],
@@ -412,7 +395,6 @@ export function FeedPage({ context }: { context: TelegramContext }) {
             <div className="activity-tab-bar">
               <div
                 className="segments activity-tabs view-tabs"
-                ref={tabs}
                 role="group"
                 aria-label="Activity type"
               >
@@ -468,17 +450,19 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 {choice.kinds.map((kind) => activityKinds[kind]).join(", ")}
               </p>
             )}
-            {feed.pendingCount > 0 && (
+            {hasPending && !selected && !open && (
               <div className="activity-new">
                 <button
+                  type="button"
+                  aria-controls="feed-activity"
                   onClick={() => {
-                    shouldScrollToTop.current = true;
-                    feed.reveal();
+                    feedHead.current?.scrollIntoView({ behavior: "instant" });
+                    feedHead.current?.focus({ preventScroll: true });
                   }}
                 >
-                  {feed.pendingCount}
-                  {feed.pendingOverflow ? "+" : ""} new{" "}
-                  {feed.pendingCount === 1 ? "update" : "updates"}
+                  {feed.pendingOverflow
+                    ? "Show latest"
+                    : `${feed.pendingCount} new ${feed.pendingCount === 1 ? "update" : "updates"}`}
                 </button>
               </div>
             )}
@@ -493,32 +477,25 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 <button onClick={feed.retry}>Retry</button>
               </div>
             )}
-            <section className="orders" aria-label="Market activity">
+            <section
+              id="feed-activity"
+              ref={feedHead}
+              className="orders"
+              aria-label="Market activity"
+              tabIndex={-1}
+            >
               <VirtualGiftGrid
                 orders={rows}
                 keyOf={keyOf}
-                className="activity-timeline"
+                className="activity-grid"
                 label="Feed events"
                 busy={!!filters && !feed.ready && !feed.error && !rows.length}
-                placeholder={
-                  <>
-                    {[0, 1, 2, 3].map((index) => (
-                      <li
-                        className="activity-skeleton"
-                        aria-hidden="true"
-                        key={index}
-                      >
-                        <i />
-                        <span />
-                      </li>
-                    ))}
-                  </>
-                }
                 visible={visible}
+                followHead={followHead}
                 render={(row) => {
                   const book = row.event.order.book;
                   return (
-                    <TimelineRow
+                    <ActivityCard
                       row={row}
                       options={catalog.previewOptions}
                       collection={
@@ -543,9 +520,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                       ? "No highlights yet"
                       : "No matching activity yet"}
                   </strong>
-                  {feed.pendingCount === 0 && (
-                    <p>New events will appear here.</p>
-                  )}
+                  {!hasPending && <p>New events will appear here.</p>}
                 </div>
               )}
               {feed.pageError && (

@@ -816,7 +816,7 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
         rig.feed
             .query(FeedQuery {
                 after: Some(interesting.current().cursor),
-                ..interesting_query
+                ..interesting_query.clone()
             })
             .await,
         Err(FeedError::Invalid(_))
@@ -833,11 +833,18 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
     assert!(second.unwrap().events.is_empty());
     assert!(Arc::ptr_eq(&interesting.current, &equivalent.current));
 
-    let refresh = Arc::downgrade(&interesting.interesting.as_ref().unwrap().0);
+    let completed = interesting.current.clone();
     drop(feed_watch);
     drop(interesting);
     drop(equivalent);
-    assert!(refresh.upgrade().is_none());
+    let reopened = rig.feed.watch(interesting_query.clone()).await.unwrap();
+    assert!(Arc::ptr_eq(&completed, &reopened.current));
+    drop(reopened);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let refreshed = rig.feed.watch(interesting_query).await.unwrap();
+    assert!(!Arc::ptr_eq(&completed, &refreshed.current));
+    assert!(refreshed.current().events.is_empty());
+    drop(refreshed);
     rig.finish().await;
 }
 

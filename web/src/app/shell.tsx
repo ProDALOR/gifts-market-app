@@ -9,13 +9,16 @@ import { SessionProvider } from "./session";
 import { appearance, applyAppearance } from "./appearance";
 import { applyTheme } from "../telegram";
 import { CatalogProvider } from "../catalog/provider";
+import type { initialLocation } from "./routes";
 /** Routes consume launch data once. Only the visible page owns subscriptions and media effects. */
 export function AppShell({
   context,
   market,
+  startAt,
 }: {
   context: TelegramContext;
   market: ReactNode;
+  startAt?: ReturnType<typeof initialLocation>;
 }) {
   useLayoutEffect(() => {
     const update = () =>
@@ -32,7 +35,7 @@ export function AppShell({
   return (
     <SessionProvider context={context}>
       <CatalogProvider>
-        <NavigationProvider context={context}>
+        <NavigationProvider context={context} startAt={startAt}>
           {(route) => (
             <Fragment key={`${route.page}:${route.user ?? ""}:${route.index}`}>
               {route.page === "market" ? (

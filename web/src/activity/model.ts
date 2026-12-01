@@ -34,22 +34,23 @@ export function activityQuery(filters: ActivityFilters): ActivityQuery {
     include_valuation: true,
   };
 }
+const discountNumber = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 1,
+});
+
 /** Positive means the event price was below its reference. */
 export function discount(event: ActivityEvent) {
   const value = event.valuation;
   if (value?.status !== "value") return undefined;
   const percent = Number(value.discount_percent);
   if (!Number.isFinite(percent)) return undefined;
-  const magnitude = Math.abs(percent).toLocaleString(undefined, {
-    maximumFractionDigits: 1,
-  });
+  const magnitude = discountNumber.format(Math.abs(percent));
   const reference = activityPriceReference(event);
   const favorable = event.order.kind === "ask" ? percent > 0 : percent < 0;
   const comparison = percent > 0 ? "below" : "above";
   return {
     favorable,
     text: percent === 0 ? "0%" : `${percent > 0 ? "−" : "+"}${magnitude}%`,
-    compact: favorable ? `${magnitude}% ${comparison} ${reference}` : undefined,
     description:
       percent === 0
         ? `At the ${reference} at this event`
@@ -87,6 +88,14 @@ export function activityTime(event: ActivityEvent) {
     : event.observed_at;
 }
 
+const SALE_MAX_AGE = 60 * 60 * 1000;
+export function isRecentActivity(event: ActivityEvent, now: number) {
+  return (
+    event.kind !== "sold" ||
+    Date.parse(activityTime(event)) >= now - SALE_MAX_AGE
+  );
+}
+
 export function activityPriceReference(event: ActivityEvent) {
   return event.order.kind === "bid" && event.order.target.kind === "criteria"
     ? "ask floor"
@@ -95,7 +104,7 @@ export function activityPriceReference(event: ActivityEvent) {
 
 export const activityTabs = {
   All: [],
-  Listings: ["listed", "repriced", "removed", "updated"],
+  Asks: ["listed", "repriced", "removed", "updated"],
   Bids: ["bid_placed", "bid_changed", "bid_removed"],
   Sales: ["sold"],
 } satisfies Record<string, ActivityKind[]>;

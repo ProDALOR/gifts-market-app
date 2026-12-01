@@ -72,13 +72,25 @@ const backdrops = [
     name: "Carmine",
     palette: { center: "#ce8271", edge: "#b35c63", pattern: "#9d3940" },
   },
+  {
+    kind: "backdrop",
+    id: "pale",
+    name: "Ivory",
+    palette: { center: "#fff9ea", edge: "#eee1c7", pattern: "#8a714b" },
+  },
+  {
+    kind: "backdrop",
+    id: "night",
+    name: "Midnight",
+    palette: { center: "#495363", edge: "#222932", pattern: "#9caab8" },
+  },
 ];
 const patterns = [
   {
     kind: "pattern",
     id: "symbol",
     name: "Sun",
-    media: { preview_url: "/media/patterns/symbol/preview" },
+    media: { thumbnail_url: "/media/patterns/symbol/thumbnail" },
   },
 ];
 const event = (n, kind = "listed") => ({
@@ -109,7 +121,7 @@ const event = (n, kind = "listed") => ({
           number: n,
           traits: {
             model: n % 2 ? "long-model" : "model",
-            backdrop: "back",
+            backdrop: n === 99 ? "pale" : n === 98 ? "night" : "back",
             pattern: "symbol",
           },
         },
@@ -131,7 +143,10 @@ const compared = (n, kind, price, percent, minutes) => {
   return row;
 };
 const interestingEvents = () => [
-  compared(201, "repriced", "7", "30", 25),
+  {
+    ...compared(201, "repriced", "12345678.1234", "30", 25),
+    previous_price: "17500000.5",
+  },
   compared(202, "bid_placed", "10.8", "-8", 8),
   compared(203, "sold", "10.5", "-5", 2),
 ];
@@ -153,8 +168,18 @@ try {
     const page = await browser.newPage({
       viewport,
       reducedMotion: "reduce",
-      colorScheme: viewport.width < 960 ? "dark" : "light",
+      colorScheme: viewport.width === 320 ? "dark" : "light",
     });
+    const patternPng = Buffer.from(
+      await page.evaluate(() => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 16;
+        const context = canvas.getContext("2d");
+        context.fillRect(2, 2, 12, 12);
+        return canvas.toDataURL("image/png").split(",")[1];
+      }),
+      "base64",
+    );
     const errors = [];
     page.on("pageerror", (e) => {
       errors.push(e.message);
@@ -173,7 +198,8 @@ try {
       holdOlder = false,
       held,
       holdWatch = false,
-      heldWatch;
+      heldWatch,
+      holdHighlights;
     await page.route(
       (url) => url.pathname === "/telegram",
       (r) =>
@@ -220,12 +246,16 @@ try {
     );
     await page.route(
       (url) => url.pathname.startsWith("/media/"),
-      (r) =>
-        r.fulfill(
-          r.request().url().includes("/animation")
+      (route) => {
+        const { pathname } = new URL(route.request().url());
+        if (pathname === "/media/patterns/symbol/thumbnail")
+          return route.fulfill({ contentType: "image/png", body: patternPng });
+        return route.fulfill(
+          pathname.includes("/animation")
             ? { contentType: "application/x-tgsticker", body: tgs }
             : { contentType: "image/svg+xml", body: svg },
-        ),
+        );
+      },
     );
     await page.route("**/valuations/strategies", (r) =>
       r.fulfill({
@@ -318,6 +348,9 @@ try {
             holdWatch = false;
             heldWatch = () =>
               send(socket, { ...snapshot, data: pageData([event(500)], 500) });
+          } else if (holdHighlights && frame.params.filters.interesting_only) {
+            holdHighlights(() => send(socket, snapshot));
+            holdHighlights = undefined;
           } else send(socket, snapshot);
         }
         if (frame.type === "request" && frame.method === "feed.query") {
@@ -394,42 +427,145 @@ try {
           .querySelector('[aria-label="Feed events"]')
           ?.getAttribute("data-order-count") === "60",
     );
+    const grid = page.locator(".activity-grid");
+    const checkColumns = (count) =>
+      page.waitForFunction(
+        (expected) =>
+          getComputedStyle(
+            document.querySelector(".activity-grid"),
+          ).gridTemplateColumns.split(" ").length === expected,
+        count,
+      );
+    const expectedColumns = viewport.width >= 960 ? 5 : 2;
+    await checkColumns(expectedColumns);
+    if (viewport.width >= 960) {
+      await page.setViewportSize({ ...viewport, width: 980 });
+      await checkColumns(3);
+      await page.setViewportSize({ ...viewport, width: 1200 });
+      await checkColumns(4);
+      await page.setViewportSize(viewport);
+      await checkColumns(5);
+    }
+    const firstCard = grid.locator(".activity-card").first();
+    assert.ok(
+      await firstCard.evaluate((card) => {
+        const title = card.querySelector(".activity-title");
+        const original = title.textContent;
+        title.textContent =
+          "Resistance Dog with an Extraordinarily Long Collection Name";
+        const titleBounds = title.getBoundingClientRect();
+        const number = card.querySelector(".serial").getBoundingClientRect();
+        const art = card
+          .querySelector(".activity-card-art")
+          .getBoundingClientRect();
+        const fits =
+          title.scrollWidth > title.clientWidth &&
+          titleBounds.top >= number.bottom &&
+          titleBounds.bottom <= art.bottom &&
+          number.top >= art.top &&
+          number.right <= art.right;
+        title.textContent = original;
+        return fits;
+      }),
+      "A long title fits over the artwork below the gift number",
+    );
+    for (const field of [
+      ".activity-kind",
+      ".venue-icon .venue-logo",
+      "time",
+      ".activity-current .quote-amount",
+    ]) {
+      assert.ok(
+        await firstCard.locator(field).isVisible(),
+        field + " stays visible on the card",
+      );
+    }
     assert.equal(
-      await page
-        .locator(".activity-timeline")
-        .evaluate(
-          (element) =>
-            getComputedStyle(element).gridTemplateColumns.split(" ").length,
-        ),
-      1,
-      "Feed uses a single timeline column even on desktop",
+      await firstCard.locator(".venue-icon").getAttribute("title"),
+      "MRKT",
+    );
+    await firstCard.locator(".gift-backdrop").waitFor();
+    await firstCard.locator(".gift-model-image").waitFor();
+    assert.equal(
+      await firstCard.locator(".activity-title").textContent(),
+      "Dogfather",
+    );
+    assert.equal(
+      await firstCard.locator(".activity-collection").textContent(),
+      "Resistance Dog",
     );
     assert.ok(
-      await page
-        .locator(".activity-row-title")
-        .first()
-        .evaluate((title) => {
-          const text = title.querySelector(".activity-title-text");
-          const original = text.textContent;
-          text.textContent =
-            "Resistance Dog with an Extraordinarily Long Collection Name";
-          const number = title.querySelector(".activity-number");
-          const fits =
-            number &&
-            number.getBoundingClientRect().right <=
-              title.getBoundingClientRect().right + 1;
-          text.textContent = original;
-          return fits;
-        }),
-      "A long collection heading leaves room for its gift number",
+      await firstCard.evaluate((card) => {
+        const canvas = getComputedStyle(card.querySelector(".gift-backdrop"));
+        const title = card
+          .querySelector(".activity-title")
+          .getBoundingClientRect();
+        const model = card
+          .querySelector(".gift-model-image")
+          .getBoundingClientRect();
+        return (
+          canvas.opacity === "1" &&
+          canvas.maskImage === "none" &&
+          title.top < model.bottom
+        );
+      }),
+      "Labels overlap the artwork while symbols extend behind them",
     );
-    if (viewport.width >= 960) {
-      const width = await page
-        .locator(".activity-timeline")
-        .evaluate((list) => list.getBoundingClientRect().width);
-      assert.ok(width <= 760, "Desktop prices stay close to their gifts");
+    for (const backdrop of ["Ivory", "Midnight"]) {
+      const card = grid.locator(".activity-card").filter({
+        has: page.locator(`.gift-preview[aria-label*="${backdrop} backdrop"]`),
+      });
+      await card.waitFor();
+      if (backdrop === "Ivory") {
+        const model = card.locator(".activity-title");
+        assert.equal(
+          await model.getAttribute("title"),
+          "Extraordinarily Bright Midnight Constellation",
+        );
+        assert.ok(
+          await model.evaluate(
+            (label) => label.scrollWidth > label.clientWidth,
+          ),
+          "Long model names stay on one line without widening the card",
+        );
+      }
+      assert.ok(
+        await card.locator(".activity-card-copy").evaluate((copy) => {
+          const style = getComputedStyle(copy);
+          const badge = getComputedStyle(
+            copy.querySelector(".activity-discount"),
+          );
+          return (
+            getComputedStyle(copy, "::before").content === "none" &&
+            style.backgroundColor === "rgba(0, 0, 0, 0)" &&
+            parseFloat(style.webkitTextStrokeWidth) > 0 &&
+            badge.backgroundColor === "rgba(0, 0, 0, 0)"
+          );
+        }),
+        "Labels and the percentage stay outlined over the unshaded artwork",
+      );
     }
+    await page.waitForFunction(() => {
+      const frame = document.querySelector(
+        '.activity-grid .gift-preview[aria-label*="Midnight backdrop"] canvas',
+      );
+      if (!frame || frame.width <= 1) return false;
+      const { data } = frame
+        .getContext("2d")
+        .getImageData(0, 0, frame.width, frame.height);
+      // The backdrop peaks at blue 99. The lighter symbol pushes painted pixels above it.
+      for (let blue = 2; blue < data.length; blue += 4)
+        if (data[blue] > 100) return true;
+      return false;
+    });
     assert.equal(watches.at(-1).params.filters.interesting_only, false);
+    assert.equal(
+      await firstCard.evaluate((card) =>
+        Math.round(card.getBoundingClientRect().height),
+      ),
+      viewport.width < 960 ? 116 : 132,
+      "Cards keep the compact row height in both layouts",
+    );
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
     assert.equal(
       watches.length,
@@ -464,7 +600,7 @@ try {
       "Feed",
     );
     await page
-      .locator(".activity-row-trigger[aria-haspopup=dialog]")
+      .locator(".activity-card-trigger[aria-haspopup=dialog]")
       .first()
       .click();
     await page.getByRole("dialog").waitFor();
@@ -515,7 +651,7 @@ try {
       "Programmatic scrolling is not a paging gesture",
     );
     await page
-      .locator(".activity-row-trigger[aria-haspopup=dialog]")
+      .locator(".activity-card-trigger[aria-haspopup=dialog]")
       .last()
       .click();
     await page.getByRole("dialog").waitFor();
@@ -548,14 +684,14 @@ try {
     );
     assert.equal(requests.length, 1);
     const anchor = await page.evaluate(() => {
-      const card = [...document.querySelectorAll(".activity-row")].find(
+      const card = [...document.querySelectorAll(".activity-card")].find(
         (card) => {
           const r = card.getBoundingClientRect();
           return r.top >= 0 && r.bottom < innerHeight - 80;
         },
       );
       return {
-        id: card.querySelector("button.activity-row-trigger").dataset
+        id: card.querySelector("button.activity-card-trigger").dataset
           .activityId,
         top: card.getBoundingClientRect().top,
       };
@@ -569,7 +705,7 @@ try {
       .getByRole("button", { name: "1 new update", exact: true })
       .waitFor();
     assert.equal(
-      await page.locator(".activity-timeline").getAttribute("data-order-count"),
+      await page.locator(".activity-grid").getAttribute("data-order-count"),
       "60",
     );
     const shifted = await page
@@ -588,6 +724,15 @@ try {
           ?.getAttribute("data-order-count") === "100",
     );
     assert.equal(requests[0].params.before, cursor(41));
+    assert.ok(
+      (await grid.locator(".activity-card").count()) <= 55,
+      "Loading another page keeps the mounted Feed cards bounded",
+    );
+    assert.equal(
+      await grid.locator(".model-animation").count(),
+      0,
+      "Scrolling uses still artwork in the Feed grid",
+    );
     // Empty progress checkpoints, then transport loss: resume from checkpoint, retaining older pages.
     send(live.socket, {
       type: "feed.events",
@@ -610,11 +755,49 @@ try {
     await page
       .getByRole("button", { name: "1 new update", exact: true })
       .click();
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector(".activity-timeline")
-          ?.getAttribute("data-order-count") === "101" && scrollY === 0,
+    await page.waitForFunction(() => {
+      const grid = document.querySelector(".activity-grid");
+      const top = grid?.getBoundingClientRect().top;
+      return grid?.dataset.orderCount === "101" && top >= 0 && top <= 24;
+    });
+    assert.equal(
+      await page.getByRole("button", { name: "1 new update" }).count(),
+      0,
+    );
+    assert.equal(
+      await grid
+        .locator(".activity-card-trigger")
+        .first()
+        .getAttribute("data-activity-id"),
+      cursor(101),
+    );
+    const head = page.locator("#feed-activity");
+    const headTop = (await head.boundingBox()).y;
+    send(live.socket, {
+      type: "feed.events",
+      id: live.id,
+      data: pageData([event(102)], 151),
+    });
+    await grid.locator(`[data-activity-id="${cursor(102)}"]`).waitFor();
+    assert.ok(
+      Math.abs((await head.boundingBox()).y - headTop) <= 1,
+      "New events appear in place at the first Feed row",
+    );
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await page.waitForFunction(() => new Promise(requestAnimationFrame));
+    send(live.socket, {
+      type: "feed.events",
+      id: live.id,
+      data: pageData([event(103)], 152),
+    });
+    await page
+      .getByRole("button", { name: "1 new update", exact: true })
+      .waitFor();
+    await head.evaluate((node) => node.scrollIntoView({ behavior: "instant" }));
+    await grid.locator(`[data-activity-id="${cursor(103)}"]`).waitFor();
+    assert.equal(
+      await page.getByRole("button", { name: "1 new update" }).count(),
+      0,
     );
     await page.getByRole("button", { name: "Sales", exact: true }).click();
     await page.waitForFunction(
@@ -653,8 +836,8 @@ try {
     holdWatch = true;
     await collectionTile.click();
     await page.waitForFunction(() => location.search.includes("c%3Dgift"));
-    await page.locator('.activity-timeline[aria-busy="true"]').waitFor();
-    assert.equal(await page.locator(".activity-row").count(), 0);
+    await page.locator('.activity-grid[aria-busy="true"]').waitFor();
+    assert.equal(await page.locator(".activity-card").count(), 0);
     assert.equal(watches.length, filterWatchStart + 1);
     assert.ok(cancelled.includes(previousWatch));
     assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
@@ -680,7 +863,7 @@ try {
     assert.ok(cancelled.includes(collectionWatch));
     assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
     heldWatch();
-    await page.locator('.activity-timeline[data-order-count="60"]').waitFor();
+    await page.locator('.activity-grid[data-order-count="60"]').waitFor();
     assert.equal(
       await page.locator(`[data-activity-id="${cursor(500)}"]`).count(),
       0,
@@ -788,29 +971,102 @@ try {
       activityTypes.getByRole("button", { name, exact: true });
     assert.deepEqual(
       await activityTypes.getByRole("button").allTextContents(),
-      ["All", "Listings", "Bids", "Sales"],
+      ["All", "Asks", "Bids", "Sales"],
     );
     const beforeInteresting = watches.length;
     const beforePages = requests.length;
+    const highlights = new Promise((resolve) => {
+      holdHighlights = resolve;
+    });
     await interesting.click();
-    await page.getByText("5% above estimate", { exact: true }).waitFor();
+    await page.getByText("Loading highlights", { exact: true }).waitFor();
+    assert.equal(await interesting.getAttribute("aria-pressed"), "true");
+    await grid.locator(".gift-card-loading").first().waitFor();
+    const deliverHighlights = await highlights;
+    deliverHighlights();
+    const mark = (description) =>
+      page.getByTitle(description + " at this event", { exact: true });
+    await mark("5% above the estimate").waitFor();
     assert.equal(watches.length, beforeInteresting + 1);
     assert.deepEqual(watches.at(-1).params.filters.kinds, ["sold"]);
     assert.equal(watches.at(-1).params.filters.interesting_only, true);
     assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
     await tab("Bids").click();
-    await page.getByText("8% above ask floor", { exact: true }).waitFor();
+    const bidMark = mark("8% above the ask floor");
+    await bidMark.waitFor();
+    const bidCard = grid.locator(".activity-card").filter({ has: bidMark });
+    assert.equal(
+      await bidCard.locator(".activity-title").textContent(),
+      "Dogfather",
+    );
+    assert.equal(
+      await bidCard.locator(".gift-backdrop").count(),
+      0,
+      "Bids without a resolved gift keep the neutral background",
+    );
     assert.equal(watches.length, beforeInteresting + 2);
     assert.ok(watches.at(-1).params.filters.kinds.includes("bid_placed"));
-    await tab("Listings").click();
-    await page.getByText("30% below estimate", { exact: true }).waitFor();
+    await tab("Asks").click();
+    const listingMark = mark("30% below the estimate");
+    await listingMark.waitFor();
+    const listing = grid.locator(".activity-card").filter({ has: listingMark });
+    await listing.getByText("Price cut", { exact: true }).waitFor();
+    assert.ok(
+      await listing.evaluate((card) => {
+        const bounds = (part) =>
+          card.querySelector(part).getBoundingClientRect();
+        return (
+          bounds(".activity-title").top >= bounds(".serial").bottom &&
+          bounds(".activity-discount").bottom <=
+            bounds(".activity-card-art").bottom
+        );
+      }),
+      "Price changes and percentages stay inside the card below the gift number",
+    );
+    assert.equal(
+      await listingMark.locator('[aria-hidden="true"]').textContent(),
+      "−30%",
+    );
+    assert.match(
+      await listing.locator(".activity-previous").textContent(),
+      /17\.5M/,
+    );
+    assert.match(
+      await listing.locator(".quote-amount").textContent(),
+      /12\.35M/,
+    );
+    assert.equal(
+      await listing.locator(".quote-amount").getAttribute("title"),
+      "12\u00a0345\u00a0678.1234 GRAM",
+    );
+    assert.deepEqual(
+      await listing
+        .locator(".activity-value")
+        .evaluate((value) =>
+          [
+            ...value.querySelectorAll(
+              ".activity-previous, .quote-amount, .activity-discount",
+            ),
+          ]
+            .filter((node) => node.scrollWidth > node.clientWidth + 1)
+            .map((node) => [
+              node.className,
+              node.textContent,
+              node.clientWidth,
+              node.scrollWidth,
+            ]),
+        ),
+      [],
+      "Large old and new prices fit with their percentage",
+    );
     assert.equal(watches.length, beforeInteresting + 3);
     await tab("All").click();
-    await page.getByText("8% above ask floor", { exact: true }).waitFor();
+    await mark("8% above the ask floor").waitFor();
+    await checkColumns(expectedColumns);
     assert.equal(watches.length, beforeInteresting + 4);
     assert.deepEqual(watches.at(-1).params.filters.kinds, []);
     assert.match(
-      await page.locator(".activity-row-trigger").first().textContent(),
+      await page.locator(".activity-card-trigger").first().textContent(),
       /Sold/,
     );
     await interesting.click();
@@ -860,9 +1116,7 @@ try {
       id: live.id,
       data: pageData([interestingEvents()[0]], 204),
     });
-    await page
-      .getByText("8% above ask floor", { exact: true })
-      .waitFor({ state: "hidden" });
+    await mark("8% above the ask floor").waitFor({ state: "hidden" });
     send(live.socket, {
       type: "feed.events",
       id: live.id,
@@ -870,8 +1124,8 @@ try {
     });
     await page.getByText("No highlights yet").waitFor();
     await allActivity.click();
-    await tab("Listings").click();
-    await page.locator(".activity-row").first().waitFor();
+    await tab("Asks").click();
+    await page.locator(".activity-card").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
     const last = live.id;
     await page.getByRole("link", { name: "Market", exact: true }).click();
@@ -881,7 +1135,7 @@ try {
       "Leaving feed releases its subscription",
     );
     await page.getByRole("link", { name: "Feed", exact: true }).click();
-    await page.locator(".activity-row").first().waitFor();
+    await page.locator(".activity-card").first().waitFor();
     assert.equal(
       watches.at(-1).params.after,
       cursor(100),
@@ -900,7 +1154,7 @@ try {
         currency: "GRAM",
       });
       await page.goto(server.resolvedUrls.local[0] + "feed?" + params);
-      await page.locator(".activity-row").first().waitFor();
+      await page.locator(".activity-card").first().waitFor();
       assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
       const beforeSwitch = watches.length;
       const previousAliasWatch = live.id;
@@ -917,15 +1171,27 @@ try {
         server.resolvedUrls.local[0] +
           "feed?currency=GRAM&activity=interesting&events=sold",
       );
-      await page.getByText("5% above estimate", { exact: true }).waitFor();
+      await mark("5% above the estimate").waitFor();
       await page.reload();
       assert.equal(await interesting.getAttribute("aria-pressed"), "true");
       assert.equal(await tab("Sales").getAttribute("aria-pressed"), "true");
       assert.equal(watches.at(-1).params.after, null);
+      await page.goto(
+        server.resolvedUrls.local[0] +
+          "feed?events=listed,repriced,removed,updated",
+      );
+      assert.equal(await tab("Asks").getAttribute("aria-pressed"), "true");
+      await page.locator(".activity-card").first().waitFor();
+      assert.deepEqual(watches.at(-1).params.filters.kinds, [
+        "listed",
+        "removed",
+        "repriced",
+        "updated",
+      ]);
     }
     await page.goto(server.resolvedUrls.local[0] + "feed?events=listed,sold");
     await page.getByText("Events · Listed, Sold", { exact: true }).waitFor();
-    await page.locator(".activity-row").first().waitFor();
+    await page.locator(".activity-card").first().waitFor();
     const beforeInvalidLink = watches.length;
     await page.goto(server.resolvedUrls.local[0] + "feed?events=unknown");
     await page
@@ -941,10 +1207,10 @@ try {
     await page
       .getByRole("button", { name: "Clear filters", exact: true })
       .click();
-    await page.locator(".activity-row").first().waitFor();
+    await page.locator(".activity-card").first().waitFor();
     assert.equal(watches.length, beforeInvalidLink + 1);
     await allActivity.click();
-    await page.locator(".activity-row").first().waitFor();
+    await page.locator(".activity-card").first().waitFor();
     const observed = new Date().toISOString();
     send(live.socket, {
       type: "feed.events",
@@ -969,7 +1235,7 @@ try {
     await page.close();
   }
   console.log(
-    "Feed mobile/desktop: timeline, details, filters, queued updates, live paging, reconnect, reset and navigation passed.",
+    "Feed mobile/desktop: card grid, details, filters, queued updates, live paging, reconnect, reset and navigation passed.",
   );
 } finally {
   await browser?.close();

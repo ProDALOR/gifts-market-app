@@ -75,6 +75,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 480, height: 700 } });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/media/**", (route) => route.fulfill({ status: 404 }));
   await page.addInitScript(() => {
     const add = window.addEventListener.bind(window),
       remove = window.removeEventListener.bind(window);
@@ -362,9 +363,13 @@ try {
         ? { id: row.dataset.orderId, top: row.getBoundingClientRect().top }
         : null;
     });
-  await page.evaluate(() =>
-    window.scrollTo(0, document.body.scrollHeight - 600),
-  );
+  const requestNextPage = () =>
+    page.evaluate(() => {
+      window.scrollTo(0, document.body.scrollHeight);
+      // Supply intent without moving the viewport again during anchor assertions.
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "End" }));
+    });
+  await requestNextPage();
   await page.waitForFunction(() => window.feedView?.().orders.length > 100);
   await page.waitForTimeout(200);
   const count = subscriptions;
@@ -377,9 +382,7 @@ try {
   await Promise.all(checks);
   for (let i = 0; i < 3; i++) {
     const loaded = await page.evaluate(() => window.feedView().orders.length);
-    await page.evaluate(() =>
-      window.scrollTo(0, document.body.scrollHeight - 600),
-    );
+    await requestNextPage();
     await page.waitForFunction(
       (count) => window.feedView().orders.length > count,
       loaded,

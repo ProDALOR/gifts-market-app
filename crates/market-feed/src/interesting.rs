@@ -5,18 +5,25 @@ use market_hub_protocol::wire as w;
 use market_replica::ReplicaReader;
 use rust_decimal::Decimal;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const RECENT_SNAPSHOTS: usize = 8;
 
 type WatchKey = (u16, FeedFilters);
 
 #[derive(Default)]
-pub(crate) struct InterestingWatches(Mutex<HashMap<WatchKey, Weak<InterestingRefresh>>>);
+pub(crate) struct InterestingWatches(Mutex<InterestingEntries>);
+
+#[derive(Default)]
+struct InterestingEntries {
+    watches: HashMap<WatchKey, Weak<InterestingRefresh>>,
+    recent: VecDeque<Arc<InterestingRefresh>>,
+}
 
 impl InterestingWatches {
     pub(crate) fn join(&self, query: &FeedQuery) -> Result<Arc<InterestingRefresh>, FeedError> {
@@ -34,14 +41,30 @@ impl InterestingWatches {
         canonical(&mut filters.backdrops);
         canonical(&mut filters.patterns);
         let key = (query.limit, filters);
-        let mut watches = self.0.lock().map_err(|_| FeedError::Stopped)?;
-        if let Some(refresh) = watches.get(&key).and_then(Weak::upgrade) {
+        let mut entries = self.0.lock().map_err(|_| FeedError::Stopped)?;
+        if let Some(refresh) = entries.watches.get(&key).and_then(Weak::upgrade) {
             return Ok(refresh);
         }
-        watches.retain(|_, weak| weak.strong_count() > 0);
+        entries.watches.retain(|_, weak| weak.strong_count() > 0);
         let refresh = Arc::new(InterestingRefresh::default());
-        watches.insert(key, Arc::downgrade(&refresh));
+        entries.watches.insert(key, Arc::downgrade(&refresh));
         Ok(refresh)
+    }
+
+    fn remember(&self, refresh: &Arc<InterestingRefresh>) -> Result<(), FeedError> {
+        let mut entries = self.0.lock().map_err(|_| FeedError::Stopped)?;
+        entries
+            .recent
+            .retain(|cached| !Arc::ptr_eq(cached, refresh));
+        let evicted = if entries.recent.len() == RECENT_SNAPSHOTS {
+            entries.recent.pop_front()
+        } else {
+            None
+        };
+        entries.recent.push_back(refresh.clone());
+        drop(entries);
+        drop(evicted);
+        Ok(())
     }
 }
 
@@ -52,7 +75,7 @@ impl InterestingRefresh {
     /// The caller owns the work while it holds the lock. Aborting it releases
     /// the lock without replacing the previous snapshot or advancing its deadline.
     pub(crate) async fn read(
-        &self,
+        self: &Arc<Self>,
         handle: &FeedHandle,
         query: &FeedQuery,
     ) -> Result<(Arc<FeedPage>, Instant), FeedError> {
@@ -70,11 +93,13 @@ impl InterestingRefresh {
                 .validate_current(page.cursor)
                 .is_ok()
         {
+            handle.0.interesting.remember(self)?;
             return Ok((page.clone(), *next));
         }
         let page = Arc::new(handle.read(query, None).await?);
         let next = Instant::now() + REFRESH_INTERVAL;
         *snapshot = Some((page.clone(), next));
+        handle.0.interesting.remember(self)?;
         Ok((page, next))
     }
 }
@@ -168,4 +193,31 @@ pub(crate) fn retain_active(
             })
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_snapshots_evict_without_breaking_active_sharing() {
+        let watches = InterestingWatches::default();
+        let query = |limit| FeedQuery {
+            limit,
+            ..FeedQuery::default()
+        };
+        let active = watches.join(&query(1)).unwrap();
+        watches.remember(&active).unwrap();
+        let idle = watches.join(&query(2)).unwrap();
+        watches.remember(&idle).unwrap();
+        let idle_ref = Arc::downgrade(&idle);
+        drop(idle);
+        for limit in 3..=RECENT_SNAPSHOTS as u16 + 2 {
+            let refresh = watches.join(&query(limit)).unwrap();
+            watches.remember(&refresh).unwrap();
+        }
+        assert_eq!(watches.0.lock().unwrap().recent.len(), RECENT_SNAPSHOTS);
+        assert!(idle_ref.upgrade().is_none());
+        assert!(Arc::ptr_eq(&active, &watches.join(&query(1)).unwrap()));
+    }
 }

@@ -1,7 +1,15 @@
-import { selectionAt, selectionHref } from "../market-selection.ts";
+import {
+  MAX_SELECTION_BYTES,
+  selectionAt,
+  selectionFromParams,
+  selectionHref,
+} from "../market-selection.ts";
 import { mergeTargetParams } from "../targets.ts";
 import { cleanSelection, launchTarget } from "../telegram.ts";
 import type { TelegramContext } from "../telegram.ts";
+import { readActivityChoice } from "../activity/selection.ts";
+import { portfolioFiltersFromParams } from "../portfolio/links.ts";
+import type { LastView } from "./last-view.ts";
 export type Page = "market" | "feed" | "portfolio" | "profile";
 export type Route = {
   page: Page;
@@ -35,17 +43,74 @@ export function pathRoute(path: string): Omit<Route, "index"> {
     ? { page: "portfolio", user: portfolioUser(match[1]) }
     : { page: "market" };
 }
+
+const pageKeys = {
+  feed: new Set([
+    "currency",
+    "f",
+    "collection",
+    "filters",
+    "venue",
+    "events",
+    "activity",
+  ]),
+  portfolio: new Set(["currency", "f", "collection", "filters", "sort"]),
+  profile: new Set(["currency"]),
+};
+function pageParams(page: Page, params: URLSearchParams) {
+  return page === "market"
+    ? cleanSelection(params)
+    : new URLSearchParams(
+        [...params].filter(([key]) => pageKeys[page].has(key)),
+      );
+}
+
+/** Persist a public page and its filters, independently of launch data and history state. */
+export function lastViewHref(url: URL): string | undefined {
+  const route = pathRoute(url.pathname);
+  const path = pagePath(route.page, route.user);
+  if (url.pathname !== path) return;
+  try {
+    const params = pageParams(route.page, selectionAt(url));
+    if (route.page === "feed") {
+      if (readActivityChoice(params).error) return;
+    } else if (route.page === "portfolio") {
+      portfolioFiltersFromParams(params);
+    } else {
+      params.delete("gift");
+      selectionFromParams(params);
+    }
+    return selectionHref(path, params);
+  } catch {
+    // Invalid filters should not replace the last usable view.
+  }
+}
+
+function savedView(url: URL, last?: LastView) {
+  if (!last?.href.startsWith("/") || last.href.length > MAX_SELECTION_BYTES * 3)
+    return;
+  try {
+    const target = new URL(last.href, url);
+    if (target.origin !== url.origin) return;
+    const href = lastViewHref(target);
+    if (href) return { href, scrollTop: last.scrollTop };
+  } catch {
+    // Ignore a saved URL that is no longer usable.
+  }
+}
+
 export function initialLocation(
   context: TelegramContext,
   url: URL,
   state: unknown,
+  last?: LastView,
 ) {
   const remembered =
     state && typeof state === "object" && "giftsMarket" in state
       ? (state as { giftsMarket?: Route }).giftsMarket
       : undefined;
   let route = pathRoute(url.pathname);
-  const direct = selectionAt(url);
+  let direct = selectionAt(url);
   const explicitMarket =
     direct.get("page") === "market" ||
     direct.has("f") ||
@@ -58,33 +123,28 @@ export function initialLocation(
       : null;
   if (launch?.type === "portfolio")
     route = { page: "portfolio", user: launch.target.user_id };
-  const restored = launch ? mergeTargetParams(direct, launch) : direct;
-  const params =
-    route.page === "market"
-      ? cleanSelection(restored)
-      : new URLSearchParams(restored);
-  if (route.page === "feed") {
-    const allowed = new Set([
-      "currency",
-      "f",
-      "collection",
-      "filters",
-      "venue",
-      "events",
-      "activity",
-    ]);
-    for (const key of [...params.keys()])
-      if (!allowed.has(key)) params.delete(key);
-  } else if (route.page === "portfolio") {
-    const allowed = new Set(["currency", "f", "collection", "filters", "sort"]);
-    for (const key of [...params.keys()])
-      if (!allowed.has(key)) params.delete(key);
-  } else if (route.page === "profile") {
-    for (const key of [...params.keys()])
-      if (key !== "currency") params.delete(key);
+  const saved = savedView(url, last);
+  const resume =
+    saved &&
+    !remembered &&
+    !launch &&
+    url.pathname === "/" &&
+    !explicitMarket &&
+    !direct.has("page") &&
+    !direct.has("events") &&
+    !direct.has("activity") &&
+    !direct.get("tgWebAppStartParam") &&
+    !cleanSelection(direct).size;
+  if (resume) {
+    const target = new URL(saved.href, url);
+    route = pathRoute(target.pathname);
+    direct = selectionAt(target);
   }
+  const restored = launch ? mergeTargetParams(direct, launch) : direct;
+  const params = pageParams(route.page, restored);
   const currency = direct.get("currency") || params.get("currency") || "GRAM";
   if (route.page !== "market") params.set("currency", currency);
+  const href = selectionHref(pagePath(route.page, route.user), params);
   return {
     route: {
       ...route,
@@ -96,7 +156,11 @@ export function initialLocation(
         ? { returnTo: returnPage(remembered?.returnTo) }
         : {}),
     },
-    href: selectionHref(pagePath(route.page, route.user), params),
+    href,
     currency,
+    scrollTop:
+      saved && (resume || (remembered && saved.href === href))
+        ? saved.scrollTop
+        : 0,
   };
 }

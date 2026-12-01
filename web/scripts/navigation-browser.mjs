@@ -24,7 +24,8 @@ const html = `<!doctype html><html><head><meta name="viewport" content="width=de
 import React from 'react';import{createRoot}from'react-dom/client';import{AppShell}from'/src/app/shell.tsx';import{MarketPage}from'/src/market-page.tsx';import'/src/style.css';
 window.inlineShares=[];window.websiteLinks=[];window.fixtureInstance=Math.random();window.nativeBack={visible:false,handlers:new Set()};window.tapNativeBack=()=>[...window.nativeBack.handlers].forEach(f=>f());
 window.startupScreens=0;new MutationObserver(records=>{for(const record of records)for(const node of record.addedNodes)if(node.nodeType===1&&(node.matches('.startup-loading')||node.querySelector('.startup-loading')))window.startupScreens++;}).observe(document.getElementById('root'),{childList:true,subtree:true});
-const context={initData:'fixture',app:{isVersionAtLeast(){return true},openLink(url){window.websiteLinks.push(url)},switchInlineQuery(query){window.inlineShares.push(query)},initData:'fixture',initDataUnsafe:{start_param:new URLSearchParams(location.search).get('tgWebAppStartParam')||'portfolio_7'},themeParams:{},colorScheme:'dark',onEvent(){},offEvent(){},BackButton:{show(){window.nativeBack.visible=true},hide(){window.nativeBack.visible=false},onClick(f){window.nativeBack.handlers.add(f)},offClick(f){window.nativeBack.handlers.delete(f)}}}};
+const launch=new URLSearchParams(location.search);
+const context={initData:'fixture',app:{isVersionAtLeast(){return true},openLink(url){window.websiteLinks.push(url)},switchInlineQuery(query){window.inlineShares.push(query)},initData:'fixture',initDataUnsafe:{start_param:launch.get('tgWebAppStartParam')||(launch.has('ordinary')?'':'portfolio_7')},themeParams:{},colorScheme:'dark',onEvent(){},offEvent(){},BackButton:{show(){window.nativeBack.visible=true},hide(){window.nativeBack.visible=false},onClick(f){window.nativeBack.handlers.add(f)},offClick(f){window.nativeBack.handlers.delete(f)}}}};
 createRoot(document.getElementById('root')).render(React.createElement(AppShell,{context,market:React.createElement(MarketPage,{context})}));</script></body></html>`;
 
 const server = await createServer({
@@ -1119,6 +1120,35 @@ try {
         .click();
       await preview.waitFor({ state: "detached" });
     }
+    const origin = server.resolvedUrls.local[0];
+    await page.goto(
+      origin + "portfolio/7?currency=GRAM&f=b%3Dback&sort=position_desc",
+    );
+    await page.locator(".portfolio-card").first().waitFor();
+    await page.waitForFunction(
+      () => document.documentElement.scrollHeight > innerHeight + 500,
+    );
+    const beforeResume = await page.evaluate(() => {
+      window.scrollTo(0, 500);
+      window.dispatchEvent(new Event("pagehide"));
+      return { instance: window.fixtureInstance, scroll: scrollY };
+    });
+    assert.equal(beforeResume.scroll, 500);
+    await page.goto(origin + "?ordinary=1");
+    await page.locator(".portfolio-card").first().waitFor();
+    await page.waitForFunction(() => scrollY === 500);
+    const resumed = new URL(page.url());
+    assert.notEqual(
+      await page.evaluate(() => window.fixtureInstance),
+      beforeResume.instance,
+    );
+    assert.equal(resumed.pathname, "/portfolio/7");
+    assert.equal(resumed.searchParams.get("currency"), "GRAM");
+    assert.equal(resumed.searchParams.get("sort"), "position_desc");
+    assert.match(resumed.searchParams.get("f"), /^b=/);
+    await page.goto(origin + "?page=market&currency=GRAM");
+    await page.locator(".card-open").first().waitFor();
+    assert.equal(new URL(page.url()).pathname, "/");
     assert.deepEqual(errors, []);
     await page.close();
   }

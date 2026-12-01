@@ -1353,7 +1353,7 @@ try {
       .getAttribute("aria-pressed"),
     "true",
   );
-  await button("History").click();
+  await button("Sales").click();
   assert.equal(await page.locator(".bid-matching").count(), 0);
   await cards(75);
   assert.equal(new URL(page.url()).searchParams.get("sort"), "time_desc");
@@ -1720,7 +1720,7 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal(optionRequests, beforeRequests, "Inactive changes remain lazy");
   assert.equal(openSockets.size, 1, "Catalog and orders share one socket");
-  await button("History").click();
+  await button("Sales").click();
   await cards(75);
   models[0].name = "Live model";
   collectionRevisions.bunny = "kupF-YY6C-CXFMtJ4jmY6A";
@@ -1831,14 +1831,26 @@ try {
   );
   // Direct links without a sort use the selected view's default. A linked
   // custom sort and clicking the already-active tab preserve the user's choice.
-  for (const [search, count, expectedSort, label, direction] of [
-    ["mode=bid", 1, "price_desc", "Price", "↓"],
-    ["mode=executed", 75, "time_desc", "Time", "↓"],
-    ["mode=bid&bid_match=any", 4, "price_desc", "Price", "↓"],
-    ["mode=bid&sort=time_asc", 1, "time_asc", "Time", "↑"],
+  const marketViews = page.getByRole("group", { name: "Market view" });
+  assert.deepEqual(await marketViews.getByRole("button").allTextContents(), [
+    "Asks",
+    "Bids",
+    "Sales",
+  ]);
+  for (const [search, view, count, expectedSort, label, direction] of [
+    ["mode=bid", "Bids", 1, "price_desc", "Price", "↓"],
+    ["mode=executed", "Sales", 75, "time_desc", "Time", "↓"],
+    ["mode=bid&bid_match=any", "Bids", 4, "price_desc", "Price", "↓"],
+    ["mode=bid&sort=time_asc", "Bids", 1, "time_asc", "Time", "↑"],
   ]) {
     await page.goto(`${base}/?collection=bunny&currency=GRAM&${search}`);
     await cards(count);
+    assert.equal(
+      await marketViews
+        .getByRole("button", { name: view, exact: true })
+        .getAttribute("aria-pressed"),
+      "true",
+    );
     assert.equal(new URL(page.url()).searchParams.get("sort"), expectedSort);
     assert.equal(await sortTrigger.innerText(), label);
     assert.equal(await button("Reverse sort direction").innerText(), direction);

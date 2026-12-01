@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   initialLocation,
+  lastViewHref,
   pathRoute,
   portfolioUser,
   pagePath,
 } from "../src/app/routes.ts";
+import { lastViewKey } from "../src/app/last-view.ts";
 import {
   marketLaunch,
   portfolioLaunch,
@@ -253,4 +255,86 @@ test("feed routes preserve filters without consuming Mini App portfolio launches
     }).route.returnTo,
     "feed",
   );
+});
+
+test("ordinary launches resume the saved route and filters with a fresh history entry", () => {
+  for (const href of [
+    "/?f=c%3D%40slug%3AMythMask&currency=XTR&mode=bid&sort=price_desc",
+    "/feed?f=b%3D%40name%3ABlack&currency=XTR&activity=interesting&events=sold",
+    "/portfolio/123?currency=XTR&f=c%3Dgift&sort=position_desc",
+    "/profile?currency=XTR",
+  ]) {
+    const origin = new URL("https://market.test/");
+    const saved = { href, scrollTop: 520 };
+    const result = initialLocation(context(""), origin, null, saved);
+    assert.equal(result.href, lastViewHref(new URL(href, origin)));
+    assert.equal(result.currency, "XTR");
+    assert.equal(result.route.index, 0);
+    assert.equal(result.scrollTop, 520);
+    assert.equal(result.route.returnTo, undefined);
+  }
+});
+
+test("explicit page, selection, and Telegram launch links take precedence over resume", () => {
+  const saved = { href: "/feed?currency=XTR&activity=all", scrollTop: 250 };
+  for (const href of [
+    "/?page=market",
+    "/?currency=GRAM",
+    "/?gift=Gift-7",
+    "/profile",
+    "/portfolio/456",
+    "/feed?activity=interesting",
+  ]) {
+    const target = new URL(href, "https://market.test");
+    assert.deepEqual(
+      initialLocation(context(""), target, null, saved),
+      initialLocation(context(""), target, null),
+    );
+  }
+  const launched = initialLocation(
+    context("portfolio_123"),
+    new URL("https://market.test/"),
+    null,
+    saved,
+  );
+  assert.equal(launched.route.user, 123);
+  assert.equal(launched.scrollTop, 0);
+  const same = new URL(saved.href, "https://market.test/");
+  const history = { giftsMarket: { page: "feed", index: 3 } };
+  assert.equal(
+    initialLocation(context(""), same, history, saved).scrollTop,
+    250,
+  );
+  same.searchParams.set("activity", "interesting");
+  assert.equal(initialLocation(context(""), same, history, saved).scrollTop, 0);
+});
+
+test("resume stores only public view settings and ignores invalid or external saved targets", () => {
+  const root = new URL("https://market.test/");
+  assert.equal(
+    lastViewHref(
+      new URL("/?currency=XTR&gift=Gift-7&tgWebAppData=secret", root),
+    ),
+    "/?currency=XTR",
+  );
+  for (const href of [
+    "//elsewhere.test/feed",
+    "/docs",
+    "/portfolio/0",
+    "/feed?activity=unknown",
+    "/?f=invalid",
+  ]) {
+    assert.equal(
+      initialLocation(context(""), root, null, { href, scrollTop: 520 }).href,
+      "/",
+    );
+  }
+  const forUser = (id: number) =>
+    lastViewKey({
+      initData: new URLSearchParams({
+        user: JSON.stringify({ id }),
+      }).toString(),
+    });
+  assert.notEqual(forUser(123), forUser(456));
+  assert.notEqual(forUser(123), lastViewKey({ initData: "" }));
 });

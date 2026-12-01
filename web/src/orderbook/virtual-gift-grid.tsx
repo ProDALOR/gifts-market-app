@@ -56,6 +56,7 @@ export function VirtualGiftGrid<T>({
   busy,
   placeholder,
   visible,
+  followHead,
 }: {
   orders: T[];
   render: (item: T, index: number) => ReactNode;
@@ -65,6 +66,8 @@ export function VirtualGiftGrid<T>({
   busy: boolean;
   placeholder?: ReactNode;
   visible: (start: number, end: number, anchor?: number) => void;
+  /** Keep the newest row in view when the grid starts inside the viewport. */
+  followHead?: (atHead: boolean) => void;
 }) {
   const host = useRef<HTMLUListElement>(null);
   const anchor = useRef<{ key: string; offset: number } | undefined>(undefined);
@@ -97,85 +100,98 @@ export function VirtualGiftGrid<T>({
       Math.ceil(range.end / columns) + shift,
     );
   }
-  const measure = useCallback(() => {
-    const element = host.current;
-    if (!element) return;
-    if (!orders.length) {
-      anchor.current = undefined;
-      return;
-    }
-    const style = getComputedStyle(element);
-    const columns = style.gridTemplateColumns.split(" ").length;
-    const stride = parseFloat(style.gridAutoRows) + parseFloat(style.rowGap);
-    if (!stride || !Number.isFinite(stride)) return;
-    const saved = anchor.current;
-    if (
-      saved &&
-      (geometry.current.columns !== columns ||
-        geometry.current.stride !== stride)
-    ) {
-      const index = orders.findIndex((order) => keyOf(order) === saved.key);
-      if (index >= 0) {
-        const offset =
-          element.getBoundingClientRect().top +
-          Math.floor(index / columns) * stride;
-        window.scrollBy({ top: offset - saved.offset, behavior: "instant" });
+  const measure = useCallback(
+    (layoutChanged: boolean) => {
+      const element = host.current;
+      if (!element) return;
+      if (!orders.length) {
+        anchor.current = undefined;
+        followHead?.(element.getBoundingClientRect().top >= 0);
+        return;
       }
-    }
-    geometry.current = { columns, stride, gap: parseFloat(style.rowGap) };
-    const top = element.getBoundingClientRect().top;
-    const first = Math.max(0, Math.floor(-top / stride));
-    const viewportRows = Math.ceil(innerHeight / stride);
-    // Give cold SVGs/symbols time to load while keeping the mounted image set bounded.
-    const overscan = Math.max(
-      2,
-      Math.min(8, Math.floor((48 / columns - viewportRows) / 2)),
-    );
-    const startRow = Math.min(
-      Math.ceil(orders.length / columns),
-      Math.max(0, first - overscan),
-    );
-    const endRow = Math.max(
-      startRow,
-      Math.min(
+      const saved = anchor.current;
+      if (layoutChanged) {
+        const style = getComputedStyle(element);
+        const columns = style.gridTemplateColumns.split(" ").length;
+        const gap = parseFloat(style.rowGap);
+        const stride = parseFloat(style.gridAutoRows) + gap;
+        if (!stride || !Number.isFinite(stride)) return;
+        if (
+          saved &&
+          (geometry.current.columns !== columns ||
+            geometry.current.stride !== stride)
+        ) {
+          const index = orders.findIndex((order) => keyOf(order) === saved.key);
+          if (index >= 0) {
+            const offset =
+              element.getBoundingClientRect().top +
+              Math.floor(index / columns) * stride;
+            window.scrollBy({
+              top: offset - saved.offset,
+              behavior: "instant",
+            });
+          }
+        }
+        geometry.current = { columns, stride, gap };
+      }
+      const { columns, stride, gap } = geometry.current;
+      const top = element.getBoundingClientRect().top;
+      const atHead = top >= 0;
+      const first = Math.max(0, Math.floor(-top / stride));
+      const viewportRows = Math.ceil(innerHeight / stride);
+      // Give cold SVGs/symbols time to load while keeping the mounted image set bounded.
+      const overscan = Math.max(
+        2,
+        Math.min(8, Math.floor((48 / columns - viewportRows) / 2)),
+      );
+      const startRow = Math.min(
         Math.ceil(orders.length / columns),
-        Math.ceil((innerHeight - top) / stride) + overscan,
-      ),
-    );
-    const next = rowsRange(
-      orders.length,
-      columns,
-      stride,
-      parseFloat(style.rowGap),
-      startRow,
-      endRow,
-    );
-    setRange((old) =>
-      Object.keys(next).every(
-        (k) => old[k as keyof typeof old] === next[k as keyof typeof next],
-      )
-        ? old
-        : next,
-    );
-    const rowStart = first * columns;
-    const savedOffset = saved
-      ? orders
-          .slice(rowStart, rowStart + columns)
-          .findIndex((order) => keyOf(order) === saved.key)
-      : -1;
-    // Keep the same gift when a wider row starts with an earlier sibling.
-    const index = rowStart + Math.max(0, savedOffset);
-    visible(next.start, next.end, Math.min(orders.length - 1, index));
-    // A scrolled viewer can still see the grid below the header. Preserve that
-    // first row when a preceding window arrives; keep the unscrolled head free.
-    anchor.current =
-      (top < 0 || window.scrollY > 0) && orders[index]
-        ? { key: keyOf(orders[index]), offset: top + first * stride }
-        : undefined;
-  }, [orders, visible, keyOf]);
+        Math.max(0, first - overscan),
+      );
+      const endRow = Math.max(
+        startRow,
+        Math.min(
+          Math.ceil(orders.length / columns),
+          Math.ceil((innerHeight - top) / stride) + overscan,
+        ),
+      );
+      const next = rowsRange(
+        orders.length,
+        columns,
+        stride,
+        gap,
+        startRow,
+        endRow,
+      );
+      setRange((old) =>
+        old.start === next.start &&
+        old.end === next.end &&
+        old.top === next.top &&
+        old.bottom === next.bottom
+          ? old
+          : next,
+      );
+      const rowStart = first * columns;
+      const savedOffset = saved
+        ? orders
+            .slice(rowStart, rowStart + columns)
+            .findIndex((order) => keyOf(order) === saved.key)
+        : -1;
+      // Keep the same gift when a wider row starts with an earlier sibling.
+      const index = rowStart + Math.max(0, savedOffset);
+      visible(next.start, next.end, Math.min(orders.length - 1, index));
+      // Other grids retain their first visible row when scrolled below the header.
+      anchor.current =
+        (!atHead || (!followHead && window.scrollY > 0)) && orders[index]
+          ? { key: keyOf(orders[index]), offset: top + first * stride }
+          : undefined;
+      followHead?.(atHead);
+    },
+    [orders, visible, keyOf, followHead],
+  );
   useLayoutEffect(() => {
     const saved = anchor.current;
-    if (saved && host.current) {
+    if (saved && host.current && previous.current !== orders) {
       const index = locateAnchor(orders, previous.current, saved.key, keyOf);
       if (index >= 0) {
         const { columns, stride } = geometry.current;
@@ -186,24 +202,30 @@ export function VirtualGiftGrid<T>({
       }
     }
     previous.current = orders;
-    measure();
+    measure(true);
     let frame = 0;
-    const schedule = () => {
+    let layoutChanged = false;
+    const schedule = (resize: boolean) => {
+      layoutChanged ||= resize;
       if (!frame)
         frame = requestAnimationFrame(() => {
           frame = 0;
-          measure();
+          const refresh = layoutChanged;
+          layoutChanged = false;
+          measure(refresh);
         });
     };
-    const observer = new ResizeObserver(schedule);
+    const onScroll = () => schedule(false);
+    const onResize = () => schedule(true);
+    const observer = new ResizeObserver(onResize);
     if (host.current) observer.observe(host.current);
-    window.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onResize);
     return () => {
       observer.disconnect();
       cancelAnimationFrame(frame);
-      window.removeEventListener("scroll", schedule);
-      window.removeEventListener("resize", schedule);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onResize);
     };
   }, [orders, measure]);
   return (

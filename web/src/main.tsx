@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { initializeTelegram } from "./telegram";
 import { initialLocation } from "./app/routes";
+import { lastViewKey, readLastView } from "./app/last-view";
 import { selectionFromParams, selectionAt } from "./market-selection";
 import { AppShell } from "./app/shell";
 import { MarketPage } from "./market-page";
@@ -20,12 +21,17 @@ async function start() {
       context,
       new URL(location.href),
       history.state,
+      readLastView(lastViewKey(context)),
     );
     if (selected.route.page === "market")
       selectionFromParams(selectionAt(new URL(selected.href, location.origin)));
     if (current.signal.aborted) return;
     root.render(
-      <AppShell context={context} market={<MarketPage context={context} />} />,
+      <AppShell
+        context={context}
+        startAt={selected}
+        market={<MarketPage context={context} />}
+      />,
     );
   } catch (error) {
     if (!current.signal.aborted)

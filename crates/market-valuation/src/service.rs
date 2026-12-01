@@ -39,39 +39,6 @@ impl ValuationHandle {
         &self,
         query: ValuationBatchQuery,
     ) -> Result<Arc<ValuationBatchReport>, ValuationError> {
-        Ok(self.batch_observed(query, None).await?.0)
-    }
-    /// Internal event enrichment: the delayed cutoff is relative to event observation, not queue time.
-    /// Gift estimates and selection ask floors share the same fixed delayed reference.
-    pub async fn event_batch_at(
-        &self,
-        query: ValuationBatchQuery,
-        identity: market_replica::SnapshotIdentity,
-        at: tokio::time::Instant,
-    ) -> Result<(Arc<ValuationBatchReport>, jiff::Timestamp), ValuationError> {
-        if query.queries.iter().any(|query| {
-            let strategy = match query.target {
-                ValuationTarget::GiftAttributes(_) => GiftFloor::ID,
-                ValuationTarget::Selection { .. } => AskFloor::ID,
-                _ => return true,
-            };
-            !matches!(query.strategies.as_slice(), [id] if id.as_str() == strategy)
-        }) {
-            return Err(ValuationError::invalid(
-                "Event estimates require gift_floor for a gift or ask_floor for a selection",
-            ));
-        }
-        let (report, observed_at) = self.batch_observed(query, Some((identity, at))).await?;
-        Ok((
-            report,
-            observed_at.ok_or_else(|| ValuationError::invalid("No event valuation inputs"))?,
-        ))
-    }
-    async fn batch_observed(
-        &self,
-        query: ValuationBatchQuery,
-        observation: Option<(market_replica::SnapshotIdentity, tokio::time::Instant)>,
-    ) -> Result<(Arc<ValuationBatchReport>, Option<jiff::Timestamp>), ValuationError> {
         query.validate()?;
         let _permit = self
             .batch_slots
@@ -105,17 +72,14 @@ impl ValuationHandle {
                 );
             }
             if unique.is_empty() {
-                return Ok((
-                    Arc::new(ValuationBatchReport {
-                        results: positions
-                            .into_iter()
-                            .map(|item| ValuationBatchItem::Error {
-                                error: item.expect_err("no valid batch queries"),
-                            })
-                            .collect(),
-                    }),
-                    None,
-                ));
+                return Ok(Arc::new(ValuationBatchReport {
+                    results: positions
+                        .into_iter()
+                        .map(|item| ValuationBatchItem::Error {
+                            error: item.expect_err("no valid batch queries"),
+                        })
+                        .collect(),
+                }));
             }
             let mut prepared = Vec::with_capacity(unique.len());
             let mut pending = unique.into_iter();
@@ -132,22 +96,12 @@ impl ValuationHandle {
             }
             source
                 .prepare(move |snapshot| -> Result<_, ValuationError> {
-                    let snapshot = match observation {
-                        Some((identity, at)) => snapshot.at_observation(identity, at)?,
-                        None => snapshot,
-                    };
                     let mut session = crate::market::ValuationSession::new(&snapshot, &books);
-                    let input_snapshot = if observation.is_some() {
-                        session.selected(GiftFloor::SNAPSHOT)?
-                    } else {
-                        &snapshot
-                    };
-                    let observed_at = observation.map(|_| input_snapshot.observed_at());
                     let mut inputs = Vec::with_capacity(prepared.len());
                     for item in prepared {
                         snapshot.check_cancelled()?;
                         inputs.push(item.and_then(|(query, failure)| {
-                            crate::market::BatchInput::resolve(input_snapshot, query, failure)
+                            crate::market::BatchInput::resolve(&snapshot, query, failure)
                                 .map_err(Into::into)
                         }));
                     }
@@ -155,7 +109,7 @@ impl ValuationHandle {
                     let results = crate::market::evaluate_batch(
                         &mut session,
                         inputs,
-                        |input, results| {
+                        |_, input, results| {
                             Arc::new(ValuationReport {
                                 target: input.target.as_ref().clone(),
                                 currency_id: input.currency.clone(),
@@ -184,13 +138,39 @@ impl ValuationHandle {
                             Err(error) => ValuationBatchItem::Error { error },
                         })
                         .collect();
-                    Ok((Arc::new(ValuationBatchReport { results }), observed_at))
+                    Ok(Arc::new(ValuationBatchReport { results }))
                 })
                 .await?
         };
         tokio::select! { biased;
             _ = self.native.closed() => Err(ValuationError::unavailable("Valuation service stopped")),
             value = tokio::time::timeout(std::time::Duration::from_secs(30), work) => value.map_err(|_| ValuationError::timed_out("Valuation batch timed out"))?,
+        }
+    }
+
+    /// Process independent event cutoffs in one admitted read. Results are published
+    /// by input index as they complete, including partial progress on cancellation.
+    pub async fn event_batch(
+        &self,
+        queries: Vec<EventValuationQuery>,
+        report: impl FnMut(usize, Result<EventEstimate, ValuationErrorCode>) + Send + 'static,
+    ) -> Result<(), ValuationError> {
+        if queries.is_empty() || queries.len() > MAX_VALUATION_BATCH {
+            return Err(ValuationError::invalid("select 1..=100 batch queries"));
+        }
+        let _permit = self
+            .batch_slots
+            .try_acquire()
+            .map_err(|_| ValuationError::capacity("Valuation batch capacity reached"))?;
+        let books = self.books.clone();
+        let work = self
+            .source
+            .prepare(move |snapshot| crate::event::evaluate(&snapshot, &books, queries, report));
+        tokio::select! { biased;
+            _ = self.native.closed() => Err(ValuationError::unavailable("Valuation service stopped")),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), work) => {
+                result.map_err(|_| ValuationError::timed_out("Valuation batch timed out"))??
+            }
         }
     }
     async fn read(

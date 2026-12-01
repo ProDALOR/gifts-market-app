@@ -111,7 +111,10 @@ impl crate::ValuationHandle {
                 let estimates = crate::market::evaluate_batch(
                     &mut session,
                     inputs,
-                    |_, outcomes| match outcomes.into_iter().next().expect("one inventory strategy")
+                    |_, _, outcomes| match outcomes
+                        .into_iter()
+                        .next()
+                        .expect("one inventory strategy")
                     {
                         crate::StrategyOutcome::Value(crate::StrategyValuation::GiftFloor(
                             value,
@@ -431,89 +434,67 @@ mod tests {
             "currency_id":"GRAM", "strategies":["ask_floor"]
         }))
         .unwrap();
-        let (batch, observed_at) = handle
-            .event_batch_at(
-                crate::ValuationBatchQuery {
-                    queries: vec![request(&["gift_floor"]), floor.clone()],
-                },
-                identity,
-                at,
-            )
-            .await
-            .unwrap();
-        let crate::ValuationBatchItem::Value { data: report } = &batch.results[0] else {
-            panic!()
+        let event = |query: crate::ValuationQuery, at| crate::EventValuationQuery {
+            target: query.target,
+            currency_id: query.currency_id,
+            identity,
+            at,
         };
+        let gift_floor = request(&["gift_floor"]);
+        let latest = tokio::time::Instant::now();
+        let slightly_later = at + std::time::Duration::from_millis(1);
+        let mut invalid = event(gift_floor.clone(), at);
+        invalid.currency_id = "missing".into();
+        let mut values = crate::event::tests::collect(
+            &handle,
+            vec![
+                event(gift_floor.clone(), latest),
+                event(gift_floor.clone(), at),
+                invalid,
+                event(floor.clone(), slightly_later),
+                event(gift_floor.clone(), slightly_later),
+            ],
+        )
+        .await
+        .into_iter();
+        let new = values.next().unwrap().unwrap();
+        let original = values.next().unwrap().unwrap();
         assert_eq!(
-            mark(report).as_str(),
-            "18",
-            "processing delay must not let the event affect its own baseline"
+            values.next().unwrap(),
+            Err(crate::ValuationErrorCode::InvalidQuery)
         );
-        let floor_value = |report: &crate::ValuationReport| {
-            let crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value)) =
-                &report.results[0]
-            else {
-                panic!("expected a selection ask floor: {:?}", report.results);
-            };
-            value.value().unwrap().to_string()
-        };
-        let crate::ValuationBatchItem::Value {
-            data: delayed_floor,
-        } = &batch.results[1]
-        else {
-            panic!("expected a delayed selection report");
-        };
-        assert_eq!(floor_value(delayed_floor), "10");
-        assert_eq!(floor_value(&handle.query(floor).await.unwrap()), "1");
-        assert!(observed_at <= report.evaluated_at);
+        let ask_floor = values.next().unwrap().unwrap();
+        let same_capture = values.next().unwrap().unwrap();
+        assert_eq!(new.estimate.as_str(), "1");
         assert_eq!(
-            mark(&handle.query(request(&["gift_floor"])).await.unwrap()).as_str(),
+            original.estimate.as_str(),
+            "18",
+            "the event cannot affect its own baseline"
+        );
+        assert_eq!(ask_floor.estimate.as_str(), "10");
+        assert_eq!(ask_floor.observed_at, original.observed_at);
+        assert_eq!(same_capture, original);
+        assert!(new.observed_at > original.observed_at);
+        let current_floor = handle.query(floor).await.unwrap();
+        assert!(current_floor.results.iter().any(|result| matches!(result,
+            crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value))
+                if value.value().unwrap().as_str() == "1")));
+        assert_eq!(
+            mark(&handle.query(gift_floor.clone()).await.unwrap()).as_str(),
             "1"
         );
-        let preparations = handle
-            .books
-            .preparations
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let (again, _) = handle
-            .event_batch_at(
-                crate::ValuationBatchQuery {
-                    queries: vec![request(&["gift_floor"])],
-                },
-                identity,
-                at,
-            )
-            .await
-            .unwrap();
-        let crate::ValuationBatchItem::Value { data: again } = &again.results[0] else {
-            panic!()
-        };
-        assert_eq!(mark(again).as_str(), "18");
-        assert_eq!(
-            handle
-                .books
-                .preparations
-                .load(std::sync::atomic::Ordering::Relaxed),
-            preparations,
-            "the immutable event observation is cached independently of current prices"
-        );
+
         let replacement = writer
             .begin_snapshot()
             .unwrap()
             .finish("new-dataset")
             .unwrap();
         writer.install_snapshot(replacement).unwrap();
-        assert!(
-            handle
-                .event_batch_at(
-                    crate::ValuationBatchQuery {
-                        queries: vec![request(&["gift_floor"])]
-                    },
-                    identity,
-                    at
-                )
-                .await
-                .is_err()
-        );
+        let results = crate::event::tests::collect(&handle, vec![event(gift_floor, at)]).await;
+        assert!(matches!(
+            results.as_slice(),
+            [Err(crate::ValuationErrorCode::NotEnoughData)]
+        ));
         task.shutdown().await.unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
         stop.cancel();

@@ -72,7 +72,7 @@ enum Scope {
 pub(crate) fn evaluate_batch<T>(
     session: &mut super::context::ValuationSession<'_>,
     inputs: Vec<Result<BatchInput, StrategyFailure>>,
-    mut project: impl FnMut(&BatchInput, Vec<StrategyOutcome>) -> T,
+    mut project: impl FnMut(usize, &BatchInput, Vec<StrategyOutcome>) -> T,
     mut progress: impl FnMut(usize),
 ) -> Result<Vec<Result<T, StrategyFailure>>, ValuationError> {
     let snapshot = session.snapshot();
@@ -112,7 +112,7 @@ pub(crate) fn evaluate_batch<T>(
                 &currency,
                 session,
             )?;
-            results[index] = Some(Ok(project(&input, outcomes)));
+            results[index] = Some(Ok(project(index, &input, outcomes)));
             completed += 1;
             if completed.is_multiple_of(25) {
                 progress(completed);
@@ -303,7 +303,7 @@ mod tests {
                 evaluate_batch(
                     &mut session,
                     inputs,
-                    |_, _| {
+                    |_, _, _| {
                         seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         cancel.cancel();
                     },

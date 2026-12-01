@@ -498,7 +498,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                       ? "Asks"
                       : mode === "bid"
                         ? "Bids"
-                        : "History"}
+                        : "Sales"}
                     {choice.mode === mode && (
                       <span
                         className={`status market-view-status${status === "Live" ? " live" : ""}`}
@@ -550,7 +550,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                     ? `Price ${choice.min || "0"}–${choice.max || "∞"} ${choice.currency}`
                     : choice.number
                       ? "Selected gift numbers"
-                      : "Selected history period"}
+                      : "Selected sales period"}
                 </span>
                 <button
                   aria-label="Clear linked filters"
