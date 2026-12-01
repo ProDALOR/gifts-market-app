@@ -27,7 +27,7 @@ pub enum Command {
     #[serde(rename = "feed.watch")]
     WatchFeed {
         id: OperationId,
-        params: market_feed::FeedQuery,
+        params: crate::feed::FeedQuery,
     },
     #[serde(rename = "portfolio.watch")]
     WatchPortfolio {
@@ -61,7 +61,7 @@ pub enum ApiRequest {
     #[serde(rename = "feed.query")]
     Feed {
         id: OperationId,
-        params: market_feed::FeedQuery,
+        params: crate::feed::FeedQuery,
     },
     #[serde(rename = "portfolio.query")]
     PortfolioQuery {

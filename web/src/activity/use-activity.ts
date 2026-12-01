@@ -2,7 +2,6 @@ import { useLayoutEffect, useSyncExternalStore } from "react";
 import { liveSocket } from "../live-socket";
 import { usePageSlot } from "../app/navigation";
 import { ActivityController } from "./controller";
-import { normalizeActivityFilters } from "./model";
 import type { ActivityFilters } from "./model";
 const disabled = {
   events: [],
@@ -25,11 +24,11 @@ export function useActivity(filters: ActivityFilters | null) {
     controller.subscribe,
     controller.getSnapshot,
   );
-  const key = JSON.stringify(filters && normalizeActivityFilters(filters));
   useLayoutEffect(() => {
     if (filters) controller.start(filters);
-    return () => controller.stop();
-  }, [controller, key]);
+    else controller.stop();
+  }, [controller, filters]);
+  useLayoutEffect(() => () => controller.stop(), [controller]);
   return {
     ...(filters ? state : disabled),
     loadMore: controller.loadMore,

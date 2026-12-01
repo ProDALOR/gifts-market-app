@@ -5,7 +5,13 @@ import {
   activityParams,
   readActivityChoice,
 } from "../src/activity/selection.ts";
-const choice = () => ({ collection: "gift", venue: "", traits: {}, kinds: [] });
+const choice = () => ({
+  collection: "gift",
+  venue: "",
+  traits: {},
+  kinds: [],
+  interesting: false,
+});
 test("feed links round trip selected filters without redundant market mode", () => {
   const selected = {
     ...choice(),
@@ -44,7 +50,7 @@ test("scoped native IDs and resolved aliases work; unresolved aliases and oversi
   assert.throws(
     () =>
       activityFilters(
-        { ...choice(), traits: { backdrops: ["@name:Green"] } },
+        { ...choice(), traits: { models: ["model"] } },
         "",
         "GRAM",
       ),
@@ -72,22 +78,33 @@ test("scoped native IDs and resolved aliases work; unresolved aliases and oversi
   );
 });
 
-test("Deals sorts remain local to one query and legacy links open the Best deals view", () => {
-  const best = readActivityChoice(
-    new URLSearchParams("below=1&events=repriced"),
-  );
-  assert.equal(best.deals, "best");
-  assert.deepEqual(best.kinds, []);
-  const newest = { ...choice(), deals: "newest" as const };
-  const params = activityParams(newest, "GRAM");
-  assert.equal(params.has("below"), false);
-  assert.equal(readActivityChoice(params).deals, "newest");
-  const filters = activityFilters(newest, "gift", "GRAM");
-  assert.equal(filters.below_estimate, true);
-  assert.deepEqual(filters.kinds, ["listed", "repriced"]);
-  assert.deepEqual(
-    filters,
-    activityFilters({ ...newest, deals: "best" }, "gift", "GRAM"),
-  );
-  assert.ok(readActivityChoice(new URLSearchParams("deals=wrong")).error);
+test("shared backdrops and symbols round trip across all collections", () => {
+  const selected = {
+    ...choice(),
+    collection: "",
+    traits: { backdrops: ["@name:Black"], patterns: ["@name:Crown"] },
+  };
+  const restored = readActivityChoice(activityParams(selected, "GRAM"));
+  const filters = activityFilters(restored, restored.collection, "GRAM");
+  assert.deepEqual(filters.collections, []);
+  assert.deepEqual(filters.backdrops, ["@name:Black"]);
+  assert.deepEqual(filters.patterns, ["@name:Crown"]);
+});
+
+test("the default Feed shows interesting activity and scoped selections round trip", () => {
+  const initial = readActivityChoice(new URLSearchParams());
+  assert.equal(initial.interesting, true);
+  assert.deepEqual(initial.kinds, []);
+  const all = readActivityChoice(new URLSearchParams("activity=all"));
+  assert.equal(all.interesting, false);
+  const selection = {
+    ...choice(),
+    interesting: true,
+    kinds: ["sold" as const],
+  };
+  const restored = readActivityChoice(activityParams(selection, "GRAM"));
+  const filters = activityFilters(restored, "gift", "GRAM");
+  assert.equal(filters.interesting_only, true);
+  assert.deepEqual(filters.kinds, ["sold"]);
+  assert.ok(readActivityChoice(new URLSearchParams("activity=wrong")).error);
 });

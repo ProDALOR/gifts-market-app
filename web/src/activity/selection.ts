@@ -2,18 +2,18 @@ import type { TraitFilters } from "../market.ts";
 import { selectionFromParams, selectionParams } from "../market-selection.ts";
 import {
   activityKinds,
-  activityTabs,
-  activityTab,
   emptyFilters,
   normalizeActivityFilters,
 } from "./model.ts";
-import type { ActivityFilters, ActivityKind, DealSort } from "./model.ts";
+import type { ActivityFilters, ActivityKind } from "./model.ts";
+export const ACTIVITY_TRAIT_LIMIT = 32;
+export const ACTIVITY_TRAIT_LIMIT_MESSAGE = `Choose up to ${ACTIVITY_TRAIT_LIMIT} values per attribute`;
 export type ActivityChoice = {
   collection: string;
   venue: string;
   traits: TraitFilters;
   kinds: ActivityKind[];
-  deals?: DealSort;
+  interesting: boolean;
   error?: string;
 };
 export function readActivityChoice(params: URLSearchParams): ActivityChoice {
@@ -22,16 +22,17 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
     venue: "",
     traits: {},
     kinds: [],
+    interesting: true,
   };
   try {
     const { filters, gift, period } = selectionFromParams(params);
     if (params.getAll("events").length > 1)
       throw Error("Repeated event filter");
-    if (params.getAll("deals").length > 1) throw Error("Repeated deal sort");
-    const sort = params.get("deals");
-    if (sort !== null && sort !== "best" && sort !== "newest")
-      throw Error("Unknown deal sort");
-    const deals = sort ?? (params.get("below") === "1" ? "best" : undefined);
+    if (params.getAll("activity").length > 1)
+      throw Error("Repeated activity filter");
+    const activity = params.get("activity");
+    if (activity !== null && activity !== "interesting" && activity !== "all")
+      throw Error("Unknown activity filter");
     const kinds = params.get("events")?.split(",") ?? [];
     if (kinds.some((kind) => !Object.hasOwn(activityKinds, kind)))
       throw Error("Unknown event type");
@@ -45,8 +46,9 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
         backdrops: filters.backdrops,
         patterns: filters.patterns,
       },
-      kinds: deals ? [] : ([...new Set(kinds)] as ActivityKind[]),
-      ...(deals ? { deals } : {}),
+      kinds: [...new Set(kinds)] as ActivityKind[],
+      interesting:
+        activity === "interesting" || (activity === null && !kinds.length),
     };
   } catch (error) {
     return {
@@ -69,12 +71,12 @@ export function activityParams(choice: ActivityChoice, currency: string) {
     },
   });
   params.delete("mode");
-  if (choice.deals) params.set("deals", choice.deals);
-  else if (choice.kinds.length)
+  params.set("activity", choice.interesting ? "interesting" : "all");
+  if (choice.kinds.length)
     params.set("events", [...new Set(choice.kinds)].sort().join(","));
   return params;
 }
-/** The feed accepts native IDs. Scoped catalog data resolves aliases without fetching every collection. */
+/** Shared traits may use aliases. Collection and model selections resolve to native IDs. */
 export function activityFilters(
   choice: ActivityChoice,
   collection: string,
@@ -82,28 +84,23 @@ export function activityFilters(
   traits: TraitFilters = choice.traits,
 ): ActivityFilters {
   if (choice.error) throw Error(choice.error);
-  if (!collection && Object.values(traits).some((ids) => ids?.length))
-    throw Error("Choose a collection for attribute filters");
+  if (!collection && traits.models?.length)
+    throw Error("Choose a collection for model filters");
+  if ([collection, ...(traits.models ?? [])].some((id) => id.startsWith("@")))
+    throw Error("Choose available collection attributes");
   if (
-    [collection, ...Object.values(traits).flatMap((ids) => ids || [])].some(
-      (id) => id.startsWith("@"),
+    Object.values(traits).some(
+      (ids) => new Set(ids).size > ACTIVITY_TRAIT_LIMIT,
     )
   )
-    throw Error("Choose available collection attributes");
-  if (Object.values(traits).some((ids) => new Set(ids).size > 32))
-    throw Error("Choose up to 32 values per attribute");
+    throw Error(ACTIVITY_TRAIT_LIMIT_MESSAGE);
   return normalizeActivityFilters({
     ...emptyFilters(),
     collections: collection ? [collection] : [],
     currencies: [currency],
     venues: choice.venue ? [choice.venue] : [],
-    kinds: choice.deals
-      ? ["listed", "repriced"]
-      : choice.kinds.length
-        ? choice.kinds
-        : activityTabs.Latest,
-    significant_only: !choice.deals && activityTab(choice.kinds) === "Latest",
-    below_estimate: Boolean(choice.deals),
+    kinds: choice.kinds,
+    interesting_only: choice.interesting,
     models: traits.models || [],
     backdrops: traits.backdrops || [],
     patterns: traits.patterns || [],

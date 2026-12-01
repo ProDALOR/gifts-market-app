@@ -25,7 +25,7 @@ import { useOrderFeed } from "./use-order-feed";
 import { CollectionRail } from "./collections/collection-picker";
 import { TraitPickers } from "./collections/trait-pickers";
 import { TraitPreview } from "./previews/trait-preview";
-import { VenueIcon } from "./ui/icons";
+import { VenuePicker } from "./ui/market-controls";
 import { SlugDetails } from "./orderbook/slug-details";
 import { normalizeSlug } from "./valuation/slug";
 import type { ValuationSubject } from "./order-target";
@@ -461,7 +461,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
             />
             <div className="market-controls">
               <div
-                className="segments market-views"
+                className="segments market-views view-tabs"
                 role="group"
                 aria-label="Market view"
               >
@@ -514,7 +514,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                 {status}
               </span>
               {choice.mode === "bid" && (
-                <div className="bid-matching" id="bid-matching">
+                <div className="bid-matching view-subtabs" id="bid-matching">
                   <div
                     className="segments"
                     role="group"
@@ -571,24 +571,12 @@ export function MarketPage({ context }: { context: TelegramContext }) {
             )}
             <ShareStatus sharing={sharing} />
             <div className="market-toolbar">
-              <div className="venues" role="group" aria-label="Markets">
-                {["", ...venueIds].map((id) => {
-                  const name = id ? names.get(id) || id : "All venues";
-                  return (
-                    <button
-                      className="venue"
-                      data-venue={name}
-                      key={id}
-                      title={name}
-                      aria-label={name}
-                      aria-pressed={choice.venue === id}
-                      onClick={() => set({ ...choice, venue: id })}
-                    >
-                      <VenueIcon name={name} />
-                    </button>
-                  );
-                })}
-              </div>
+              <VenuePicker
+                venues={venueIds}
+                names={names}
+                selected={choice.venue}
+                select={(id) => set({ ...choice, venue: id })}
+              />
               <div
                 className="sort-control"
                 role="group"

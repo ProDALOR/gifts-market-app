@@ -15,6 +15,48 @@ import {
 import { SearchIcon } from "../ui/icons";
 import type { Collection } from "../orderbook";
 import { CollectionFloor } from "../valuation/floors";
+
+export function AllCollectionsButton({
+  label,
+  active,
+  select,
+  count,
+}: {
+  label: string;
+  active: boolean;
+  select: () => void;
+  count?: string;
+}) {
+  const countLabel =
+    count === undefined ? undefined : `${count} gifts in this portfolio`;
+  return (
+    <button
+      type="button"
+      className="collection-all"
+      aria-label={label}
+      aria-description={countLabel}
+      aria-pressed={active}
+      title="Show all collections"
+      onClick={select}
+    >
+      <GiftPlaceholder active={false} loading={false} />
+      <span className="collection-all-label">{label}</span>
+      {count !== undefined && (
+        <span
+          className="collection-all-count"
+          aria-hidden="true"
+          title={countLabel}
+        >
+          {count}
+        </span>
+      )}
+      <span className="collection-all-check" aria-hidden="true">
+        ✓
+      </span>
+    </button>
+  );
+}
+
 export const CollectionRail = memo(function CollectionRail({
   collections,
   selected,

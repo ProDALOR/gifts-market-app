@@ -1,4 +1,83 @@
 use super::*;
+
+fn shared_trait_page() -> w::Page {
+    let mut page = page("4");
+    let order = page
+        .entities
+        .iter()
+        .find_map(|entity| match &entity.entity {
+            Some(w::entity::Entity::Order(order)) => Some(order.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for (id, backdrop, symbol) in [
+        (456, "Black", "Crown"),
+        (789, "Black", "Crown"),
+        (999, "Blue", "Crown"),
+    ] {
+        let mut item = w::ItemType {
+            id: format!("tg.gift.{id}"),
+            name: format!("Gift {id}"),
+            quantity_step: "1".into(),
+            aliases: vec![w::ExternalId {
+                namespace: "tg".into(),
+                id: id.to_string(),
+            }],
+            ..Default::default()
+        };
+        let mut order = order.clone();
+        order.id = format!("order-{id}");
+        order.item_id = Some(id.to_string());
+        order
+            .book
+            .as_mut()
+            .unwrap()
+            .item_type_id
+            .clone_from(&item.id);
+        for (attribute, name) in [("tg.backdrop", backdrop), ("tg.pattern", symbol)] {
+            let option_id = format!("{attribute}.{id}");
+            page.entities.push(w::Entity {
+                entity: Some(w::entity::Entity::AttributeOption(w::AttributeOption {
+                    id: option_id.clone(),
+                    name: name.into(),
+                    attribute_id: attribute.into(),
+                    aliases: vec![w::ExternalId {
+                        namespace: "name".into(),
+                        id: name.into(),
+                    }],
+                    ..Default::default()
+                })),
+            });
+            item.attributes.insert(
+                attribute.into(),
+                w::AttributeRule {
+                    allowed_values: Some(w::AllowedAttributeValues {
+                        ids: vec![option_id.clone()],
+                    }),
+                    ..Default::default()
+                },
+            );
+            order.attributes.insert(
+                attribute.into(),
+                w::AttributePredicate {
+                    predicate: Some(w::attribute_predicate::Predicate::Eq(w::AttributeValue {
+                        value: Some(w::attribute_value::Value::OptionId(option_id)),
+                    })),
+                },
+            );
+        }
+        page.entities.extend([
+            w::Entity {
+                entity: Some(w::entity::Entity::ItemType(item)),
+            },
+            w::Entity {
+                entity: Some(w::entity::Entity::Order(order)),
+            },
+        ]);
+    }
+    page
+}
+
 #[actix_web::test]
 async fn activity_rest_and_ws_share_queries_resume_and_reset_without_bootstrap_events() {
     let (state, runtime, peer, stop) = setup().await;
@@ -80,6 +159,37 @@ async fn activity_rest_and_ws_share_queries_resume_and_reset_without_bootstrap_e
     )
     .await;
     assert_eq!(response.status(), 400);
+
+    peer.page.send_replace(shared_trait_page());
+    bid_filters::frame(&mut socket, "resumed", "feed.events").await;
+    let filters = serde_json::json!({
+        "include_valuation": false,
+        "filters": {"backdrops": ["@name:Black"], "patterns": ["@name:Crown"]}
+    });
+    let shared: serde_json::Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/feed/query")
+            .set_json(&filters)
+            .to_request(),
+    )
+    .await;
+    let mut collections: Vec<_> = shared["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["order"]["book"]["collection_id"].as_str().unwrap())
+        .collect();
+    collections.sort_unstable();
+    assert_eq!(collections, ["tg.gift.456", "tg.gift.789"]);
+    bid_filters::send(
+        &mut socket,
+        serde_json::json!({"type":"feed.watch","id":"shared","params":filters}),
+    )
+    .await;
+    let watched = bid_filters::frame(&mut socket, "shared", "feed.snapshot").await;
+    assert_eq!(watched["data"], shared);
+
     socket.close(None).await.unwrap();
     api_stop.cancel();
     job.await.unwrap().unwrap();

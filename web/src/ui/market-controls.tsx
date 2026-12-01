@@ -1,7 +1,42 @@
 import { Fragment, useEffect, useRef } from "react";
 import { amount, compactAmount, listingAmount, roundedAmount } from "../amount";
-import { CurrencySymbol } from "./icons";
+import { CurrencySymbol, VenueIcon } from "./icons";
 import { usePreviewEnvironment } from "../previews/preview-environment";
+
+export function VenuePicker({
+  venues,
+  names,
+  selected,
+  select,
+}: {
+  venues: readonly string[];
+  names: ReadonlyMap<string, string>;
+  selected: string;
+  select: (id: string) => void;
+}) {
+  return (
+    <div className="venues" role="group" aria-label="Markets">
+      {["", ...venues].map((id) => {
+        const name = id ? names.get(id) || id : "All venues";
+        return (
+          <button
+            type="button"
+            className="venue"
+            data-venue={name}
+            key={id}
+            title={name}
+            aria-label={name}
+            aria-pressed={selected === id}
+            onClick={() => select(id)}
+          >
+            <VenueIcon name={name} />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Quote({
   price,
   currency,

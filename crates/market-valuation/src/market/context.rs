@@ -441,7 +441,11 @@ impl<'a> ValuationSession<'a> {
                 "Strategy does not support this target",
             ));
         }
-        let policy = entry.metadata().snapshot;
+        let policy = if self.snapshot.fixed_reference() {
+            <crate::GiftFloor as crate::Strategy>::SNAPSHOT
+        } else {
+            entry.metadata().snapshot
+        };
         let index = self.frame(policy);
         let frame = &mut self.frames[index];
         let selected = frame.snapshot.as_ref().map_err(Clone::clone)?;

@@ -9,8 +9,8 @@ import {
   discount,
   activityTime,
   activityRows,
-  dealRows,
-  dealRowKey,
+  interestingRows,
+  activitySnapshotKey,
   activityLabel,
   normalizeActivityFilters,
 } from "../src/activity/model.ts";
@@ -234,11 +234,11 @@ test("cached navigation resumes from its last checkpoint, with bounded memory", 
   );
   s.controller.stop();
 });
-test("discount uses only immutable event marks, preserves missing values and ignores bids", () => {
+test("discount uses only immutable event marks, preserves missing values and handles bid direction", () => {
   assert.equal(discount(event(1))?.text, "−20%");
   const bid = event(1);
   bid.order.kind = "bid";
-  assert.equal(discount(bid), undefined);
+  assert.equal(discount(bid)?.compact, undefined);
   assert.equal(discount({ ...event(1), valuation: undefined }), undefined);
   assert.equal(
     discount({
@@ -452,7 +452,7 @@ test("viewing older rows queues arrivals across paging and reconnect", async () 
   assert.equal(state().pendingCount, 0);
 });
 
-function dealEvent(n: number, giftNumber = n): ActivityEvent {
+function giftEvent(n: number, giftNumber = n): ActivityEvent {
   const row = event(n);
   assert.ok(row.order.target.kind === "gift");
   row.order.target = {
@@ -463,18 +463,21 @@ function dealEvent(n: number, giftNumber = n): ActivityEvent {
   return row;
 }
 
-test("deal snapshots replace quotes for visible gifts and queue newly eligible gifts", () => {
+test("interesting snapshots replace quotes for visible gifts and queue newly eligible gifts", () => {
   const s = setup();
-  s.controller.start({ ...emptyFilters(), below_estimate: true });
-  const first = dealEvent(1);
-  const second = dealEvent(2);
-  const secondNewQuote = dealEvent(3, 2);
+  s.controller.start({ ...emptyFilters(), interesting_only: true });
+  const first = giftEvent(1);
+  const second = giftEvent(2);
+  const secondNewQuote = giftEvent(3, 2);
   secondNewQuote.order.book = {
     ...secondNewQuote.order.book,
     venue_id: "another",
   };
-  const newGift = dealEvent(4);
-  assert.equal(dealRowKey(second), dealRowKey(secondNewQuote));
+  const newGift = giftEvent(4);
+  assert.equal(
+    activitySnapshotKey(second),
+    activitySnapshotKey(secondNewQuote),
+  );
   s.send("feed.snapshot", { ...page([], 2), events: [first, second] });
   s.controller.setPaused(true);
   s.send("feed.events", { ...page([], 4), events: [secondNewQuote, newGift] });
@@ -486,7 +489,7 @@ test("deal snapshots replace quotes for visible gifts and queue newly eligible g
   assert.equal(state().pendingCount, 1);
   s.reconnect();
   assert.equal(s.remembered, null);
-  const newSibling = dealEvent(5);
+  const newSibling = giftEvent(5);
   s.send("feed.snapshot", { ...page([], 5), events: [newGift, newSibling] });
   assert.deepEqual(state().events, []);
   assert.equal(state().pendingCount, 2);
@@ -498,33 +501,40 @@ test("deal snapshots replace quotes for visible gifts and queue newly eligible g
   assert.equal(state().hasMore, false);
 });
 
-test("best deals balance discount and age while newest ranks by observation time", () => {
-  const now = Date.parse("2026-12-01T12:00:00Z");
-  const make = (id: number, discount: string, age: number): ActivityEvent => {
-    const row = dealEvent(id);
-    row.observed_at = new Date(now - age * 60_000).toISOString();
-    row.valuation = {
-      status: "value",
-      estimate: "10",
-      discount_percent: discount,
-      observed_at: row.observed_at,
-    };
-    return row;
+test("interesting rows use execution time for sales and label premiums by their reference", () => {
+  const sale = giftEvent(1);
+  sale.kind = "sold";
+  sale.order.kind = "executed";
+  sale.order.executed_at = "2026-12-01T11:00:00Z";
+  sale.observed_at = "2026-12-01T12:01:00Z";
+  sale.valuation = {
+    status: "value",
+    estimate: "10",
+    discount_percent: "-5",
+    observed_at: "2026-12-01T10:59:00Z",
   };
-  const deals = [make(1, "30", 25), make(2, "25", 20), make(3, "20", 2)];
+  const ask = giftEvent(2);
+  ask.observed_at = "2026-12-01T12:00:00Z";
   assert.deepEqual(
-    dealRows(deals, "best", now).map((row) => row.event.id),
-    [1, 3, 2].map(cursor),
+    interestingRows([sale, ask]).map((row) => row.event.id),
+    [2, 1].map(cursor),
   );
-  assert.deepEqual(
-    dealRows(deals, "newest", now).map((row) => row.event.id),
-    [3, 2, 1].map(cursor),
-  );
-  const similarlyDiscounted = [make(1, "20", 25), make(3, "20", 2)];
-  assert.equal(
-    dealRows(similarlyDiscounted, "best", now)[0].event.id,
-    cursor(3),
-  );
+  assert.equal(discount(sale)?.compact, "5% above estimate");
+  const bid = {
+    ...sale,
+    kind: "bid_placed" as const,
+    order: {
+      ...sale.order,
+      kind: "bid" as const,
+      target: {
+        kind: "criteria" as const,
+        models: [],
+        backdrops: [],
+        patterns: [],
+      },
+    },
+  };
+  assert.equal(discount(bid)?.compact, "5% above ask floor");
 });
 
 test("burst headers only combine adjacent events in the same scope and direction", () => {

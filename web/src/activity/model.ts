@@ -1,10 +1,9 @@
 import type { components } from "../gen/api.ts";
 export type ActivityEvent = components["schemas"]["ActivityResponse"];
 export type ActivityKind = ActivityEvent["kind"];
-export type ActivityFilters = components["schemas"]["FeedFilters"];
 export type ActivityPage = components["schemas"]["FeedResponse"];
 export type ActivityQuery = components["schemas"]["FeedQuery"];
-export type DealSort = "best" | "newest";
+export type ActivityFilters = NonNullable<ActivityQuery["filters"]>;
 export const activityKinds: Record<ActivityKind, string> = {
   listed: "Listed",
   repriced: "Repriced",
@@ -17,7 +16,7 @@ export const activityKinds: Record<ActivityKind, string> = {
 };
 export const emptyFilters = (): ActivityFilters => ({
   significant_only: false,
-  below_estimate: false,
+  interesting_only: false,
   collections: [],
   venues: [],
   currencies: [],
@@ -35,23 +34,26 @@ export function activityQuery(filters: ActivityFilters): ActivityQuery {
     include_valuation: true,
   };
 }
-/** Positive means below the event-time estimate; bids are offers, not discounts. */
+/** Positive means the event price was below its reference. */
 export function discount(event: ActivityEvent) {
   const value = event.valuation;
-  if (value?.status !== "value" || event.order.kind === "bid") return undefined;
+  if (value?.status !== "value") return undefined;
   const percent = Number(value.discount_percent);
   if (!Number.isFinite(percent)) return undefined;
   const magnitude = Math.abs(percent).toLocaleString(undefined, {
     maximumFractionDigits: 1,
   });
+  const reference = activityPriceReference(event);
+  const favorable = event.order.kind === "ask" ? percent > 0 : percent < 0;
+  const comparison = percent > 0 ? "below" : "above";
   return {
+    favorable,
     text: percent === 0 ? "0%" : `${percent > 0 ? "−" : "+"}${magnitude}%`,
-    below: percent > 0,
-    compact: percent > 0 ? `${magnitude}% below estimate` : undefined,
+    compact: favorable ? `${magnitude}% ${comparison} ${reference}` : undefined,
     description:
       percent === 0
-        ? "At the estimate at this event"
-        : `${magnitude}% ${percent > 0 ? "below" : "above"} the estimate at this event`,
+        ? `At the ${reference} at this event`
+        : `${magnitude}% ${comparison} the ${reference} at this event`,
   };
 }
 
@@ -59,10 +61,12 @@ export function discount(event: ActivityEvent) {
 export function normalizeActivityFilters(
   filters: ActivityFilters,
 ): ActivityFilters {
-  const sorted = <T extends string>(values: T[]) => [...new Set(values)].sort();
+  const sorted = <T extends string>(values: T[] = []) =>
+    [...new Set(values)].sort();
+  const kinds = sorted(filters.kinds);
   return {
     significant_only: filters.significant_only === true,
-    below_estimate: filters.below_estimate === true,
+    interesting_only: filters.interesting_only === true,
     collections: sorted(filters.collections),
     currencies: sorted(filters.currencies),
     venues: sorted(filters.venues),
@@ -70,10 +74,10 @@ export function normalizeActivityFilters(
     backdrops: sorted(filters.backdrops),
     patterns: sorted(filters.patterns),
     kinds: Object.keys(activityKinds).every((kind) =>
-      filters.kinds.includes(kind as ActivityKind),
+      kinds.includes(kind as ActivityKind),
     )
       ? []
-      : sorted(filters.kinds),
+      : kinds,
   };
 }
 /** Late sales backfills retain their execution time rather than appearing newly sold. */
@@ -83,27 +87,31 @@ export function activityTime(event: ActivityEvent) {
     : event.observed_at;
 }
 
+export function activityPriceReference(event: ActivityEvent) {
+  return event.order.kind === "bid" && event.order.target.kind === "criteria"
+    ? "ask floor"
+    : "estimate";
+}
+
 export const activityTabs = {
-  Latest: ["listed", "repriced", "sold", "bid_placed", "bid_changed"],
+  All: [],
   Listings: ["listed", "repriced", "removed", "updated"],
-  Sales: ["sold"],
   Bids: ["bid_placed", "bid_changed", "bid_removed"],
+  Sales: ["sold"],
 } satisfies Record<string, ActivityKind[]>;
+export type ActivityTab = keyof typeof activityTabs;
 
 export function activityTab(
   kinds: readonly ActivityKind[],
-): keyof typeof activityTabs | "Custom" {
-  if (kinds.length === 0) return "Latest";
-  const tabs = Object.entries(activityTabs) as [
-    keyof typeof activityTabs,
-    ActivityKind[],
-  ][];
+): ActivityTab | "Custom" {
   return (
-    tabs.find(
-      ([, values]) =>
+    (Object.keys(activityTabs) as ActivityTab[]).find((tab) => {
+      const values: readonly ActivityKind[] = activityTabs[tab];
+      return (
         values.length === kinds.length &&
-        values.every((value) => kinds.includes(value)),
-    )?.[0] || "Custom"
+        values.every((value) => kinds.includes(value))
+      );
+    }) ?? "Custom"
   );
 }
 
@@ -134,37 +142,24 @@ export type ActivityRow =
   | { key: string; event: ActivityEvent; nested?: boolean }
   | { key: string; event: ActivityEvent; count: number; expanded: boolean };
 
-/** Keep a gift's place when a different eligible marketplace supplies its best ask. */
-export function dealRowKey(event: ActivityEvent) {
-  const { target, book } = event.order;
-  return target.kind === "gift"
-    ? "deal:" +
-        JSON.stringify([book.collection_id, book.currency_id, target.id])
-    : event.id;
+/** Keep the same row when an active quote is updated or a cheaper marketplace wins. */
+export function activitySnapshotKey(event: ActivityEvent) {
+  const { target, book, kind, id } = event.order;
+  if (kind === "ask" && target.kind === "gift")
+    return JSON.stringify([
+      kind,
+      book.collection_id,
+      book.currency_id,
+      target.id,
+    ]);
+  if (kind === "bid") return JSON.stringify([kind, book.venue_id, id]);
+  return event.id;
 }
 
-export function dealRows(
-  events: readonly ActivityEvent[],
-  sort: DealSort,
-  now: number,
-): ActivityRow[] {
-  const ranked = events.map((event) => {
-    const observed = Date.parse(event.observed_at);
-    const seen = Number.isFinite(observed) ? observed : 0;
-    const minutes = Math.max(0, now - seen) / 60_000;
-    const percent =
-      event.valuation?.status === "value"
-        ? Number(event.valuation.discount_percent)
-        : 0;
-    const score = Number.isFinite(percent)
-      ? percent * (0.5 + 0.5 * 2 ** (-minutes / 15))
-      : 0;
-    return { event, seen, score };
-  });
-  ranked.sort(
-    (a, b) => (sort === "best" ? b.score - a.score : 0) || b.seen - a.seen,
-  );
-  return ranked.map(({ event }) => ({ key: dealRowKey(event), event }));
+export function interestingRows(events: ActivityEvent[]): ActivityRow[] {
+  return [...events]
+    .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)))
+    .map((event) => ({ key: activitySnapshotKey(event), event }));
 }
 
 function canGroup(event: ActivityEvent) {

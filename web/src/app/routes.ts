@@ -71,6 +71,7 @@ export function initialLocation(
       "filters",
       "venue",
       "events",
+      "activity",
     ]);
     for (const key of [...params.keys()])
       if (!allowed.has(key)) params.delete(key);

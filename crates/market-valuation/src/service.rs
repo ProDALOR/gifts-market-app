@@ -42,20 +42,23 @@ impl ValuationHandle {
         Ok(self.batch_observed(query, None).await?.0)
     }
     /// Internal event enrichment: the delayed cutoff is relative to event observation, not queue time.
-    /// Only gift_floor is accepted, so all returned estimates use the same delayed reference.
-    pub async fn gift_batch_at(
+    /// Gift estimates and selection ask floors share the same fixed delayed reference.
+    pub async fn event_batch_at(
         &self,
         query: ValuationBatchQuery,
         identity: market_replica::SnapshotIdentity,
         at: tokio::time::Instant,
     ) -> Result<(Arc<ValuationBatchReport>, jiff::Timestamp), ValuationError> {
         if query.queries.iter().any(|query| {
-            !matches!(query.target, ValuationTarget::GiftAttributes(_))
-                || query.strategies.len() != 1
-                || query.strategies[0].as_str() != GiftFloor::ID
+            let strategy = match query.target {
+                ValuationTarget::GiftAttributes(_) => GiftFloor::ID,
+                ValuationTarget::Selection { .. } => AskFloor::ID,
+                _ => return true,
+            };
+            !matches!(query.strategies.as_slice(), [id] if id.as_str() == strategy)
         }) {
             return Err(ValuationError::invalid(
-                "Event estimates require gift attributes and gift_floor",
+                "Event estimates require gift_floor for a gift or ask_floor for a selection",
             ));
         }
         let (report, observed_at) = self.batch_observed(query, Some((identity, at))).await?;

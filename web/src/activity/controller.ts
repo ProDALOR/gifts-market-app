@@ -2,7 +2,7 @@ import type { LiveSocket, LiveFrame } from "../live-socket.ts";
 import { ApiFailure } from "../api-error.ts";
 import {
   activityQuery,
-  dealRowKey,
+  activitySnapshotKey,
   normalizeActivityFilters,
 } from "./model.ts";
 import type { ActivityEvent, ActivityFilters, ActivityQuery } from "./model.ts";
@@ -54,7 +54,7 @@ export class ActivityController {
   private generation = 0;
   private active = false;
   private pending: ActivityEvent[] = [];
-  private deals: ActivityEvent[] = [];
+  private snapshot: ActivityEvent[] = [];
   private replacing = false;
   private paused = false;
   private readonly id = "activity.watch";
@@ -86,18 +86,20 @@ export class ActivityController {
     const key = JSON.stringify(filters);
     if (this.active && key === this.key) return;
     this.stop();
-    if (key !== this.key) {
+    const changed = key !== this.key;
+    if (changed) {
       this.key = key;
       this.cursor = null;
       this.pending = [];
-      this.deals = [];
-      this.state = initial();
+      this.snapshot = [];
     }
     this.query = activityQuery(filters);
-    this.replacing = filters.below_estimate === true;
+    this.replacing = filters.interesting_only === true;
     this.active = true;
     const generation = this.generation;
-    this.publish({ status: "Connecting", ready: false, error: "" });
+    this.publish(
+      changed ? initial() : { status: "Connecting", ready: false, error: "" },
+    );
     this.release = this.socket.subscribe(
       {
         type: "feed.watch",
@@ -111,7 +113,7 @@ export class ActivityController {
           command.type !== "feed.watch"
         )
           return;
-        this.receive(frame, command.params.after);
+        this.receive(frame, command.params.after ?? null);
       },
       (status) => {
         if (this.active && generation === this.generation) {
@@ -138,7 +140,7 @@ export class ActivityController {
     this.cancelPage();
     this.cursor = null;
     this.pending = [];
-    this.deals = [];
+    this.snapshot = [];
     this.socket.remember({
       type: "feed.watch",
       id: this.id,
@@ -189,18 +191,18 @@ export class ActivityController {
     let events = this.state.events;
     let pendingOverflow = this.state.pendingOverflow;
     if (this.replacing) {
-      this.deals = [...frame.data.events].reverse();
+      this.snapshot = [...frame.data.events].reverse();
       if (baseline || (!this.paused && !this.pending.length)) {
-        events = this.deals;
+        events = this.snapshot;
         this.pending = [];
       } else {
         const current = new Map(
-          this.deals.map((event) => [dealRowKey(event), event]),
+          this.snapshot.map((event) => [activitySnapshotKey(event), event]),
         );
         // New quotes for visible gifts replace their rows in place. Only newly
         // eligible gifts wait behind the updates button.
         events = events.flatMap((event) => {
-          const key = dealRowKey(event);
+          const key = activitySnapshotKey(event);
           const replacement = current.get(key);
           current.delete(key);
           return replacement ? [replacement] : [];
@@ -312,7 +314,7 @@ export class ActivityController {
       return;
     }
     const events = this.replacing
-      ? this.deals
+      ? this.snapshot
       : this.merge(this.state.events, [...this.pending].reverse(), true);
     if (events.length >= MAX_ACTIVITY_EVENTS) this.cancelPage();
     this.pending = [];

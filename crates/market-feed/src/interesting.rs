@@ -1,4 +1,4 @@
-//! Periodic snapshots of eligible asks. The activity stream remains append-only for normal watches.
+//! Shared replacement snapshots for active quotes and qualifying sales.
 use crate::{Activity, FeedError, FeedFilters, FeedHandle, FeedPage, FeedQuery, FeedValuation};
 use market_gifts::{GiftOrderKind, GiftTarget};
 use market_hub_protocol::wire as w;
@@ -16,10 +16,10 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 type WatchKey = (u16, FeedFilters);
 
 #[derive(Default)]
-pub(crate) struct DealWatches(Mutex<HashMap<WatchKey, Weak<DealRefresh>>>);
+pub(crate) struct InterestingWatches(Mutex<HashMap<WatchKey, Weak<InterestingRefresh>>>);
 
-impl DealWatches {
-    pub(crate) fn join(&self, query: &FeedQuery) -> Result<Arc<DealRefresh>, FeedError> {
+impl InterestingWatches {
+    pub(crate) fn join(&self, query: &FeedQuery) -> Result<Arc<InterestingRefresh>, FeedError> {
         fn canonical<T: Ord>(values: &mut Vec<T>) {
             values.sort_unstable();
             values.dedup();
@@ -39,16 +39,16 @@ impl DealWatches {
             return Ok(refresh);
         }
         watches.retain(|_, weak| weak.strong_count() > 0);
-        let refresh = Arc::new(DealRefresh::default());
+        let refresh = Arc::new(InterestingRefresh::default());
         watches.insert(key, Arc::downgrade(&refresh));
         Ok(refresh)
     }
 }
 
 #[derive(Default)]
-pub(crate) struct DealRefresh(tokio::sync::Mutex<Option<(Arc<FeedPage>, Instant)>>);
+pub(crate) struct InterestingRefresh(tokio::sync::Mutex<Option<(Arc<FeedPage>, Instant)>>);
 
-impl DealRefresh {
+impl InterestingRefresh {
     /// The caller owns the work while it holds the lock. Aborting it releases
     /// the lock without replacing the previous snapshot or advancing its deadline.
     pub(crate) async fn read(
@@ -79,11 +79,18 @@ impl DealRefresh {
     }
 }
 
-pub(crate) fn below_estimate(event: &Activity) -> bool {
-    matches!(
-        event.valuation.get(),
-        Some(FeedValuation::Value { discount_percent, .. }) if Decimal::from_str_exact(discount_percent).is_ok_and(|discount| discount > Decimal::ZERO)
-    )
+pub(crate) fn qualifies(event: &Activity) -> bool {
+    const MIN_DIFFERENCE: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
+    let Some(FeedValuation::Value { estimate, .. }) = event.valuation.get() else {
+        return false;
+    };
+    let estimate = estimate.decimal();
+    let price = event.order.price.decimal();
+    let difference = match event.order.kind {
+        GiftOrderKind::Ask => estimate - price,
+        GiftOrderKind::Bid | GiftOrderKind::Executed => price - estimate,
+    };
+    estimate > Decimal::ZERO && difference >= estimate * MIN_DIFFERENCE
 }
 
 /// Choose the cheapest eligible quote per collectible and currency. Keep
@@ -92,9 +99,12 @@ pub(crate) fn retain_cheapest(candidates: &mut Vec<Arc<Activity>>) {
     if candidates.len() < 2 {
         return;
     }
-    let mut winners = HashMap::with_capacity(candidates.len());
+    let mut winners = HashMap::new();
     for (index, event) in candidates.iter().enumerate() {
         let order = &event.order;
+        if order.kind != GiftOrderKind::Ask {
+            continue;
+        }
         let GiftTarget::Gift { gift } = &order.target else {
             continue;
         };
@@ -105,12 +115,15 @@ pub(crate) fn retain_cheapest(candidates: &mut Vec<Arc<Activity>>) {
             *winner = (price, index);
         }
     }
-    let mut keep = vec![false; candidates.len()];
+    let mut keep: Vec<_> = candidates
+        .iter()
+        .map(|event| event.order.kind != GiftOrderKind::Ask)
+        .collect();
     for (_, index) in winners.into_values() {
         keep[index] = true;
     }
     let mut keep = keep.into_iter();
-    candidates.retain(|_| keep.next().unwrap_or(false));
+    candidates.retain(|_| keep.next().expect("one decision per candidate"));
 }
 
 /// Compare with one live publication. Price, gift and venue must still describe the advertised quote.
@@ -118,33 +131,40 @@ pub(crate) fn retain_active(
     reader: &ReplicaReader,
     candidates: &mut Vec<Arc<Activity>>,
 ) -> Result<(), FeedError> {
-    if candidates.is_empty() {
+    if candidates
+        .iter()
+        .all(|event| event.order.kind == GiftOrderKind::Executed)
+    {
         return Ok(());
     }
+    let quotes = candidates
+        .iter()
+        .filter(|event| event.order.kind != GiftOrderKind::Executed);
     let current = reader
         .active_orders(
-            candidates
-                .iter()
-                .map(|event| (event.order.book.venue_id.as_str(), event.order.id.as_str())),
+            quotes.map(|event| (event.order.book.venue_id.as_str(), event.order.id.as_str())),
         )
         .map_err(|_| FeedError::Capacity)?;
     let now_ms = jiff::Timestamp::now().as_millisecond();
     let mut current = current.into_iter();
     candidates.retain(|event| {
+        if event.order.kind == GiftOrderKind::Executed {
+            return true;
+        }
         let active = current.next().flatten();
         let Some(w::entity::Entity::Order(raw)) =
             active.as_ref().and_then(|entity| entity.entity.as_ref())
         else {
             return false;
         };
-        raw.mode == w::OrderMode::Ask as i32
-            && raw.expires_at_ms.is_none_or(|expiry| expiry > now_ms)
+        raw.expires_at_ms.is_none_or(|expiry| expiry > now_ms)
             && Decimal::from_str_exact(&raw.price).ok() == Some(event.order.price.decimal())
             && market_gifts_hub::is_exhausted(raw).ok() == Some(false)
             && market_gifts_hub::order_ref(raw).is_ok_and(|order| {
-                order.kind == GiftOrderKind::Ask
+                order.kind == event.order.kind
                     && order.book == event.order.book
                     && order.target == event.order.target
+                    && order.quantity == event.order.quantity
             })
     });
     Ok(())

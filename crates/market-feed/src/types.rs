@@ -61,41 +61,59 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(bound(deserialize = "B: Deserialize<'de>, P: Deserialize<'de>"))]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
-pub struct FeedFilters {
+pub struct FeedFilters<B = BackdropId, P = PatternId> {
     /// Hide routine condition changes and removals from the general timeline.
-    #[serde(skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "schema", schema(required = false))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "schema", schema(required = false, default = false))]
     pub significant_only: bool,
-    /// Cheapest active, positively discounted ask per gift and currency among up to
-    /// limit recent candidate quotes.
-    #[serde(skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "schema", schema(required = false))]
-    pub below_estimate: bool,
+    /// Active asks at least 5% below their estimate and active bids or sales
+    /// at least 5% above their event-time reference. Returns a replacement snapshot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "schema", schema(required = false, default = false))]
+    pub interesting_only: bool,
 
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub collections: Vec<CollectionId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub venues: Vec<VenueId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub currencies: Vec<CurrencyId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub kinds: Vec<ActivityKind>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
     pub models: Vec<ModelId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
-    pub backdrops: Vec<BackdropId>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Backdrop IDs or catalog aliases.
+    pub backdrops: Vec<B>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schema(required = false, max_items = 32))]
-    pub patterns: Vec<PatternId>,
+    /// Symbol IDs or catalog aliases.
+    pub patterns: Vec<P>,
+}
+impl<B, P> Default for FeedFilters<B, P> {
+    fn default() -> Self {
+        Self {
+            significant_only: false,
+            interesting_only: false,
+            collections: vec![],
+            venues: vec![],
+            currencies: vec![],
+            kinds: vec![],
+            models: vec![],
+            backdrops: vec![],
+            patterns: vec![],
+        }
+    }
 }
 impl FeedFilters {
     pub(crate) fn matches(&self, event: &Activity) -> bool {
@@ -144,49 +162,62 @@ impl FeedFilters {
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
+#[serde(bound(deserialize = "B: Deserialize<'de>, P: Deserialize<'de>"))]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
-pub struct FeedQuery {
+pub struct FeedQuery<B = BackdropId, P = PatternId> {
+    #[serde(default)]
     #[cfg_attr(feature = "schema", schema(required = false))]
-    pub filters: FeedFilters,
+    pub filters: FeedFilters<B, P>,
     /// Resume forward from a previously consumed cursor. Cannot be combined with before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<FeedCursor>,
     /// Read older activity; use the first returned event ID as the next exclusive bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<FeedCursor>,
+    #[serde(default = "feed_limit")]
     #[cfg_attr(
         feature = "schema",
         schema(required = false, minimum = 1, maximum = 100, default = 100)
     )]
     pub limit: u16,
     /// Enrich returned concrete gifts only, using cached event-time delayed estimates.
+    #[serde(default = "include_valuation")]
     #[cfg_attr(feature = "schema", schema(required = false, default = true))]
     pub include_valuation: bool,
 }
-impl Default for FeedQuery {
+fn feed_limit() -> u16 {
+    100
+}
+fn include_valuation() -> bool {
+    true
+}
+impl<B, P> Default for FeedQuery<B, P> {
     fn default() -> Self {
         Self {
             filters: Default::default(),
             after: None,
             before: None,
-            limit: 100,
-            include_valuation: true,
+            limit: feed_limit(),
+            include_valuation: include_valuation(),
         }
     }
 }
-impl FeedQuery {
+impl<B, P> FeedQuery<B, P> {
     pub fn validate(&self) -> Result<(), crate::FeedError> {
+        self.validate_with_trait_limit(32)
+    }
+    fn validate_with_trait_limit(&self, trait_limit: usize) -> Result<(), crate::FeedError> {
         if self.limit == 0 || self.limit > 100 || (self.after.is_some() && self.before.is_some()) {
             return Err(crate::FeedError::Invalid(
                 "Use a limit of 1..=100 and at most one feed bound",
             ));
         }
-        if self.filters.below_estimate
+        if self.filters.interesting_only
             && (self.after.is_some() || self.before.is_some() || !self.include_valuation)
         {
             return Err(crate::FeedError::Invalid(
-                "Below-estimate snapshots need valuation and do not accept feed bounds",
+                "Interesting snapshots need valuation and do not accept feed bounds",
             ));
         }
         if [
@@ -195,17 +226,57 @@ impl FeedQuery {
             self.filters.currencies.len(),
             self.filters.kinds.len(),
             self.filters.models.len(),
-            self.filters.backdrops.len(),
-            self.filters.patterns.len(),
         ]
         .iter()
         .any(|n| *n > 32)
+            || self.filters.backdrops.len() > trait_limit
+            || self.filters.patterns.len() > trait_limit
         {
             return Err(crate::FeedError::Invalid(
                 "Select at most 32 values per feed filter",
             ));
         }
         Ok(())
+    }
+
+    pub fn with_resolved_traits(
+        self,
+        backdrops: Vec<BackdropId>,
+        patterns: Vec<PatternId>,
+    ) -> FeedQuery {
+        let FeedFilters {
+            significant_only,
+            interesting_only,
+            collections,
+            venues,
+            currencies,
+            kinds,
+            models,
+            ..
+        } = self.filters;
+        FeedQuery {
+            filters: FeedFilters {
+                significant_only,
+                interesting_only,
+                collections,
+                venues,
+                currencies,
+                kinds,
+                models,
+                backdrops,
+                patterns,
+            },
+            after: self.after,
+            before: self.before,
+            limit: self.limit,
+            include_valuation: self.include_valuation,
+        }
+    }
+}
+impl FeedQuery {
+    pub(crate) fn validate_resolved(&self) -> Result<(), crate::FeedError> {
+        // Catalog aliases expand to native trait IDs after public limits are checked.
+        self.validate_with_trait_limit(4096)
     }
 }
 #[derive(Debug, Clone, Serialize)]

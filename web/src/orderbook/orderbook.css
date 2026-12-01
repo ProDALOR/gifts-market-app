@@ -33,7 +33,7 @@
   flex: 1;
   min-width: 0;
 }
-.bid-matching {
+.view-subtabs {
   display: flex;
   padding: 6px;
   background: var(--tint);
@@ -41,21 +41,21 @@
   border-top: 0;
   border-radius: 0 0 9px 9px;
 }
-.market-controls:has(.bid-matching) .market-views {
+.view-tabs:has(~ .view-subtabs) {
   padding-bottom: 0;
   border-bottom: 0;
   border-radius: 9px 9px 0 0;
 }
-.market-controls:has(.bid-matching) .market-views .active {
+.view-tabs:has(~ .view-subtabs) .active {
   background: var(--tint);
   color: var(--accent);
   border-radius: 6px 6px 0 0;
 }
-.bid-matching .segments {
+.view-subtabs .segments {
   padding: 2px;
   border-color: var(--accent-line);
 }
-.bid-matching .segments button {
+.view-subtabs .segments button {
   padding: 3px 12px;
 }
 .market-heading h1 {

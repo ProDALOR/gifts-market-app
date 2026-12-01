@@ -35,7 +35,7 @@ export const TimelineRow = memo(function TimelineRow({
   const grouped = "count" in row;
   const number = grouped ? undefined : serial(order);
   const removed = event.kind === "removed" || event.kind === "bid_removed";
-  const mark = !grouped && order.kind === "ask" && !removed && discount(event);
+  const mark = !grouped && !removed && discount(event);
   const direction = priceDirection(event);
   const groupLabel =
     grouped &&
@@ -122,7 +122,7 @@ export const TimelineRow = memo(function TimelineRow({
                 />
               </span>
             </span>
-            {mark && mark.below && (
+            {mark && mark.compact && (
               <span className="activity-discount">{mark.compact}</span>
             )}
           </span>

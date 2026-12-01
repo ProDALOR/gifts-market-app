@@ -2,6 +2,7 @@ use crate::*;
 use std::collections::{HashSet, VecDeque};
 
 const MAX_SALE_AGE_MS: i64 = 60 * 60 * 1000;
+const INTERESTING_CANDIDATES: usize = 400;
 
 /// Use execution time for age, then let it advance with the observer's monotonic clock.
 fn recent(event: &Activity, now: tokio::time::Instant) -> bool {
@@ -143,29 +144,25 @@ impl History {
         });
         let now = tokio::time::Instant::now();
         let matches = |event: &Activity| recent(event, now) && query.filters.matches(event);
-        if query.filters.below_estimate {
+        if query.filters.interesting_only {
             let mut seen = HashSet::new();
             let mut candidates = Vec::new();
             for event in self.events.iter().rev() {
-                if !matches(event)
-                    || !matches!(event.kind, ActivityKind::Listed | ActivityKind::Repriced)
-                {
+                if !matches(event) {
                     continue;
                 }
                 let order = &event.order;
-                if !seen.insert((&order.book.venue_id, &order.id)) {
-                    continue;
-                }
-                if !matches!(order.target, market_gifts::GiftTarget::Gift { .. })
-                    || event
-                        .previous_price
-                        .as_ref()
-                        .is_some_and(|previous| previous.decimal() <= order.price.decimal())
+                if event.kind != ActivityKind::Sold
+                    && (!seen.insert((&order.book.venue_id, &order.id))
+                        || matches!(event.kind, ActivityKind::Removed | ActivityKind::BidRemoved))
                 {
                     continue;
                 }
+                if !valuation::comparable(event, true) {
+                    continue;
+                }
                 candidates.push(event.clone());
-                if candidates.len() == query.limit as usize {
+                if candidates.len() == INTERESTING_CANDIDATES {
                     break;
                 }
             }

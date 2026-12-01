@@ -15,7 +15,7 @@ use std::{future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum Operation {
-    Feed(market_feed::FeedQuery),
+    Feed(crate::feed::FeedQuery),
     Portfolio(market_portfolio::PortfolioQuery),
     Valuation(Box<market_valuation::ValuationQuery>),
     Request(ApiRequest),
@@ -107,7 +107,7 @@ pub(super) async fn run(
 async fn feed_watch(
     market: &MarketApi,
     context: &OperationContext,
-    query: market_feed::FeedQuery,
+    query: crate::feed::FeedQuery,
 ) -> End {
     let mut watch = match context.setup(market.feed_watch(query)).await {
         Ok(watch) => watch,

@@ -1,6 +1,6 @@
 //! Bounded observed activity. Ingestion is independent of query enrichment and replication.
-mod deals;
 mod history;
+mod interesting;
 mod project;
 mod quotes;
 mod types;
@@ -54,7 +54,7 @@ impl std::error::Error for FeedError {}
 struct Shared {
     reader: ReplicaReader,
     history: Mutex<history::History>,
-    deals: deals::DealWatches,
+    interesting: interesting::InterestingWatches,
     changed: watch::Sender<bool>,
     stopped: CancellationToken,
     watches: Arc<Semaphore>,
@@ -92,7 +92,7 @@ impl FeedService {
         let handle = FeedHandle(Arc::new(Shared {
             reader: reader.clone(),
             history: Mutex::new(history::History::new(config)),
-            deals: Default::default(),
+            interesting: Default::default(),
             changed: watch::channel(false).0,
             stopped: CancellationToken::new(),
             watches: Arc::new(Semaphore::new(config.max_watches)),
@@ -311,7 +311,7 @@ impl FeedHandle {
         query: &FeedQuery,
         after: Option<FeedCursor>,
     ) -> Result<FeedPage, FeedError> {
-        query.validate()?;
+        query.validate_resolved()?;
         self.ready().await?;
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
@@ -322,23 +322,25 @@ impl FeedHandle {
             .lock()
             .map_err(|_| FeedError::Stopped)?
             .query_after(query, after)?;
-        if query.filters.below_estimate {
-            deals::retain_active(&self.0.reader, &mut page.events)?;
+        if query.filters.interesting_only {
+            interesting::retain_active(&self.0.reader, &mut page.events)?;
         }
         if query.include_valuation {
             // A cold estimate never blocks ingestion. Cancelled callers release admission.
             tokio::select! {biased;
                 _=self.0.stopped.cancelled()=>return Err(FeedError::Stopped),
-                _=tokio::time::timeout(Duration::from_secs(2),self.enrich(&page.events))=>{},
+                _=tokio::time::timeout(Duration::from_secs(2),self.enrich(&page.events, query.filters.interesting_only))=>{},
             }
         }
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
         }
-        if query.filters.below_estimate {
-            page.events.retain(|event| deals::below_estimate(event));
-            deals::retain_active(&self.0.reader, &mut page.events)?;
-            deals::retain_cheapest(&mut page.events);
+        if query.filters.interesting_only {
+            page.events.retain(|event| interesting::qualifies(event));
+            interesting::retain_active(&self.0.reader, &mut page.events)?;
+            interesting::retain_cheapest(&mut page.events);
+            let first = page.events.len().saturating_sub(query.limit.into());
+            page.events.drain(..first);
         }
         // Reject resets/evictions observed while enrichment was running.
         self.0
@@ -352,7 +354,7 @@ impl FeedHandle {
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
         }
-        query.validate()?;
+        query.validate_resolved()?;
         if query.before.is_some() {
             return Err(FeedError::Invalid(
                 "Watch supports forward resume, not before",
@@ -366,8 +368,8 @@ impl FeedHandle {
             .map_err(|_| FeedError::Capacity)?;
         // Subscribe before the first read so changes during query/enrichment remain observable.
         let changed = self.0.changed.subscribe();
-        let (current, deals) = if query.filters.below_estimate {
-            let refresh = self.0.deals.join(&query)?;
+        let (current, interesting) = if query.filters.interesting_only {
+            let refresh = self.0.interesting.join(&query)?;
             let (page, next) = refresh.read(self, &query).await?;
             (page, Some((refresh, next)))
         } else {
@@ -375,7 +377,7 @@ impl FeedHandle {
         };
         Ok(FeedWatch {
             handle: self.clone(),
-            deals,
+            interesting,
             query,
             current,
             changed,
@@ -387,7 +389,7 @@ pub struct FeedWatch {
     handle: FeedHandle,
     query: FeedQuery,
     current: Arc<FeedPage>,
-    deals: Option<(Arc<deals::DealRefresh>, tokio::time::Instant)>,
+    interesting: Option<(Arc<interesting::InterestingRefresh>, tokio::time::Instant)>,
     changed: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -402,7 +404,7 @@ impl FeedWatch {
         }
     }
     pub async fn changed(&mut self) -> Result<&FeedPage, FeedError> {
-        if let Some((refresh, next)) = &mut self.deals {
+        if let Some((refresh, next)) = &mut self.interesting {
             loop {
                 tokio::select! {biased;
                     _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),

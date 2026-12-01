@@ -188,14 +188,11 @@ async fn byte_limits_and_unsupported_targets_cannot_claim_trait_matches() {
         serde_json::from_value::<FeedCursor>(serde_json::to_value(id).unwrap()).unwrap(),
         id
     );
-    assert!(
-        FeedQuery {
-            limit: 101,
-            ..Default::default()
-        }
-        .validate()
-        .is_err()
-    );
+    let query: FeedQuery = FeedQuery {
+        limit: 101,
+        ..Default::default()
+    };
+    assert!(query.validate().is_err());
 }
 
 #[tokio::test]
@@ -762,7 +759,7 @@ async fn feed_sales_use_execution_time_for_admission_and_read_freshness() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
+async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_watch() {
     let mut rig = RunningFeed::new(Default::default()).await;
     rig.start();
     let normal = FeedQuery {
@@ -781,9 +778,9 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
             discount_percent: "9.09".into(),
         })
         .unwrap();
-    let deal_query = FeedQuery {
+    let interesting_query = FeedQuery {
         filters: FeedFilters {
-            below_estimate: true,
+            interesting_only: true,
             currencies: vec!["XTR".into(), "GRAM".into()],
             ..Default::default()
         },
@@ -792,34 +789,34 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
     let equivalent = FeedQuery {
         filters: FeedFilters {
             currencies: vec!["GRAM".into(), "XTR".into(), "GRAM".into()],
-            ..deal_query.filters.clone()
+            ..interesting_query.filters.clone()
         },
-        ..deal_query.clone()
+        ..interesting_query.clone()
     };
-    let (deals, equivalent) = tokio::join!(
-        rig.feed.watch(deal_query.clone()),
+    let (interesting, equivalent) = tokio::join!(
+        rig.feed.watch(interesting_query.clone()),
         rig.feed.watch(equivalent)
     );
-    let mut deals = deals.unwrap();
+    let mut interesting = interesting.unwrap();
     let mut equivalent = equivalent.unwrap();
-    assert!(Arc::ptr_eq(&deals.current, &equivalent.current));
+    assert!(Arc::ptr_eq(&interesting.current, &equivalent.current));
     let different_limit = rig
         .feed
         .watch(FeedQuery {
             limit: 1,
-            ..deal_query.clone()
+            ..interesting_query.clone()
         })
         .await
         .unwrap();
-    assert!(!Arc::ptr_eq(&deals.current, &different_limit.current));
+    assert!(!Arc::ptr_eq(&interesting.current, &different_limit.current));
     drop(different_limit);
-    assert_eq!(deals.current().events.len(), 1);
-    assert!(!deals.current().more);
+    assert_eq!(interesting.current().events.len(), 1);
+    assert!(!interesting.current().more);
     assert!(matches!(
         rig.feed
             .query(FeedQuery {
-                after: Some(deals.current().cursor),
-                ..deal_query
+                after: Some(interesting.current().cursor),
+                ..interesting_query
             })
             .await,
         Err(FeedError::Invalid(_))
@@ -831,21 +828,21 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
             .await
             .is_err()
     );
-    let (first, second) = tokio::join!(deals.changed(), equivalent.changed());
+    let (first, second) = tokio::join!(interesting.changed(), equivalent.changed());
     assert!(first.unwrap().events.is_empty());
     assert!(second.unwrap().events.is_empty());
-    assert!(Arc::ptr_eq(&deals.current, &equivalent.current));
+    assert!(Arc::ptr_eq(&interesting.current, &equivalent.current));
 
-    let refresh = Arc::downgrade(&deals.deals.as_ref().unwrap().0);
+    let refresh = Arc::downgrade(&interesting.interesting.as_ref().unwrap().0);
     drop(feed_watch);
-    drop(deals);
+    drop(interesting);
     drop(equivalent);
     assert!(refresh.upgrade().is_none());
     rig.finish().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn deals_pick_cheapest_eligible_ask_per_currency_and_fall_back_after_retraction() {
+async fn interesting_picks_cheapest_eligible_ask_per_currency_and_fall_back_after_retraction() {
     let mut rig = RunningFeed::new(Default::default()).await;
     rig.start();
     let mut activity = rig
@@ -883,7 +880,12 @@ async fn deals_pick_cheapest_eligible_ask_per_currency_and_fall_back_after_retra
         event
             .valuation
             .set(FeedValuation::Value {
-                estimate: "12".into(),
+                estimate: if event.order.id.as_str() == "unpriced" {
+                    "2"
+                } else {
+                    "12"
+                }
+                .into(),
                 observed_at: event.observed_at,
                 discount_percent: if event.order.id.as_str() == "unpriced" {
                     "0"
@@ -896,19 +898,19 @@ async fn deals_pick_cheapest_eligible_ask_per_currency_and_fall_back_after_retra
     }
     let query = FeedQuery {
         filters: FeedFilters {
-            below_estimate: true,
+            interesting_only: true,
             ..Default::default()
         },
         ..Default::default()
     };
-    let mut deals = rig.feed.watch(query.clone()).await.unwrap();
+    let mut interesting = rig.feed.watch(query.clone()).await.unwrap();
     let order_ids = |page: &FeedPage| {
         page.events
             .iter()
             .map(|event| event.order.id.to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(order_ids(deals.current()), ["tie", "stars"]);
+    assert_eq!(order_ids(interesting.current()), ["tie", "stars"]);
     let one_venue = rig
         .feed
         .query(FeedQuery {
@@ -925,10 +927,124 @@ async fn deals_pick_cheapest_eligible_ask_per_currency_and_fall_back_after_retra
     // A quiet reprice makes the advertised quote invalid without emitting a reprice event.
     rig.apply("price-changed", vec![ask("tie", "8.08", "third", "GRAM")]);
     assert_eq!(
-        order_ids(deals.changed().await.unwrap()),
+        order_ids(interesting.changed().await.unwrap()),
         ["cheap", "stars"]
     );
     drop(activity);
-    drop(deals);
+    drop(interesting);
+    rig.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn interesting_filters_quotes_and_sales_at_five_percent_before_applying_the_limit() {
+    let mut rig = RunningFeed::new(Default::default()).await;
+    rig.start();
+    let mut all = rig
+        .feed
+        .watch(FeedQuery {
+            include_valuation: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let quote = |id: &str, price: &str, kind: w::OrderMode| {
+        let mut entity = (*order(id, price, kind as i32)).clone();
+        let Some(w::entity::Entity::Order(order)) = &mut entity.entity else {
+            unreachable!()
+        };
+        if kind == w::OrderMode::Bid {
+            order.item_id = None;
+        }
+        if kind == w::OrderMode::Executed {
+            order.executed_at_ms = Some(jiff::Timestamp::now().as_millisecond());
+        }
+        w::Change {
+            change: Some(w::change::Change::Upsert(entity)),
+        }
+    };
+    rig.apply(
+        "mixed",
+        vec![
+            listing("ask-match", "95"),
+            listing("ask-near", "95.001"),
+            quote("bid-match", "105", w::OrderMode::Bid),
+            quote("bid-near", "104.999", w::OrderMode::Bid),
+            quote("sale-match", "105", w::OrderMode::Executed),
+            quote("sale-near", "104.999", w::OrderMode::Executed),
+        ],
+    );
+    let events = &all.changed().await.unwrap().events;
+    assert_eq!(events.len(), 6);
+    for event in events {
+        event
+            .valuation
+            .set(FeedValuation::Value {
+                estimate: "100".into(),
+                observed_at: event.observed_at,
+                // Near misses and exact matches can have the same display value.
+                discount_percent: if event.kind == ActivityKind::Listed {
+                    "5"
+                } else {
+                    "-5"
+                }
+                .into(),
+            })
+            .unwrap();
+    }
+    let ids = |page: &FeedPage| {
+        page.events
+            .iter()
+            .map(|e| e.order.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let query = FeedQuery {
+        filters: FeedFilters {
+            interesting_only: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mixed = rig.feed.query(query.clone()).await.unwrap();
+    let mixed_ids = ids(&mixed);
+    assert_eq!(mixed_ids.len(), 3);
+    assert!(mixed_ids.iter().all(|id| id.ends_with("-match")));
+    for (kind, id) in [
+        (ActivityKind::Listed, "ask-match"),
+        (ActivityKind::BidPlaced, "bid-match"),
+        (ActivityKind::Sold, "sale-match"),
+    ] {
+        let page = rig
+            .feed
+            .query(FeedQuery {
+                filters: FeedFilters {
+                    kinds: vec![kind],
+                    ..query.filters.clone()
+                },
+                limit: 1,
+                ..query.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ids(&page), [id]);
+        assert!(!page.more);
+    }
+    let mut bids = rig
+        .feed
+        .watch(FeedQuery {
+            filters: FeedFilters {
+                kinds: vec![ActivityKind::BidPlaced],
+                ..query.filters
+            },
+            ..query
+        })
+        .await
+        .unwrap();
+    rig.apply(
+        "quiet-bid",
+        vec![quote("bid-match", "104.999", w::OrderMode::Bid)],
+    );
+    assert!(bids.changed().await.unwrap().events.is_empty());
+    drop(all);
+    drop(bids);
     rig.finish().await;
 }

@@ -2,68 +2,105 @@
 use crate::*;
 use market_gifts::{Amount, GiftOrderKind, GiftTarget};
 use market_valuation::Strategy;
-impl FeedHandle {
-    pub(super) async fn enrich(&self, events: &[Arc<Activity>]) {
-        fn needed(event: &Activity) -> bool {
-            event.valuation.get().is_none()
-                && matches!(event.order.target, GiftTarget::Gift { .. })
-                && event.order.kind != GiftOrderKind::Bid
+pub(crate) fn comparable(event: &Activity, include_bids: bool) -> bool {
+    match (&event.order.target, event.order.kind) {
+        (GiftTarget::Gift { .. }, GiftOrderKind::Ask | GiftOrderKind::Executed) => true,
+        (GiftTarget::Gift { .. } | GiftTarget::Criteria { .. }, GiftOrderKind::Bid) => include_bids,
+        _ => false,
+    }
+}
+
+fn observation_at(event: &Activity) -> Option<tokio::time::Instant> {
+    let observed = event.observation.1;
+    match event.order.executed_at {
+        Some(executed) => {
+            let age = event
+                .observed_at
+                .as_millisecond()
+                .checked_sub(executed.as_millisecond())?;
+            observed.checked_sub(Duration::from_millis(age.try_into().ok()?))
         }
+        None => Some(observed),
+    }
+}
+
+fn query(event: &Activity) -> market_valuation::ValuationQuery {
+    use market_valuation::{AskFloor, GiftFloor, ValuationTarget};
+    let (target, strategy) = match &event.order.target {
+        GiftTarget::Gift { gift } => (
+            ValuationTarget::GiftAttributes(market_valuation::GiftAttributesInput {
+                collection_id: gift.collection_id.clone().into(),
+                traits: market_gifts::GiftTraits {
+                    model: gift.traits.model.clone().map(Into::into),
+                    backdrop: gift.traits.backdrop.clone().map(Into::into),
+                    pattern: gift.traits.pattern.clone().map(Into::into),
+                },
+                number: gift.number,
+            }),
+            GiftFloor::ID,
+        ),
+        GiftTarget::Criteria { criteria } => (
+            ValuationTarget::Selection {
+                collection_id: event.order.book.collection_id.clone().into(),
+                criteria: market_gifts_hub::input::GiftCriteriaInput {
+                    models: criteria.models.iter().cloned().map(Into::into).collect(),
+                    backdrops: criteria.backdrops.iter().cloned().map(Into::into).collect(),
+                    patterns: criteria.patterns.iter().cloned().map(Into::into).collect(),
+                    number: criteria.number.clone(),
+                },
+            },
+            AskFloor::ID,
+        ),
+        _ => unreachable!("checked comparable target"),
+    };
+    market_valuation::ValuationQuery {
+        target,
+        currency_id: event.order.book.currency_id.clone(),
+        strategies: vec![
+            market_valuation::StrategyId::new(strategy).expect("registered strategy ID"),
+        ],
+        period: None,
+    }
+}
+
+impl FeedHandle {
+    pub(super) async fn enrich(&self, events: &[Arc<Activity>], include_bids: bool) {
+        let needed =
+            |event: &Activity| event.valuation.get().is_none() && comparable(event, include_bids);
         if !events.iter().any(|event| needed(event)) {
             return;
         }
         let Ok(_permit) = self.0.enrichment.acquire().await else {
             return;
         };
-        let mut pending: Vec<_> = events
-            .iter()
-            .filter(|event| needed(event))
-            .cloned()
-            .collect();
-        while let Some(first) = pending.pop() {
+        let mut pending = Vec::new();
+        for event in events.iter().filter(|event| needed(event)) {
+            if let Some(at) = observation_at(event) {
+                pending.push((event, (event.observation.0, at)));
+            } else {
+                let _ = event.valuation.set(FeedValuation::Unavailable {
+                    code: market_valuation::ValuationErrorCode::NotEnoughData,
+                });
+            }
+        }
+        while let Some((first, observation)) = pending.pop() {
             let mut group = vec![first];
             let mut index = 0;
-            while index < pending.len() {
-                if pending[index].observation == group[0].observation {
-                    group.push(pending.swap_remove(index));
+            while index < pending.len() && group.len() < market_valuation::MAX_VALUATION_BATCH {
+                if pending[index].1 == observation {
+                    group.push(pending.swap_remove(index).0);
                 } else {
                     index += 1;
                 }
             }
-            let queries = group
-                .iter()
-                .map(|event| {
-                    let GiftTarget::Gift { gift } = &event.order.target else {
-                        unreachable!()
-                    };
-                    market_valuation::ValuationQuery {
-                        target: market_valuation::ValuationTarget::GiftAttributes(
-                            market_valuation::GiftAttributesInput {
-                                collection_id: gift.collection_id.clone().into(),
-                                traits: market_gifts::GiftTraits {
-                                    model: gift.traits.model.clone().map(Into::into),
-                                    backdrop: gift.traits.backdrop.clone().map(Into::into),
-                                    pattern: gift.traits.pattern.clone().map(Into::into),
-                                },
-                                number: gift.number,
-                            },
-                        ),
-                        currency_id: event.order.book.currency_id.clone(),
-                        strategies: vec![
-                            market_valuation::StrategyId::new(market_valuation::GiftFloor::ID)
-                                .unwrap(),
-                        ],
-                        period: None,
-                    }
-                })
-                .collect();
+            let queries = group.iter().map(|event| query(event)).collect();
             let result = self
                 .0
                 .valuation
-                .gift_batch_at(
+                .event_batch_at(
                     market_valuation::ValuationBatchQuery { queries },
-                    group[0].observation.0,
-                    group[0].observation.1,
+                    observation.0,
+                    observation.1,
                 )
                 .await;
             match result {
@@ -116,19 +153,21 @@ fn outcome(
         StrategyOutcome as S, StrategyValuation as V, ValuationBatchItem as B,
         ValuationErrorCode as E, ValuationIssueCode as I, ValuationMetric as M,
     };
+    let metric = |metric: &M| match metric {
+        M::Value { value } => {
+            valued(value.clone(), price, at).or_else(|| unavailable(E::InvalidBaseline))
+        }
+        M::Unavailable { error } => unavailable(match error.code {
+            I::InvalidBaseline | I::CalculationOverflow => E::InvalidBaseline,
+            _ => E::NotEnoughData,
+        }),
+    };
     match result {
         B::Error { error } => failure(error.code),
         B::Value { data } => match data.results.first()? {
             S::Error { error, .. } => failure(error.code),
-            S::Value(V::GiftFloor(value)) => match &value.final_mark {
-                M::Value { value } => {
-                    valued(value.clone(), price, at).or_else(|| unavailable(E::InvalidBaseline))
-                }
-                M::Unavailable { error } => unavailable(match error.code {
-                    I::InvalidBaseline | I::CalculationOverflow => E::InvalidBaseline,
-                    _ => E::NotEnoughData,
-                }),
-            },
+            S::Value(V::GiftFloor(value)) => metric(&value.final_mark),
+            S::Value(V::AskFloor(value)) => metric(&value.price),
             _ => None,
         },
     }

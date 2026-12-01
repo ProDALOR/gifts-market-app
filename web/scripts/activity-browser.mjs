@@ -122,13 +122,19 @@ const event = (n, kind = "listed") => ({
     observed_at: new Date(Date.now() - 60000).toISOString(),
   },
 });
-const deal = (n, price, percent, minutes) => {
-  const row = event(n, "repriced");
+const compared = (n, kind, price, percent, minutes) => {
+  const row = event(n, kind);
   row.order.price = price;
   row.observed_at = new Date(Date.now() - minutes * 60_000).toISOString();
+  if (kind === "sold") row.order.executed_at = row.observed_at;
   row.valuation.discount_percent = percent;
   return row;
 };
+const interestingEvents = () => [
+  compared(201, "repriced", "7", "30", 25),
+  compared(202, "bid_placed", "10.8", "-8", 8),
+  compared(203, "sold", "10.5", "-5", 2),
+];
 const pageData = (events, checkpoint, more = false) => ({
   events,
   cursor: cursor(checkpoint),
@@ -160,11 +166,14 @@ try {
     page.setDefaultTimeout(10000);
     const watches = [],
       requests = [],
-      cancelled = [];
+      cancelled = [],
+      collectionReads = [];
     const sockets = [];
     let live,
       holdOlder = false,
-      held;
+      held,
+      holdWatch = false,
+      heldWatch;
     await page.route(
       (url) => url.pathname === "/telegram",
       (r) =>
@@ -183,6 +192,14 @@ try {
           headers: { etag: '"directory"' },
           json: {
             collections: [collection],
+            backdrops: backdrops.map((row) => ({
+              ...row,
+              aliases: [{ namespace: "name", id: row.name }],
+            })),
+            patterns: patterns.map((row) => ({
+              ...row,
+              aliases: [{ namespace: "name", id: row.name }],
+            })),
             currencies: [{ id: "GRAM", name: "GRAM", decimals: 9 }],
             venues: [{ id: "venue", name: "MRKT" }],
             books: [
@@ -193,11 +210,13 @@ try {
     );
     await page.route(
       (url) => url.pathname.startsWith("/collections/"),
-      (r) =>
-        r.fulfill({
+      (r) => {
+        collectionReads.push(r.request().url());
+        return r.fulfill({
           headers: { etag: '"details"' },
           json: { collection, models, backdrops, patterns },
-        }),
+        });
+      },
     );
     await page.route(
       (url) => url.pathname.startsWith("/media/"),
@@ -266,13 +285,17 @@ try {
         if (frame.type === "feed.watch") {
           watches.push(frame);
           live = { socket, id: frame.id };
-          send(socket, {
+          const snapshot = {
             type: "feed.snapshot",
             id: frame.id,
-            data: frame.params.filters.below_estimate
+            data: frame.params.filters.interesting_only
               ? pageData(
-                  [deal(201, "7", "30", 25), deal(202, "8", "20", 2)],
-                  202,
+                  interestingEvents().filter(
+                    (event) =>
+                      !frame.params.filters.kinds.length ||
+                      frame.params.filters.kinds.includes(event.kind),
+                  ),
+                  203,
                 )
               : frame.params.after
                 ? pageData([], 150)
@@ -290,7 +313,12 @@ try {
                     100,
                     true,
                   ),
-          });
+          };
+          if (holdWatch) {
+            holdWatch = false;
+            heldWatch = () =>
+              send(socket, { ...snapshot, data: pageData([event(500)], 500) });
+          } else send(socket, snapshot);
         }
         if (frame.type === "request" && frame.method === "feed.query") {
           requests.push(frame);
@@ -359,7 +387,7 @@ try {
         }
       });
     });
-    await page.goto(server.resolvedUrls.local[0] + "feed");
+    await page.goto(server.resolvedUrls.local[0] + "feed?activity=all");
     await page.waitForFunction(
       () =>
         document
@@ -401,7 +429,7 @@ try {
         .evaluate((list) => list.getBoundingClientRect().width);
       assert.ok(width <= 760, "Desktop prices stay close to their gifts");
     }
-    assert.equal(watches.at(-1).params.filters.significant_only, true);
+    assert.equal(watches.at(-1).params.filters.interesting_only, false);
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
     assert.equal(
       watches.length,
@@ -409,11 +437,28 @@ try {
       "Catalog previews do not restart feed queries",
     );
     assert.ok((await page.locator(".activity-discount").count()) > 0);
+    const allCollections = page.getByRole("button", {
+      name: "All collections",
+      exact: true,
+    });
+    const modelPicker = page.getByRole("button", {
+      name: "Model",
+      exact: true,
+    });
+    const apply = page.getByRole("button", { name: "Apply", exact: true });
+    const cancel = page.getByRole("button", { name: "Cancel", exact: true });
+    assert.equal(await allCollections.getAttribute("aria-pressed"), "true");
+    assert.ok(await modelPicker.isDisabled());
+    for (const name of ["Backdrop", "Symbol"])
+      assert.ok(
+        await page.getByRole("button", { name, exact: true }).isEnabled(),
+      );
     assert.equal(
-      await page.locator(".trait-controls").count(),
+      await page.getByRole("heading", { name: "Feed", exact: true }).count(),
       0,
-      "Unqueryable shared attribute aliases are not offered for All collections",
     );
+    assert.equal(await apply.count(), 0);
+    assert.equal(await cancel.count(), 0);
     assert.equal(
       await page.locator('.app-navigation [aria-current="page"]').textContent(),
       "Feed",
@@ -572,12 +617,15 @@ try {
           ?.getAttribute("data-order-count") === "101" && scrollY === 0,
     );
     await page.getByRole("button", { name: "Sales", exact: true }).click();
-    await page.getByRole("link", { name: "Market history" }).waitFor();
     await page.waitForFunction(
       () =>
         document
           .querySelector('[aria-label="Feed events"]')
           ?.getAttribute("data-order-count") === "60",
+    );
+    assert.equal(
+      await page.getByRole("link", { name: "Market history" }).count(),
+      0,
     );
     assert.deepEqual(watches.at(-1).params.filters.kinds, ["sold"]);
     assert.equal(watches.at(-1).params.after, null);
@@ -595,118 +643,234 @@ try {
       await page.locator(".activity-notice").textContent(),
       /history changed/,
     );
-    const draftStart = watches.length;
-    const appliedUrl = page.url();
-    await page.getByRole("button", { name: "Filters", exact: true }).click();
-    await page
-      .getByRole("button", { name: collection.name, exact: true })
-      .click();
-    await page.getByRole("button", { name: "Model", exact: true }).click();
-    await page.getByRole("button", { name: "Dogfather", exact: true }).click();
+    const filterWatchStart = watches.length;
+    const filterPageStart = requests.length;
+    const collectionTile = page.getByRole("button", {
+      name: collection.name,
+      exact: true,
+    });
+    const previousWatch = live.id;
+    holdWatch = true;
+    await collectionTile.click();
+    await page.waitForFunction(() => location.search.includes("c%3Dgift"));
+    await page.locator('.activity-timeline[aria-busy="true"]').waitFor();
+    assert.equal(await page.locator(".activity-row").count(), 0);
+    assert.equal(watches.length, filterWatchStart + 1);
+    assert.ok(cancelled.includes(previousWatch));
+    assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
+    assert.equal(await allCollections.getAttribute("aria-pressed"), "false");
+    const collectionWatch = live.id;
+    await collectionTile.click();
+    await modelPicker.click();
+    const dogfather = page.getByRole("button", {
+      name: "Dogfather",
+      exact: true,
+    });
+    await dogfather.waitFor();
+    assert.equal(
+      watches.length,
+      filterWatchStart + 1,
+      "Opening a picker and reselecting a collection reuse the watch",
+    );
+    const traitCatalogReads = collectionReads.length;
+    await dogfather.click();
+    await page.waitForFunction(() => location.search.includes("m%3Dmodel"));
+    assert.equal(await dogfather.getAttribute("aria-pressed"), "true");
+    assert.equal(watches.length, filterWatchStart + 2);
+    assert.ok(cancelled.includes(collectionWatch));
+    assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+    heldWatch();
+    await page.locator('.activity-timeline[data-order-count="60"]').waitFor();
+    assert.equal(
+      await page.locator(`[data-activity-id="${cursor(500)}"]`).count(),
+      0,
+      "An old snapshot cannot replace the current selection",
+    );
     await page
       .getByRole("button", {
         name: "Extraordinarily Bright Midnight Constellation",
         exact: true,
       })
       .click();
-    await page.getByRole("button", { name: "MRKT", exact: true }).click();
-    assert.equal(watches.length, draftStart);
-    assert.equal(page.url(), appliedUrl);
-    await page.getByRole("button", { name: "Apply", exact: true }).click();
-    await page.waitForFunction(() => location.search.includes("c%3Dgift"));
-    await page.getByText("2 models", { exact: true }).waitFor();
-    assert.equal(watches.length, draftStart + 1, "Apply starts one watch");
-    assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
+    await page.waitForFunction(() => location.search.includes("long-model"));
+    assert.equal(await modelPicker.textContent(), "Model2");
+    assert.equal(watches.length, filterWatchStart + 3);
     assert.deepEqual(watches.at(-1).params.filters.models, [
       "long-model",
       "model",
     ]);
+    await page.getByRole("button", { name: "Backdrop", exact: true }).click();
+    await page.getByRole("button", { name: "Carmine", exact: true }).click();
+    await page.waitForFunction(() => location.search.includes("b%3Dback"));
+    assert.equal(watches.length, filterWatchStart + 4);
+    assert.deepEqual(watches.at(-1).params.filters.backdrops, ["back"]);
+    await page.getByRole("button", { name: "Symbol", exact: true }).click();
+    await page.getByRole("button", { name: "Sun", exact: true }).click();
+    await page.waitForFunction(() => location.search.includes("s%3Dsymbol"));
+    assert.equal(watches.length, filterWatchStart + 5);
+    assert.deepEqual(watches.at(-1).params.filters.patterns, ["symbol"]);
+    const venue = page.getByRole("button", { name: "MRKT", exact: true });
+    await venue.click();
+    assert.equal(await venue.getAttribute("aria-pressed"), "true");
+    assert.equal(watches.length, filterWatchStart + 6);
     assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
-    const applied = page.url();
-    await page.getByRole("button", { name: /^Filters/ }).click();
-    await page
-      .getByRole("button", { name: "All collections", exact: true })
-      .click();
-    await page.getByRole("button", { name: "Cancel", exact: true }).click();
-    await page.getByText("2 models", { exact: true }).waitFor();
-    assert.equal(watches.length, draftStart + 1);
-    assert.equal(page.url(), applied);
-    await page.getByRole("button", { name: /^Filters/ }).click();
-    await page
-      .getByRole("button", { name: "All collections", exact: true })
-      .click();
-    await page.getByRole("button", { name: "Apply", exact: true }).click();
+    await venue.click();
+    assert.equal(
+      watches.length,
+      filterWatchStart + 6,
+      "Reselecting a venue reuses the watch",
+    );
+    assert.equal(
+      collectionReads.length,
+      traitCatalogReads,
+      "Traits and venues reuse the selected collection catalog",
+    );
+    await allCollections.click();
     await page.waitForFunction(() => !location.search.includes("c%3Dgift"));
+    assert.ok(await modelPicker.isDisabled());
+    assert.equal(watches.length, filterWatchStart + 7);
     assert.deepEqual(watches.at(-1).params.filters.models, []);
+    assert.deepEqual(watches.at(-1).params.filters.collections, []);
+    assert.deepEqual(watches.at(-1).params.filters.backdrops, [
+      "@name:Carmine",
+    ]);
+    assert.deepEqual(watches.at(-1).params.filters.patterns, ["@name:Sun"]);
+    assert.equal(
+      requests.length,
+      filterPageStart,
+      "New watches seed the results without a separate page read",
+    );
+    assert.equal(await apply.count(), 0);
+    assert.equal(await cancel.count(), 0);
+    await page
+      .getByRole("button", { name: "Reset traits", exact: true })
+      .click();
+    await page.getByRole("button", { name: "Backdrop", exact: true }).click();
+    await page.getByRole("button", { name: "Carmine", exact: true }).click();
+    await page.waitForURL(/Carmine/);
+    assert.deepEqual(watches.at(-1).params.filters.backdrops, [
+      "@name:Carmine",
+    ]);
+    assert.deepEqual(watches.at(-1).params.filters.collections, []);
+    await page.getByRole("button", { name: "Symbol", exact: true }).click();
+    await page.getByRole("button", { name: "Sun", exact: true }).click();
+    await page.waitForURL(/Sun/);
+    assert.deepEqual(watches.at(-1).params.filters.patterns, ["@name:Sun"]);
+    const beforeScope = watches.length;
+    await collectionTile.click();
+    await page.waitForURL(/c%3Dgift/);
+    assert.equal(watches.length, beforeScope + 1);
+    assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
+    assert.deepEqual(watches.at(-1).params.filters.backdrops, [
+      "@name:Carmine",
+    ]);
+    assert.deepEqual(watches.at(-1).params.filters.patterns, ["@name:Sun"]);
+    await page
+      .getByRole("button", { name: "Reset traits", exact: true })
+      .click();
+    await allCollections.click();
     const cellsFit = await page
       .locator(".activity-meta")
       .evaluateAll((nodes) =>
         nodes.every((node) => node.scrollWidth <= node.clientWidth + 1),
       );
     assert.ok(cellsFit, "Event labels and discounts fit compact rows");
-    const dealsTab = page.getByRole("button", { name: "Deals", exact: true });
-    const best = page.getByRole("button", { name: "Best deals", exact: true });
-    const newest = page.getByRole("button", { name: "Newest", exact: true });
-    assert.equal(await best.count(), 0);
-    await dealsTab.click();
-    await page.waitForURL(/deals=best/);
+    const interesting = page.getByRole("button", {
+      name: "Highlights",
+      exact: true,
+    });
+    const allActivity = page.getByRole("button", {
+      name: "All activity",
+      exact: true,
+    });
+    const activityTypes = page.getByRole("group", { name: "Activity type" });
+    const tab = (name) =>
+      activityTypes.getByRole("button", { name, exact: true });
+    assert.deepEqual(
+      await activityTypes.getByRole("button").allTextContents(),
+      ["All", "Listings", "Bids", "Sales"],
+    );
+    const beforeInteresting = watches.length;
+    const beforePages = requests.length;
+    await interesting.click();
+    await page.getByText("5% above estimate", { exact: true }).waitFor();
+    assert.equal(watches.length, beforeInteresting + 1);
+    assert.deepEqual(watches.at(-1).params.filters.kinds, ["sold"]);
+    assert.equal(watches.at(-1).params.filters.interesting_only, true);
+    assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
+    await tab("Bids").click();
+    await page.getByText("8% above ask floor", { exact: true }).waitFor();
+    assert.equal(watches.length, beforeInteresting + 2);
+    assert.ok(watches.at(-1).params.filters.kinds.includes("bid_placed"));
+    await tab("Listings").click();
     await page.getByText("30% below estimate", { exact: true }).waitFor();
-    const firstDeal = page.locator(".activity-row-trigger").first();
-    assert.match(await firstDeal.textContent(), /#201/);
-    assert.ok(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= innerWidth,
-      ),
+    assert.equal(watches.length, beforeInteresting + 3);
+    await tab("All").click();
+    await page.getByText("8% above ask floor", { exact: true }).waitFor();
+    assert.equal(watches.length, beforeInteresting + 4);
+    assert.deepEqual(watches.at(-1).params.filters.kinds, []);
+    assert.match(
+      await page.locator(".activity-row-trigger").first().textContent(),
+      /Sold/,
+    );
+    await interesting.click();
+    assert.equal(watches.length, beforeInteresting + 4);
+    assert.equal(
+      requests.length,
+      beforePages,
+      "Each Highlights view uses one watch without page requests",
     );
     assert.ok(
       await page.locator(".activity-tab-bar .segments").evaluateAll((groups) =>
         groups.every((group) => {
           const bounds = group.getBoundingClientRect();
-          return [...group.querySelectorAll("button")].every((button) => {
+          const buttons = [...group.querySelectorAll("button")];
+          const firstWidth = buttons[0].getBoundingClientRect().width;
+          return buttons.every((button) => {
             const rect = button.getBoundingClientRect();
             return (
               rect.left >= bounds.left - 1 &&
               rect.right <= bounds.right + 1 &&
+              Math.abs(rect.width - firstWidth) <= 1 &&
               button.scrollWidth <= button.clientWidth + 1
             );
           });
         }),
       ),
-      "All Feed tabs and deal sort buttons remain visible",
+      "Feed tabs divide each row evenly without overflowing",
+    );
+    assert.ok(
+      await page.locator(".activity-tab-bar").evaluate((bar) => {
+        const results = bar.closest(".market-results").getBoundingClientRect();
+        return [...bar.children].every((row) => {
+          const bounds = row.getBoundingClientRect();
+          return (
+            Math.abs(bounds.left - results.left) <= 1 &&
+            Math.abs(bounds.right - results.right) <= 1
+          );
+        });
+      }),
+      "Both tab rows align with the Feed results column",
     );
     await page.screenshot({
-      path: join(output, `feed-deals-${viewport.width}.png`),
+      path: join(output, "feed-interesting-" + viewport.width + ".png"),
     });
-    const dealsWatchCount = watches.length;
-    assert.equal(watches.at(-1).params.filters.below_estimate, true);
-    assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
-    assert.equal(await dealsTab.getAttribute("aria-pressed"), "true");
-    assert.equal(await best.getAttribute("aria-pressed"), "true");
-    await newest.click();
-    await page.waitForURL(/deals=newest/);
-    assert.match(await firstDeal.textContent(), /#202/);
-    assert.equal(await newest.getAttribute("aria-pressed"), "true");
-    assert.equal(
-      watches.length,
-      dealsWatchCount,
-      "Sorts reuse the same Feed watch",
-    );
     send(live.socket, {
       type: "feed.events",
       id: live.id,
-      data: pageData([deal(201, "7", "30", 25)], 203),
+      data: pageData([interestingEvents()[0]], 204),
     });
     await page
-      .getByText("20% below estimate", { exact: true })
+      .getByText("8% above ask floor", { exact: true })
       .waitFor({ state: "hidden" });
-    assert.match(await firstDeal.textContent(), /#201/);
     send(live.socket, {
       type: "feed.events",
       id: live.id,
-      data: pageData([], 204),
+      data: pageData([], 205),
     });
-    await page.getByText("No recent active asks below estimate").waitFor();
-    await page.getByRole("button", { name: "Listings", exact: true }).click();
+    await page.getByText("No highlights yet").waitFor();
+    await allActivity.click();
+    await tab("Listings").click();
     await page.locator(".activity-row").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
     const last = live.id;
@@ -738,18 +902,26 @@ try {
       await page.goto(server.resolvedUrls.local[0] + "feed?" + params);
       await page.locator(".activity-row").first().waitFor();
       assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
-      const beforeDraft = watches.length;
-      await page.getByRole("button", { name: /^Filters/ }).click();
-      await page
-        .getByRole("button", { name: "All collections", exact: true })
-        .click();
-      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      const beforeSwitch = watches.length;
+      const previousAliasWatch = live.id;
+      await allCollections.click();
+      await page.waitForFunction(() => !location.search.includes("c%3Dgift"));
       assert.equal(
         watches.length,
-        beforeDraft,
-        "Editing the collection keeps an applied alias resolved",
+        beforeSwitch + 1,
+        "Switching away from a bookmarked alias starts just one watch",
       );
-      assert.deepEqual(watches.at(-1).params.filters.models, ["model"]);
+      assert.ok(cancelled.includes(previousAliasWatch));
+      assert.deepEqual(watches.at(-1).params.filters.models, []);
+      await page.goto(
+        server.resolvedUrls.local[0] +
+          "feed?currency=GRAM&activity=interesting&events=sold",
+      );
+      await page.getByText("5% above estimate", { exact: true }).waitFor();
+      await page.reload();
+      assert.equal(await interesting.getAttribute("aria-pressed"), "true");
+      assert.equal(await tab("Sales").getAttribute("aria-pressed"), "true");
+      assert.equal(watches.at(-1).params.after, null);
     }
     await page.goto(server.resolvedUrls.local[0] + "feed?events=listed,sold");
     await page.getByText("Events · Listed, Sold", { exact: true }).waitFor();
@@ -771,6 +943,8 @@ try {
       .click();
     await page.locator(".activity-row").first().waitFor();
     assert.equal(watches.length, beforeInvalidLink + 1);
+    await allActivity.click();
+    await page.locator(".activity-row").first().waitFor();
     const observed = new Date().toISOString();
     send(live.socket, {
       type: "feed.events",

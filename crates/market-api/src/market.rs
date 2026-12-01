@@ -62,7 +62,7 @@ impl MarketApi {
     }
     pub(crate) async fn feed_query(
         &self,
-        query: market_feed::FeedQuery,
+        query: crate::feed::FeedQuery,
     ) -> Result<market_feed::FeedPage> {
         Ok(self
             .feed
@@ -70,12 +70,12 @@ impl MarketApi {
             .ok_or_else(|| {
                 crate::error::ApiError::unavailable("Activity service is not configured")
             })?
-            .query(query)
+            .query(crate::feed::resolve_query(&self.data, query).await?)
             .await?)
     }
     pub(crate) async fn feed_watch(
         &self,
-        query: market_feed::FeedQuery,
+        query: crate::feed::FeedQuery,
     ) -> Result<market_feed::FeedWatch> {
         Ok(self
             .feed
@@ -83,7 +83,7 @@ impl MarketApi {
             .ok_or_else(|| {
                 crate::error::ApiError::unavailable("Activity service is not configured")
             })?
-            .watch(query)
+            .watch(crate::feed::resolve_query(&self.data, query).await?)
             .await?)
     }
     pub fn with_portfolio(mut self, portfolio: market_portfolio::PortfolioHandle) -> Self {

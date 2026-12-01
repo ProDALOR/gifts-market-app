@@ -426,11 +426,15 @@ mod tests {
         let at = tokio::time::Instant::now();
         crate::test_support::refresh_interval().await;
         // Cold historical work must not seed the current reference or its floor cache.
-
+        let floor = serde_json::from_value::<crate::ValuationQuery>(serde_json::json!({
+            "target": {"kind":"selection","collection_id":"gift","criteria":{"models":["m"]}},
+            "currency_id":"GRAM", "strategies":["ask_floor"]
+        }))
+        .unwrap();
         let (batch, observed_at) = handle
-            .gift_batch_at(
+            .event_batch_at(
                 crate::ValuationBatchQuery {
-                    queries: vec![request(&["gift_floor"])],
+                    queries: vec![request(&["gift_floor"]), floor.clone()],
                 },
                 identity,
                 at,
@@ -445,6 +449,22 @@ mod tests {
             "18",
             "processing delay must not let the event affect its own baseline"
         );
+        let floor_value = |report: &crate::ValuationReport| {
+            let crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value)) =
+                &report.results[0]
+            else {
+                panic!("expected a selection ask floor: {:?}", report.results);
+            };
+            value.value().unwrap().to_string()
+        };
+        let crate::ValuationBatchItem::Value {
+            data: delayed_floor,
+        } = &batch.results[1]
+        else {
+            panic!("expected a delayed selection report");
+        };
+        assert_eq!(floor_value(delayed_floor), "10");
+        assert_eq!(floor_value(&handle.query(floor).await.unwrap()), "1");
         assert!(observed_at <= report.evaluated_at);
         assert_eq!(
             mark(&handle.query(request(&["gift_floor"])).await.unwrap()).as_str(),
@@ -455,7 +475,7 @@ mod tests {
             .preparations
             .load(std::sync::atomic::Ordering::Relaxed);
         let (again, _) = handle
-            .gift_batch_at(
+            .event_batch_at(
                 crate::ValuationBatchQuery {
                     queries: vec![request(&["gift_floor"])],
                 },
@@ -484,7 +504,7 @@ mod tests {
         writer.install_snapshot(replacement).unwrap();
         assert!(
             handle
-                .gift_batch_at(
+                .event_batch_at(
                     crate::ValuationBatchQuery {
                         queries: vec![request(&["gift_floor"])]
                     },

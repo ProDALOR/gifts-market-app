@@ -1,104 +1,23 @@
-.activity-filter-toggle,
-.activity-shell .activity-all {
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--ink);
-  border-radius: 9px;
-  padding: 8px 10px;
-  min-height: 36px;
-  font-size: 13px;
-  font-weight: 650;
-}
-.activity-filter-toggle {
+.activity-filter-toolbar {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  min-height: 40px;
-  width: 100%;
+  justify-content: space-between;
+  gap: 6px;
   margin-top: var(--control-gap);
 }
-.activity-filter-toggle[aria-expanded="true"] {
-  border-color: var(--accent-line);
-  background: var(--tint);
-  color: var(--accent);
-}
-.activity-filter-toggle span {
-  color: var(--accent);
-}
-.activity-shell .activity-all {
-  width: 100%;
-  margin-bottom: 8px;
-}
-.activity-shell .activity-all[aria-pressed="true"] {
-  background: var(--selection);
-  color: var(--on-selection);
-  border-color: var(--accent-line);
-}
-.activity-filters {
-  margin-top: 8px;
-}
-.activity-filters .venues {
-  margin-top: 8px;
-}
-.activity-filter-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 0;
-  margin: 6px 0 0;
-  list-style: none;
-}
-.activity-filter-summary li {
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--tint);
-  color: var(--accent);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-}
-.activity-shell .market-heading {
-  justify-content: space-between;
-  align-items: center;
-  display: flex;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.activity-mobile-heading {
-  display: none;
-}
-.activity-shell .market-heading h1,
-.activity-mobile-heading h1 {
-  position: static;
-  width: auto;
-  height: auto;
-  clip-path: none;
-  margin: 0;
-  font-size: 1.35rem;
-}
-.activity-shell .market-heading .feed-status {
-  display: flex;
+.activity-filter-toolbar > .status {
+  flex: none;
+  max-width: 45%;
 }
 .activity-tab-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
   margin-bottom: 6px;
 }
-.activity-tab-bar > .activity-tabs {
-  flex: 1 1 340px;
+.activity-tab-bar .segments > button {
+  min-width: 0;
 }
-.activity-tabs button,
-.activity-deals-sort button {
+.activity-tabs button {
   padding-inline: 4px;
   min-height: 34px;
-}
-.activity-tab-bar > .activity-deals-sort {
-  flex: 0 0 auto;
-}
-.activity-deals-sort button {
-  padding-inline: 10px;
-  white-space: nowrap;
 }
 .activity-new {
   position: sticky;
@@ -288,28 +207,8 @@
   font-size: 12px;
 }
 @media (max-width: 959px) {
-  .activity-tab-bar > .activity-tabs {
-    flex: 1 0 100%;
-  }
-  .activity-shell .market-heading {
-    display: none;
-  }
-  .activity-filter-bar {
-    display: flex;
-    gap: 10px;
-    justify-content: space-between;
-    align-items: center;
-    margin: var(--control-gap) 0 8px;
-  }
-  .activity-shell .activity-mobile-heading {
-    display: flex;
-    gap: 8px;
-    align-items: baseline;
-  }
-  .activity-filter-toggle {
-    width: auto;
-    margin: 0;
-    gap: 8px;
+  .activity-tab-bar {
+    margin-top: var(--control-gap);
   }
 }
 @media (max-width: 400px) {
@@ -348,9 +247,6 @@
     width: 100%;
     max-width: 760px;
   }
-  .activity-tabs {
-    max-width: 420px;
-  }
   .activity-row-trigger {
     grid-template-columns: 48px minmax(0, 1fr) minmax(0, auto);
     gap: 12px;
@@ -361,39 +257,8 @@
     height: 48px;
   }
 }
-.activity-filter-actions button {
-  padding: 0 12px;
-  min-height: 40px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 13px;
-  font-weight: 650;
-}
-.activity-filter-actions button:last-child {
-  border-color: var(--accent-line);
-  background: var(--selection);
-  color: var(--on-selection);
-}
-.activity-filter-actions {
-  display: flex;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-.activity-filter-actions button:disabled {
-  opacity: 0.5;
-}
 .activity-custom-events {
   margin: 2px 0 6px;
   color: var(--muted);
   font-size: 12px;
-}
-.activity-history-link {
-  align-self: flex-start;
-  color: var(--accent);
-  font-size: 12px;
-  margin: 2px 0 4px;
 }
