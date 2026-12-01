@@ -621,6 +621,18 @@ async fn protected_delay_keeps_an_older_reference_when_a_burst_reverses() {
 
 #[tokio::test(start_paused = true)]
 async fn protected_delay_keeps_a_compatible_middle_capture_after_a_burst() {
+    assert_compatible_middle_capture_survives_burst(Duration::from_secs(90)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_delay_keeps_a_compatible_capture_until_it_ages_into_the_cutoff() {
+    assert_compatible_middle_capture_survives_burst(Duration::from_secs(60)).await;
+}
+
+async fn assert_compatible_middle_capture_survives_burst(burst_at: Duration) {
+    let start = Instant::now();
+    let delay = Duration::from_secs(60);
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
     let (_dir, mut writer) = replica();
     let reader = writer.reader();
     let max_bytes = 166 * 1024;
@@ -659,7 +671,7 @@ async fn protected_delay_keeps_a_compatible_middle_capture_after_a_burst() {
         reader.0.history.retained.lock().unwrap().entries.len(),
         captures.len()
     );
-    tokio::time::advance(Duration::from_secs(55)).await;
+    tokio::time::advance(burst_at - start.elapsed()).await;
     writer
         .apply(w::Batch {
             cursor: "burst".into(),
@@ -676,11 +688,18 @@ async fn protected_delay_keeps_a_compatible_middle_capture_after_a_burst() {
         );
     }
     task.capture().unwrap();
-    let delayed = reader
-        .snapshot_for(SnapshotPolicy::Delayed { seconds: 60 })
-        .unwrap();
+    if burst_at == delay {
+        assert!(matches!(
+            reader.snapshot_for(policy),
+            Err(SnapshotError::Evicted)
+        ));
+        // The only affordable frame is still five seconds too young. It
+        // should become available without waiting for a new frame to mature.
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    let delayed = reader.snapshot_for(policy).unwrap();
     assert!(Arc::ptr_eq(&delayed.reader.view().unwrap(), &captures[1]));
-    assert!(delayed.observed_at.elapsed() >= Duration::from_secs(60));
+    assert!(delayed.observed_at.elapsed() >= delay);
     assert!(reader.0.history.retained.lock().unwrap().bytes <= max_bytes);
 }
 

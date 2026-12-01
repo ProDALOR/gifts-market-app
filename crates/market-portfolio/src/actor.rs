@@ -16,12 +16,19 @@ struct View {
     progress: usize,
     error: Option<String>,
     job: Option<SpawnHandle>,
-    next_valuation: Option<Instant>,
+    next_valuation: Option<NextValuation>,
     attempt: u64,
+}
+enum NextValuation {
+    Cooldown(Instant),
+    Retry(Instant),
 }
 impl View {
     fn due(&self) -> bool {
-        self.job.is_none() && self.next_valuation.is_none_or(|at| Instant::now() >= at)
+        self.job.is_none()
+            && self.next_valuation.as_ref().is_none_or(|next| match next {
+                NextValuation::Cooldown(at) | NextValuation::Retry(at) => Instant::now() >= *at,
+            })
     }
 }
 #[derive(Default)]
@@ -225,6 +232,8 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                 PortfolioStage::Valuing
             } else if e.error.is_some() || v.error.is_some() {
                 PortfolioStage::Failed
+            } else if matches!(v.next_valuation, Some(NextValuation::Retry(_))) {
+                PortfolioStage::Valuing
             } else if v.report.is_some() {
                 PortfolioStage::Ready
             } else {
@@ -620,11 +629,13 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                     return;
                 }
                 v.job = None;
-                // Completed/stalled scans keep their cooldown; warmup can retry without a scan.
                 let retry_after = result.as_ref().err()
-                    .and_then(market_valuation::ValuationError::retry_after)
-                    .unwrap_or(actor.config.refresh_interval);
-                v.next_valuation = Some(Instant::now() + retry_after);
+                    .and_then(market_valuation::ValuationError::retry_after);
+                let now = Instant::now();
+                v.next_valuation = Some(match retry_after {
+                    Some(delay) => NextValuation::Retry(now + delay),
+                    None => NextValuation::Cooldown(now + actor.config.refresh_interval),
+                });
                 match result {
                     Ok(report) => {
                         if v.report.as_ref().is_none_or(|old| old.items != report.items) {
@@ -635,7 +646,8 @@ impl<P: InventoryProvider, V: ValuationProvider> PortfolioActor<P, V> {
                         v.inventory = Some(valued_inventory);
                         v.error = None;
                     }
-                    Err(error) => v.error = Some(error.to_string()),
+                    Err(error) if retry_after.is_none() => v.error = Some(error.to_string()),
+                    Err(_) => v.progress = 0,
                 }
                 actor.publish(user);
             }),

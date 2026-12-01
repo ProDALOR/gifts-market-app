@@ -263,6 +263,14 @@ impl Retention {
                         return;
                     }
                 }
+                // No usable reference fits now. Keep the oldest affordable
+                // capture that can still age into a reference, even when the
+                // normal trim would discard it with the older frames.
+                for candidate in anchor + 1..remove {
+                    if self.compact(config, candidate, view, captured, false) {
+                        return;
+                    }
+                }
             }
         }
         self.entries.drain(..remove);
@@ -480,7 +488,19 @@ impl SnapshotHistoryTask {
             retained.epoch_started = None;
         }
         retained.dataset = Some(view.identity());
+        let cutoff = self
+            .config
+            .protected_delay
+            .and_then(|delay| at.checked_sub(delay));
+        let had_reference = cutoff
+            .zip(retained.entries.front())
+            .is_some_and(|(cutoff, entry)| entry.at <= cutoff);
+        let previous_captures = retained.entries.len();
         retained.entries.retain(|entry| at <= entry.expires);
+        let expired_captures = previous_captures - retained.entries.len();
+        let reference_survived_expiry = cutoff
+            .zip(retained.entries.front())
+            .is_some_and(|(cutoff, entry)| entry.at <= cutoff);
         let watermark = retained.entries.back().map_or(0, |previous| {
             previous
                 .watermark
@@ -500,6 +520,31 @@ impl SnapshotHistoryTask {
             retained.entries.push_back(entry);
         }
         retained.trim(self.config, &view, at, watermark, live);
+        if had_reference
+            && !cutoff
+                .zip(retained.entries.front())
+                .is_some_and(|(cutoff, entry)| entry.at <= cutoff)
+        {
+            let reason = if reference_survived_expiry {
+                "retention_limit"
+            } else {
+                "expired"
+            };
+            tracing::warn!(
+                reason,
+                capturing = live,
+                previous_captures,
+                expired_captures,
+                retained_captures = retained.entries.len(),
+                accounted_bytes = retained.bytes,
+                max_bytes = self.config.max_bytes,
+                max_snapshots = self.config.max_snapshots,
+                next_eligible_ms = cutoff.zip(retained.entries.front()).map(|(cutoff, entry)| {
+                    entry.at.saturating_duration_since(cutoff).as_millis()
+                }),
+                "replica lost its delayed valuation reference"
+            );
+        }
         tracing::debug!(
             snapshots = retained.entries.len(),
             accounted_bytes = retained.bytes,

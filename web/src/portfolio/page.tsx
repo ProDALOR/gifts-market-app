@@ -404,9 +404,9 @@ function PortfolioView({
   const summary = isFiltered ? rows.selection : report;
   const updatedAt = report?.evaluated_at ?? state?.inventory?.checked_at;
   const giftCount = report?.count.toLocaleString();
-  const busy =
-    !!state &&
-    ["queued", "loading_inventory", "valuing"].includes(state.progress.stage);
+  const stage = state?.progress.stage;
+  const checkingInventory = stage === "queued" || stage === "loading_inventory";
+  const busy = checkingInventory || stage === "valuing";
   const partial = state?.inventory?.complete === false;
   const error = portfolio.error || state?.error;
   const showGrid = !!user && (hasGifts || (!report && !error));
@@ -573,7 +573,7 @@ function PortfolioView({
               />
               {user && (
                 <PortfolioRefreshButton
-                  busy={busy || portfolio.refreshing}
+                  busy={checkingInventory || portfolio.refreshing}
                   ready={portfolio.ready}
                   after={state?.refresh_after}
                   refresh={() => void portfolio.refresh()}
@@ -696,15 +696,19 @@ function PortfolioView({
                   </span>
                   {busy && (
                     <progress
-                      aria-label="Portfolio check progress"
+                      aria-label={
+                        stage === "valuing"
+                          ? "Portfolio valuation progress"
+                          : "Portfolio check progress"
+                      }
                       max={
-                        state?.progress.stage === "valuing"
-                          ? state.progress.collectibles
+                        stage === "valuing"
+                          ? state?.progress.collectibles
                           : (state?.progress.total ?? undefined)
                       }
                       value={
-                        state?.progress.stage === "valuing"
-                          ? state.progress.valued
+                        stage === "valuing"
+                          ? state?.progress.valued || undefined
                           : state?.progress.total
                             ? state.progress.checked
                             : undefined

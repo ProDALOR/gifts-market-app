@@ -191,7 +191,7 @@ async fn temporary_valuation_warmup_retries_without_refetching_or_publishing_an_
             currency: market_gifts::CurrencyId,
             progress: tokio::sync::watch::Sender<usize>,
         ) -> Result<Arc<InventoryValuation>, market_valuation::ValuationError> {
-            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) < 2 {
                 return Err(market_valuation::ValuationError::not_enough_data(
                     "Delayed valuation is warming up",
                 )
@@ -217,12 +217,7 @@ async fn temporary_valuation_warmup_retries_without_refetching_or_publishing_an_
     let mut watch = service.handle.watch(query(7, "GRAM")).await.unwrap();
     calls(&source, 1).await;
     source.reply(0, Ok(page(&["1", "2"], None, 2)));
-    let warming = stage(&mut watch, PortfolioStage::Failed).await;
-    assert!(warming.error.as_ref().unwrap().contains("warming up"));
-    assert!(
-        warming.valuation.is_none(),
-        "warmup is not a completed zero/unpriced portfolio"
-    );
+    stage(&mut watch, PortfolioStage::Valuing).await;
     drop(watch);
     tokio::time::sleep(Duration::from_millis(1050)).await;
     assert_eq!(
@@ -230,10 +225,19 @@ async fn temporary_valuation_warmup_retries_without_refetching_or_publishing_an_
         1,
         "unwatched warmup does not poll"
     );
+    let warming = service.handle.cached(query(7, "GRAM")).await.unwrap();
+    assert_eq!(warming.progress.stage, PortfolioStage::Valuing);
+    assert_eq!(warming.progress.collectibles, 2);
+    assert!(warming.error.is_none());
+    assert!(warming.refresh_after.is_some());
+    assert!(
+        warming.valuation.is_none(),
+        "warmup does not publish an estimate before the market snapshot is available"
+    );
     let mut watch = service.handle.watch(query(7, "GRAM")).await.unwrap();
     let ready = stage(&mut watch, PortfolioStage::Ready).await;
     assert_eq!(ready.valuation.as_ref().unwrap().priced, 2);
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(
         source.count(),
         1,
@@ -242,7 +246,7 @@ async fn temporary_valuation_warmup_retries_without_refetching_or_publishing_an_
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         attempts.load(Ordering::SeqCst),
-        2,
+        3,
         "successful valuation retains the normal cooldown"
     );
     service.task.shutdown().await.unwrap();

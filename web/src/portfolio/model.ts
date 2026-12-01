@@ -91,6 +91,7 @@ export function progressText(state?: PortfolioState) {
     case "loading_inventory":
       return `${p.checked.toLocaleString()}${p.total != null ? ` of ${p.total.toLocaleString()}` : ""} gifts checked`;
     case "valuing":
+      if (!p.valued) return "Preparing estimate…";
       return `${p.valued.toLocaleString()} of ${p.collectibles.toLocaleString()} gifts valued`;
     case "failed":
       return state?.error || "Refresh failed";

@@ -82,6 +82,7 @@ pub(super) fn render_page(
             Some(total) => format!("{} of {total} gifts checked", state.progress.checked),
             None => format!("{} gifts checked", state.progress.checked),
         },
+        PortfolioStage::Valuing if state.progress.valued == 0 => "Preparing estimate…".into(),
         PortfolioStage::Valuing => format!(
             "{} of {} gifts valued",
             state.progress.valued, state.progress.collectibles

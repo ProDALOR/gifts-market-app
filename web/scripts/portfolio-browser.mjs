@@ -512,6 +512,31 @@ try {
       .locator(".portfolio-progress")
       .filter({ hasText: "100 of 700" })
       .waitFor();
+    send(peer, {
+      type: "portfolio.progress",
+      id: watchId,
+      refresh_id: 1,
+      refresh_after: new Date(Date.now() + 240_000).toISOString(),
+      progress: {
+        stage: "valuing",
+        checked: 700,
+        total: 700,
+        valued: 0,
+        collectibles: 700,
+      },
+    });
+    await page.getByText("Preparing estimate…", { exact: true }).waitFor();
+    const valuationProgress = page.getByRole("progressbar", {
+      name: "Portfolio valuation progress",
+    });
+    assert.equal(await valuationProgress.getAttribute("value"), null);
+    const recheck = page.getByRole("button", { name: "Refresh gifts" });
+    assert.equal(await recheck.isDisabled(), true);
+    assert.equal(await recheck.getAttribute("aria-busy"), "false");
+    assert.match(await recheck.getAttribute("title"), /Recheck available in/);
+    assert.equal(await page.locator(".portfolio-content [role=alert]").count(), 0);
+    assert.equal(pageReads.length, 0);
+    assert.equal(refreshCount, 0);
     report = state(7, 700);
     report.inventory.checked_at = "2026-11-20T00:00:00Z";
     holdPages = true;
@@ -1201,11 +1226,7 @@ try {
     await allGifts.click();
     assert.equal(await allGifts.getAttribute("aria-pressed"), "true");
     assert.match(
-      await allGifts.evaluate(
-        (el) =>
-          document.getElementById(el.getAttribute("aria-describedby"))
-            .textContent,
-      ),
+      await allGifts.getAttribute("aria-description"),
       /gifts in this portfolio/,
     );
     assert.equal(
