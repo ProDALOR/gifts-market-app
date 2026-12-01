@@ -2319,6 +2319,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

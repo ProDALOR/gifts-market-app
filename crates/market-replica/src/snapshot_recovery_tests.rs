@@ -181,6 +181,27 @@ fn concurrent_readers_observe_matching_catalog_orders_history_and_checkpoint() {
     verify(&writer.reader(), "generation-8", "generation-8-cursor", "1");
 }
 
+fn crash_replica_at(phase: &str, directory: &Path) {
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "snapshot_recovery_tests::crash_child",
+            "--test-threads=1",
+        ])
+        .env("MARKET_REPLICA_CRASH_PHASE", phase)
+        .env("MARKET_REPLICA_CRASH_DIRECTORY", directory)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(86),
+        "{phase}: stdout={} stderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
 #[test]
 fn process_crashes_recover_a_complete_old_or_new_replica_at_every_boundary() {
     for phase in [
@@ -192,24 +213,7 @@ fn process_crashes_recover_a_complete_old_or_new_replica_at_every_boundary() {
         "live",
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "snapshot_recovery_tests::crash_child",
-                "--test-threads=1",
-            ])
-            .env("MARKET_REPLICA_CRASH_PHASE", phase)
-            .env("MARKET_REPLICA_CRASH_DIRECTORY", directory.path())
-            .output()
-            .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(86),
-            "{phase}: stdout={} stderr={}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
+        crash_replica_at(phase, directory.path());
         let writer = ReplicaWriter::open(directory.path(), "crash-test").unwrap();
         assert_eq!(writer.reader().status().state, SyncState::Stale);
         let expected = if matches!(phase, "building" | "finalized" | "private-batch") {
@@ -234,6 +238,47 @@ fn process_crashes_recover_a_complete_old_or_new_replica_at_every_boundary() {
 }
 
 #[test]
+fn database_repair_logs_progress_and_reopens_the_committed_replica() {
+    let directory = tempfile::tempdir().unwrap();
+    crash_replica_at("unclean-close", directory.path());
+    let open_with_logs = || {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+        let writer = tracing::subscriber::with_default(subscriber, || {
+            ReplicaWriter::open(directory.path(), "crash-test").unwrap()
+        });
+        (writer, std::fs::read_to_string(output.path()).unwrap())
+    };
+
+    let (writer, logs) = open_with_logs();
+    let progress: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("replica database repair progress"))
+        .collect();
+    assert!(progress.len() >= 2, "{logs}");
+    assert!(progress[0].contains("progress_percent=0"), "{logs}");
+    assert!(
+        progress.last().unwrap().contains("progress_percent=90"),
+        "{logs}"
+    );
+    assert!(
+        progress.iter().all(|line| line.contains("elapsed_ms=")),
+        "{logs}"
+    );
+    verify(&writer.reader(), "old", "old-cursor", "1");
+    drop(writer);
+
+    let (writer, logs) = open_with_logs();
+    assert!(logs.contains("replica storage validated"), "{logs}");
+    assert!(!logs.contains("replica database repair progress"), "{logs}");
+    verify(&writer.reader(), "old", "old-cursor", "1");
+}
+
+#[test]
 #[ignore = "subprocess helper; called by the crash-recovery test"]
 fn crash_child() {
     let Ok(phase) = std::env::var("MARKET_REPLICA_CRASH_PHASE") else {
@@ -242,6 +287,11 @@ fn crash_child() {
     let directory = std::env::var_os("MARKET_REPLICA_CRASH_DIRECTORY").unwrap();
     let mut writer = ReplicaWriter::open(Path::new(&directory), "crash-test").unwrap();
     install(&mut writer, "old");
+    if phase == "unclean-close" {
+        // Finish a normal redb commit, then skip the clean database close.
+        writer.store.apply(&[], Some("old-cursor")).unwrap();
+        std::process::exit(86);
+    }
     let builder = build(&mut writer, "new");
     if phase == "building" {
         std::process::exit(86);

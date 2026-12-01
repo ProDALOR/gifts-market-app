@@ -183,7 +183,16 @@ impl Store {
         .map_err(failure)?;
         let started = Instant::now();
         tracing::info!("opening replica database");
-        let database = Database::create(path).map_err(failure)?;
+        let database = Database::builder()
+            .set_repair_callback(move |repair| {
+                tracing::info!(
+                    progress_percent = repair.progress() * 100.0,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "replica database repair progress"
+                );
+            })
+            .create(path)
+            .map_err(failure)?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             "replica database opened"

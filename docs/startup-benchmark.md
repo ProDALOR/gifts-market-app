@@ -98,3 +98,18 @@ Media initialization checks cancellation between files, hashes and cache removal
 Startup failures after service creation explicitly stop and drain supervised actors/workers and shared reads. The supervisor also cancels on drop as a fallback. Shutdown drains accepted persistence work and releases a replication worker that was never started. Explicitly pinned library readers still own their snapshots/database handles until dropped; shutdown does not invalidate a snapshot by forcibly closing its database.
 
 Regression tests cover early signals, waiting for cleanup, preservation of shutdown errors, cancellation/abandonment while the directory lock is held, interrupted rank repair and state restore, retry after media scanning stops, startup configuration failure, shutdown before replication starts, and queued cleanup after its last async owner disappears.
+
+## redb crash recovery
+
+Startup logs report redb's estimated repair progress and elapsed time at native repair milestones. The estimate can stay fixed during a checksum or allocator scan. The regression test exits a subprocess after a durable commit, checks that the next open logs repair progress and verifies the stored replica and checkpoint. The following clean open exercises the regular startup path.
+
+Local release medians from three trials with redb 4.6.0 on a disposable 285 MB database. Each trial populated 240,000 rows of 512 bytes, then timed commits of 100 updates plus a cursor. Crash cases exited after the final commit without closing the database. Reopen timing starts in a separate process with the filesystem cache still warm and excludes app index restore. Every case verified the row count, latest payload and committed cursor.
+
+| Commit and shutdown | Median commit | Median reopen | Full repair |
+| --- | ---: | ---: | --- |
+| Regular commits, process exit | 4.96 ms | 120.62 ms | Yes |
+| Quick-repair commits, process exit | 9.70 ms | 7.62 ms | No |
+| Quick repair with one final regular commit, process exit | 9.76 ms | 114.00 ms | Yes |
+| Regular commits, clean close | 4.91 ms | 4.00 ms | No |
+
+A clean close persists allocator metadata. For routine deployments, allow enough container stop time for accepted writes to drain and redb to close. The deployment template allows 15 seconds. A 60-second grace period is a starting point if shutdown is being cut short. Quick repair also persists allocator metadata and uses two-phase commits. It nearly doubled the median commit time in this fixture. The app keeps its existing commit policy. [redb repair callback](https://docs.rs/redb/4.6.0/redb/struct.Builder.html#method.set_repair_callback) · [redb quick repair](https://docs.rs/redb/4.6.0/redb/struct.WriteTransaction.html#method.set_quick_repair)
