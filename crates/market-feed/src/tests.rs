@@ -843,3 +843,92 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_a_deal_watch() {
     assert!(refresh.upgrade().is_none());
     rig.finish().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn deals_pick_cheapest_eligible_ask_per_currency_and_fall_back_after_retraction() {
+    let mut rig = RunningFeed::new(Default::default()).await;
+    rig.start();
+    let mut activity = rig
+        .feed
+        .watch(FeedQuery {
+            include_valuation: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ask = |id: &str, price: &str, venue: &str, currency: &str| {
+        let mut entity = (*order(id, price, 1)).clone();
+        let Some(w::entity::Entity::Order(raw)) = &mut entity.entity else {
+            unreachable!()
+        };
+        raw.item_id = Some("same-collectible".into());
+        let book = raw.book.as_mut().unwrap();
+        book.venue_id = venue.into();
+        book.currency_id = currency.into();
+        w::Change {
+            change: Some(w::change::Change::Upsert(entity)),
+        }
+    };
+    rig.apply(
+        "market-asks",
+        vec![
+            ask("expensive", "10", "first", "GRAM"),
+            ask("cheap", "8", "second", "GRAM"),
+            ask("tie", "8", "third", "GRAM"),
+            ask("stars", "3", "first", "XTR"),
+            ask("unpriced", "2", "fourth", "GRAM"),
+        ],
+    );
+    for event in &activity.changed().await.unwrap().events {
+        event
+            .valuation
+            .set(FeedValuation::Value {
+                estimate: "12".into(),
+                observed_at: event.observed_at,
+                discount_percent: if event.order.id.as_str() == "unpriced" {
+                    "0"
+                } else {
+                    "10"
+                }
+                .into(),
+            })
+            .unwrap();
+    }
+    let query = FeedQuery {
+        filters: FeedFilters {
+            below_estimate: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut deals = rig.feed.watch(query.clone()).await.unwrap();
+    let order_ids = |page: &FeedPage| {
+        page.events
+            .iter()
+            .map(|event| event.order.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order_ids(deals.current()), ["tie", "stars"]);
+    let one_venue = rig
+        .feed
+        .query(FeedQuery {
+            filters: FeedFilters {
+                venues: vec!["first".into()],
+                ..query.filters.clone()
+            },
+            ..query
+        })
+        .await
+        .unwrap();
+    assert_eq!(order_ids(&one_venue), ["expensive", "stars"]);
+
+    // A quiet reprice makes the advertised quote invalid without emitting a reprice event.
+    rig.apply("price-changed", vec![ask("tie", "8.08", "third", "GRAM")]);
+    assert_eq!(
+        order_ids(deals.changed().await.unwrap()),
+        ["cheap", "stars"]
+    );
+    drop(activity);
+    drop(deals);
+    rig.finish().await;
+}

@@ -9,6 +9,8 @@ import {
   discount,
   activityTime,
   activityRows,
+  dealRows,
+  dealRowKey,
   activityLabel,
   normalizeActivityFilters,
 } from "../src/activity/model.ts";
@@ -450,29 +452,79 @@ test("viewing older rows queues arrivals across paging and reconnect", async () 
   assert.equal(state().pendingCount, 0);
 });
 
-test("below-estimate updates replace eligibility while keeping new asks queued", () => {
+function dealEvent(n: number, giftNumber = n): ActivityEvent {
+  const row = event(n);
+  assert.ok(row.order.target.kind === "gift");
+  row.order.target = {
+    ...row.order.target,
+    id: `gift-${giftNumber}`,
+    number: giftNumber,
+  };
+  return row;
+}
+
+test("deal snapshots replace quotes for visible gifts and queue newly eligible gifts", () => {
   const s = setup();
   s.controller.start({ ...emptyFilters(), below_estimate: true });
-  s.send("feed.snapshot", page([1, 2], 2));
+  const first = dealEvent(1);
+  const second = dealEvent(2);
+  const secondNewQuote = dealEvent(3, 2);
+  secondNewQuote.order.book = {
+    ...secondNewQuote.order.book,
+    venue_id: "another",
+  };
+  const newGift = dealEvent(4);
+  assert.equal(dealRowKey(second), dealRowKey(secondNewQuote));
+  s.send("feed.snapshot", { ...page([], 2), events: [first, second] });
   s.controller.setPaused(true);
-  s.send("feed.events", page([2, 3], 3));
+  s.send("feed.events", { ...page([], 4), events: [secondNewQuote, newGift] });
   const state = () => s.controller.getSnapshot();
   assert.deepEqual(
     state().events.map((item) => item.id),
-    [cursor(2)],
+    [cursor(3)],
   );
   assert.equal(state().pendingCount, 1);
   s.reconnect();
   assert.equal(s.remembered, null);
-  s.send("feed.snapshot", page([3, 4], 4));
+  const newSibling = dealEvent(5);
+  s.send("feed.snapshot", { ...page([], 5), events: [newGift, newSibling] });
   assert.deepEqual(state().events, []);
   assert.equal(state().pendingCount, 2);
   s.controller.reveal();
   assert.deepEqual(
     state().events.map((item) => item.id),
-    [4, 3].map(cursor),
+    [5, 4].map(cursor),
   );
   assert.equal(state().hasMore, false);
+});
+
+test("best deals balance discount and age while newest ranks by observation time", () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const make = (id: number, discount: string, age: number): ActivityEvent => {
+    const row = dealEvent(id);
+    row.observed_at = new Date(now - age * 60_000).toISOString();
+    row.valuation = {
+      status: "value",
+      estimate: "10",
+      discount_percent: discount,
+      observed_at: row.observed_at,
+    };
+    return row;
+  };
+  const deals = [make(1, "30", 25), make(2, "25", 20), make(3, "20", 2)];
+  assert.deepEqual(
+    dealRows(deals, "best", now).map((row) => row.event.id),
+    [1, 3, 2].map(cursor),
+  );
+  assert.deepEqual(
+    dealRows(deals, "newest", now).map((row) => row.event.id),
+    [3, 2, 1].map(cursor),
+  );
+  const similarlyDiscounted = [make(1, "20", 25), make(3, "20", 2)];
+  assert.equal(
+    dealRows(similarlyDiscounted, "best", now)[0].event.id,
+    cursor(3),
+  );
 });
 
 test("burst headers only combine adjacent events in the same scope and direction", () => {

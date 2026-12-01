@@ -7,13 +7,13 @@ import {
   emptyFilters,
   normalizeActivityFilters,
 } from "./model.ts";
-import type { ActivityFilters, ActivityKind } from "./model.ts";
+import type { ActivityFilters, ActivityKind, DealSort } from "./model.ts";
 export type ActivityChoice = {
   collection: string;
   venue: string;
   traits: TraitFilters;
   kinds: ActivityKind[];
-  belowEstimate?: boolean;
+  deals?: DealSort;
   error?: string;
 };
 export function readActivityChoice(params: URLSearchParams): ActivityChoice {
@@ -27,6 +27,11 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
     const { filters, gift, period } = selectionFromParams(params);
     if (params.getAll("events").length > 1)
       throw Error("Repeated event filter");
+    if (params.getAll("deals").length > 1) throw Error("Repeated deal sort");
+    const sort = params.get("deals");
+    if (sort !== null && sort !== "best" && sort !== "newest")
+      throw Error("Unknown deal sort");
+    const deals = sort ?? (params.get("below") === "1" ? "best" : undefined);
     const kinds = params.get("events")?.split(",") ?? [];
     if (kinds.some((kind) => !Object.hasOwn(activityKinds, kind)))
       throw Error("Unknown event type");
@@ -40,8 +45,8 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
         backdrops: filters.backdrops,
         patterns: filters.patterns,
       },
-      kinds: [...new Set(kinds)] as ActivityKind[],
-      ...(params.get("below") === "1" ? { belowEstimate: true } : {}),
+      kinds: deals ? [] : ([...new Set(kinds)] as ActivityKind[]),
+      ...(deals ? { deals } : {}),
     };
   } catch (error) {
     return {
@@ -64,8 +69,8 @@ export function activityParams(choice: ActivityChoice, currency: string) {
     },
   });
   params.delete("mode");
-  if (choice.belowEstimate) params.set("below", "1");
-  if (choice.kinds.length)
+  if (choice.deals) params.set("deals", choice.deals);
+  else if (choice.kinds.length)
     params.set("events", [...new Set(choice.kinds)].sort().join(","));
   return params;
 }
@@ -92,14 +97,13 @@ export function activityFilters(
     collections: collection ? [collection] : [],
     currencies: [currency],
     venues: choice.venue ? [choice.venue] : [],
-    kinds: choice.belowEstimate
+    kinds: choice.deals
       ? ["listed", "repriced"]
       : choice.kinds.length
         ? choice.kinds
         : activityTabs.Latest,
-    significant_only:
-      !choice.belowEstimate && activityTab(choice.kinds) === "Latest",
-    below_estimate: choice.belowEstimate === true,
+    significant_only: !choice.deals && activityTab(choice.kinds) === "Latest",
+    below_estimate: Boolean(choice.deals),
     models: traits.models || [],
     backdrops: traits.backdrops || [],
     patterns: traits.patterns || [],

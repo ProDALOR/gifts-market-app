@@ -85,12 +85,20 @@
   gap: 6px;
   margin-bottom: 6px;
 }
-.activity-tabs {
+.activity-tab-bar > .activity-tabs {
   flex: 1 1 340px;
 }
-.activity-tabs button {
+.activity-tabs button,
+.activity-deals-sort button {
   padding-inline: 4px;
   min-height: 34px;
+}
+.activity-tab-bar > .activity-deals-sort {
+  flex: 0 0 auto;
+}
+.activity-deals-sort button {
+  padding-inline: 10px;
+  white-space: nowrap;
 }
 .activity-new {
   position: sticky;
@@ -280,6 +288,9 @@
   font-size: 12px;
 }
 @media (max-width: 959px) {
+  .activity-tab-bar > .activity-tabs {
+    flex: 1 0 100%;
+  }
   .activity-shell .market-heading {
     display: none;
   }
@@ -303,7 +314,7 @@
 }
 @media (max-width: 400px) {
   .activity-row-trigger {
-    grid-template-columns: 42px minmax(0, 1fr) minmax(0, 42%);
+    grid-template-columns: 42px minmax(0, 1fr) minmax(0, 44%);
     grid-template-rows: auto auto;
     row-gap: 0;
   }
@@ -326,6 +337,10 @@
   .activity-meta {
     font-size: 11px;
   }
+  .activity-discount {
+    font-size: 10px;
+    white-space: nowrap;
+  }
 }
 @media (min-width: 960px) {
   .activity-shell .market-results {
@@ -346,7 +361,6 @@
     height: 48px;
   }
 }
-.activity-deals-toggle,
 .activity-filter-actions button {
   padding: 0 12px;
   min-height: 40px;
@@ -357,7 +371,6 @@
   font-size: 13px;
   font-weight: 650;
 }
-.activity-deals-toggle[aria-pressed="true"],
 .activity-filter-actions button:last-child {
   border-color: var(--accent-line);
   background: var(--selection);

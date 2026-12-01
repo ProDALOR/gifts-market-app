@@ -45,8 +45,9 @@ import {
   activityTabs,
   activityTime,
   discount,
+  dealRows,
 } from "./model";
-import type { ActivityEvent, ActivityRow } from "./model";
+import type { ActivityEvent, ActivityRow, DealSort } from "./model";
 import "./activity.css";
 import {
   activityFilters,
@@ -54,6 +55,14 @@ import {
   readActivityChoice,
 } from "./selection";
 import type { ActivityChoice } from "./selection";
+const feedTabs = [
+  ...(Object.keys(activityTabs) as (keyof typeof activityTabs)[]),
+  "Deals",
+] as const;
+const dealSorts = { best: "Best deals", newest: "Newest" } satisfies Record<
+  DealSort,
+  string
+>;
 const keyOf = (row: ActivityRow) => row.key;
 const SALE_MAX_AGE = 60 * 60 * 1000;
 const emptyOptions: ReadonlyMap<string, CatalogOption> = new Map();
@@ -166,18 +175,20 @@ export function FeedPage({ context }: { context: TelegramContext }) {
   );
   const filters = selection.filters;
   const feed = useActivity(filters);
-  const tab = choice.belowEstimate ? "Listings" : activityTab(choice.kinds);
+  const tab = choice.deals ? "Deals" : activityTab(choice.kinds);
   const rows = useMemo(
     () =>
-      activityRows(
-        feed.events.filter(
-          (event) =>
-            event.kind !== "sold" ||
-            Date.parse(activityTime(event)) >= now - SALE_MAX_AGE,
-        ),
-        expanded,
-      ),
-    [feed.events, expanded, now],
+      choice.deals
+        ? dealRows(feed.events, choice.deals, now)
+        : activityRows(
+            feed.events.filter(
+              (event) =>
+                event.kind !== "sold" ||
+                Date.parse(activityTime(event)) >= now - SALE_MAX_AGE,
+            ),
+            expanded,
+          ),
+    [feed.events, expanded, now, choice.deals],
   );
   useLayoutEffect(() => {
     const refresh = () =>
@@ -490,41 +501,48 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 role="group"
                 aria-label="Activity type"
               >
-                {(
-                  Object.keys(activityTabs) as (keyof typeof activityTabs)[]
-                ).map((name) => (
+                {feedTabs.map((name) => (
                   <button
                     key={name}
                     className={name === tab ? "active" : ""}
                     aria-pressed={name === tab}
                     onClick={() => {
-                      if (name !== tab)
-                        change({
-                          ...choice,
-                          belowEstimate: false,
-                          kinds: name === "Latest" ? [] : activityTabs[name],
-                        });
+                      if (name === tab) return;
+                      change({
+                        ...choice,
+                        deals: name === "Deals" ? "best" : undefined,
+                        kinds:
+                          name === "Latest" || name === "Deals"
+                            ? []
+                            : activityTabs[name],
+                      });
                     }}
                   >
                     {name}
                   </button>
                 ))}
               </div>
-              {tab === "Listings" && (
-                <button
-                  type="button"
-                  className="activity-deals-toggle"
-                  aria-pressed={choice.belowEstimate === true}
-                  onClick={() =>
-                    change({
-                      ...choice,
-                      belowEstimate: !choice.belowEstimate,
-                      kinds: activityTabs.Listings,
-                    })
-                  }
+              {choice.deals && (
+                <div
+                  className="segments activity-deals-sort"
+                  role="group"
+                  aria-label="Deal sort"
                 >
-                  Below estimate
-                </button>
+                  {(Object.keys(dealSorts) as DealSort[]).map((sort) => (
+                    <button
+                      key={sort}
+                      type="button"
+                      className={choice.deals === sort ? "active" : ""}
+                      aria-pressed={choice.deals === sort}
+                      onClick={() => {
+                        if (choice.deals !== sort)
+                          change({ ...choice, deals: sort });
+                      }}
+                    >
+                      {dealSorts[sort]}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
             {tab === "Custom" && (
@@ -622,7 +640,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               {feed.ready && !rows.length && (
                 <div className="empty" role="status">
                   <strong>
-                    {choice.belowEstimate
+                    {choice.deals
                       ? "No recent active asks below estimate"
                       : "No matching activity yet"}
                   </strong>
@@ -676,7 +694,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
             removed={
               selected.kind === "removed" ||
               selected.kind === "bid_removed" ||
-              (choice.belowEstimate === true &&
+              (choice.deals &&
                 !feed.events.some((event) => event.id === selected.id))
             }
             close={() => setSelected(undefined)}

@@ -1,6 +1,6 @@
 //! Periodic snapshots of eligible asks. The activity stream remains append-only for normal watches.
 use crate::{Activity, FeedError, FeedFilters, FeedHandle, FeedPage, FeedQuery, FeedValuation};
-use market_gifts::GiftOrderKind;
+use market_gifts::{GiftOrderKind, GiftTarget};
 use market_hub_protocol::wire as w;
 use market_replica::ReplicaReader;
 use rust_decimal::Decimal;
@@ -84,6 +84,33 @@ pub(crate) fn below_estimate(event: &Activity) -> bool {
         event.valuation.get(),
         Some(FeedValuation::Value { discount_percent, .. }) if Decimal::from_str_exact(discount_percent).is_ok_and(|discount| discount > Decimal::ZERO)
     )
+}
+
+/// Choose the cheapest eligible quote per collectible and currency. Keep
+/// chronological order for transport and prefer the newer event on a price tie.
+pub(crate) fn retain_cheapest(candidates: &mut Vec<Arc<Activity>>) {
+    if candidates.len() < 2 {
+        return;
+    }
+    let mut winners = HashMap::with_capacity(candidates.len());
+    for (index, event) in candidates.iter().enumerate() {
+        let order = &event.order;
+        let GiftTarget::Gift { gift } = &order.target else {
+            continue;
+        };
+        let key = (&order.book.collection_id, &gift.id, &order.book.currency_id);
+        let price = order.price.decimal();
+        let winner = winners.entry(key).or_insert((price, index));
+        if price <= winner.0 {
+            *winner = (price, index);
+        }
+    }
+    let mut keep = vec![false; candidates.len()];
+    for (_, index) in winners.into_values() {
+        keep[index] = true;
+    }
+    let mut keep = keep.into_iter();
+    candidates.retain(|_| keep.next().unwrap_or(false));
 }
 
 /// Compare with one live publication. Price, gift and venue must still describe the advertised quote.

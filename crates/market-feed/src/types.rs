@@ -69,7 +69,8 @@ pub struct FeedFilters {
     #[serde(skip_serializing_if = "is_false")]
     #[cfg_attr(feature = "schema", schema(required = false))]
     pub significant_only: bool,
-    /// Latest active, positively discounted asks among up to limit recent candidate quotes.
+    /// Cheapest active, positively discounted ask per gift and currency among up to
+    /// limit recent candidate quotes.
     #[serde(skip_serializing_if = "is_false")]
     #[cfg_attr(feature = "schema", schema(required = false))]
     pub below_estimate: bool,

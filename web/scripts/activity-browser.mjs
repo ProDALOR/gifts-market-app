@@ -122,6 +122,13 @@ const event = (n, kind = "listed") => ({
     observed_at: new Date(Date.now() - 60000).toISOString(),
   },
 });
+const deal = (n, price, percent, minutes) => {
+  const row = event(n, "repriced");
+  row.order.price = price;
+  row.observed_at = new Date(Date.now() - minutes * 60_000).toISOString();
+  row.valuation.discount_percent = percent;
+  return row;
+};
 const pageData = (events, checkpoint, more = false) => ({
   events,
   cursor: cursor(checkpoint),
@@ -263,7 +270,10 @@ try {
             type: "feed.snapshot",
             id: frame.id,
             data: frame.params.filters.below_estimate
-              ? pageData([event(201, "repriced")], 201)
+              ? pageData(
+                  [deal(201, "7", "30", 25), deal(202, "8", "20", 2)],
+                  202,
+                )
               : frame.params.after
                 ? pageData([], 150)
                 : pageData(
@@ -634,24 +644,69 @@ try {
         nodes.every((node) => node.scrollWidth <= node.clientWidth + 1),
       );
     assert.ok(cellsFit, "Event labels and discounts fit compact rows");
-    const below = page.getByRole("button", {
-      name: "Below estimate",
-      exact: true,
+    const dealsTab = page.getByRole("button", { name: "Deals", exact: true });
+    const best = page.getByRole("button", { name: "Best deals", exact: true });
+    const newest = page.getByRole("button", { name: "Newest", exact: true });
+    assert.equal(await best.count(), 0);
+    await dealsTab.click();
+    await page.waitForURL(/deals=best/);
+    await page.getByText("30% below estimate", { exact: true }).waitFor();
+    const firstDeal = page.locator(".activity-row-trigger").first();
+    assert.match(await firstDeal.textContent(), /#201/);
+    assert.ok(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    );
+    assert.ok(
+      await page.locator(".activity-tab-bar .segments").evaluateAll((groups) =>
+        groups.every((group) => {
+          const bounds = group.getBoundingClientRect();
+          return [...group.querySelectorAll("button")].every((button) => {
+            const rect = button.getBoundingClientRect();
+            return (
+              rect.left >= bounds.left - 1 &&
+              rect.right <= bounds.right + 1 &&
+              button.scrollWidth <= button.clientWidth + 1
+            );
+          });
+        }),
+      ),
+      "All Feed tabs and deal sort buttons remain visible",
+    );
+    await page.screenshot({
+      path: join(output, `feed-deals-${viewport.width}.png`),
     });
-    assert.equal(await below.count(), 0);
-    await page.getByRole("button", { name: "Listings", exact: true }).click();
-    await below.click();
-    await page.waitForURL(/below=1/);
-    await page.getByText("20% below estimate", { exact: true }).waitFor();
+    const dealsWatchCount = watches.length;
     assert.equal(watches.at(-1).params.filters.below_estimate, true);
-    assert.equal(await below.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(watches.at(-1).params.filters.venues, ["venue"]);
+    assert.equal(await dealsTab.getAttribute("aria-pressed"), "true");
+    assert.equal(await best.getAttribute("aria-pressed"), "true");
+    await newest.click();
+    await page.waitForURL(/deals=newest/);
+    assert.match(await firstDeal.textContent(), /#202/);
+    assert.equal(await newest.getAttribute("aria-pressed"), "true");
+    assert.equal(
+      watches.length,
+      dealsWatchCount,
+      "Sorts reuse the same Feed watch",
+    );
     send(live.socket, {
       type: "feed.events",
       id: live.id,
-      data: pageData([], 202),
+      data: pageData([deal(201, "7", "30", 25)], 203),
+    });
+    await page
+      .getByText("20% below estimate", { exact: true })
+      .waitFor({ state: "hidden" });
+    assert.match(await firstDeal.textContent(), /#201/);
+    send(live.socket, {
+      type: "feed.events",
+      id: live.id,
+      data: pageData([], 204),
     });
     await page.getByText("No recent active asks below estimate").waitFor();
-    await below.click();
+    await page.getByRole("button", { name: "Listings", exact: true }).click();
     await page.locator(".activity-row").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
     const last = live.id;

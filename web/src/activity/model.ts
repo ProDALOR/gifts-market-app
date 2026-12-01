@@ -4,6 +4,7 @@ export type ActivityKind = ActivityEvent["kind"];
 export type ActivityFilters = components["schemas"]["FeedFilters"];
 export type ActivityPage = components["schemas"]["FeedResponse"];
 export type ActivityQuery = components["schemas"]["FeedQuery"];
+export type DealSort = "best" | "newest";
 export const activityKinds: Record<ActivityKind, string> = {
   listed: "Listed",
   repriced: "Repriced",
@@ -132,6 +133,39 @@ export function activityLabel(event: ActivityEvent): string {
 export type ActivityRow =
   | { key: string; event: ActivityEvent; nested?: boolean }
   | { key: string; event: ActivityEvent; count: number; expanded: boolean };
+
+/** Keep a gift's place when a different eligible marketplace supplies its best ask. */
+export function dealRowKey(event: ActivityEvent) {
+  const { target, book } = event.order;
+  return target.kind === "gift"
+    ? "deal:" +
+        JSON.stringify([book.collection_id, book.currency_id, target.id])
+    : event.id;
+}
+
+export function dealRows(
+  events: readonly ActivityEvent[],
+  sort: DealSort,
+  now: number,
+): ActivityRow[] {
+  const ranked = events.map((event) => {
+    const observed = Date.parse(event.observed_at);
+    const seen = Number.isFinite(observed) ? observed : 0;
+    const minutes = Math.max(0, now - seen) / 60_000;
+    const percent =
+      event.valuation?.status === "value"
+        ? Number(event.valuation.discount_percent)
+        : 0;
+    const score = Number.isFinite(percent)
+      ? percent * (0.5 + 0.5 * 2 ** (-minutes / 15))
+      : 0;
+    return { event, seen, score };
+  });
+  ranked.sort(
+    (a, b) => (sort === "best" ? b.score - a.score : 0) || b.seen - a.seen,
+  );
+  return ranked.map(({ event }) => ({ key: dealRowKey(event), event }));
+}
 
 function canGroup(event: ActivityEvent) {
   return event.kind !== "updated";

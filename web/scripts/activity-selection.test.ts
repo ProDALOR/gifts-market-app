@@ -72,11 +72,22 @@ test("scoped native IDs and resolved aliases work; unresolved aliases and oversi
   );
 });
 
-test("links preserve the below-estimate filter and constrain it to ask events", () => {
-  const selected = { ...choice(), belowEstimate: true };
-  const decoded = readActivityChoice(activityParams(selected, "GRAM"));
-  assert.equal(decoded.belowEstimate, true);
-  const filters = activityFilters(decoded, "gift", "GRAM");
+test("Deals sorts remain local to one query and legacy links open the Best deals view", () => {
+  const best = readActivityChoice(
+    new URLSearchParams("below=1&events=repriced"),
+  );
+  assert.equal(best.deals, "best");
+  assert.deepEqual(best.kinds, []);
+  const newest = { ...choice(), deals: "newest" as const };
+  const params = activityParams(newest, "GRAM");
+  assert.equal(params.has("below"), false);
+  assert.equal(readActivityChoice(params).deals, "newest");
+  const filters = activityFilters(newest, "gift", "GRAM");
   assert.equal(filters.below_estimate, true);
   assert.deepEqual(filters.kinds, ["listed", "repriced"]);
+  assert.deepEqual(
+    filters,
+    activityFilters({ ...newest, deals: "best" }, "gift", "GRAM"),
+  );
+  assert.ok(readActivityChoice(new URLSearchParams("deals=wrong")).error);
 });

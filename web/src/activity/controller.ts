@@ -1,6 +1,10 @@
 import type { LiveSocket, LiveFrame } from "../live-socket.ts";
 import { ApiFailure } from "../api-error.ts";
-import { activityQuery, normalizeActivityFilters } from "./model.ts";
+import {
+  activityQuery,
+  dealRowKey,
+  normalizeActivityFilters,
+} from "./model.ts";
 import type { ActivityEvent, ActivityFilters, ActivityQuery } from "./model.ts";
 export const MAX_ACTIVITY_EVENTS = 4096;
 const MAX_PENDING_EVENTS = 512;
@@ -190,10 +194,18 @@ export class ActivityController {
         events = this.deals;
         this.pending = [];
       } else {
-        const current = new Set(this.deals.map((event) => event.id));
-        const visible = new Set(events.map((event) => event.id));
-        events = events.filter((event) => current.has(event.id));
-        this.pending = this.deals.filter((event) => !visible.has(event.id));
+        const current = new Map(
+          this.deals.map((event) => [dealRowKey(event), event]),
+        );
+        // New quotes for visible gifts replace their rows in place. Only newly
+        // eligible gifts wait behind the updates button.
+        events = events.flatMap((event) => {
+          const key = dealRowKey(event);
+          const replacement = current.get(key);
+          current.delete(key);
+          return replacement ? [replacement] : [];
+        });
+        this.pending = [...current.values()];
       }
     } else if (baseline) {
       this.pending = [];

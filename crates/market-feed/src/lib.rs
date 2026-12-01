@@ -338,6 +338,7 @@ impl FeedHandle {
         if query.filters.below_estimate {
             page.events.retain(|event| deals::below_estimate(event));
             deals::retain_active(&self.0.reader, &mut page.events)?;
+            deals::retain_cheapest(&mut page.events);
         }
         // Reject resets/evictions observed while enrichment was running.
         self.0
