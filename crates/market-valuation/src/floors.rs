@@ -81,14 +81,18 @@ impl Statistics {
         model: &ModelId,
         backdrop: &BackdropId,
     ) -> Result<crate::FloorValuation, ValuationError> {
-        let asks = self
-            .asks
-            .as_ref()
-            .expect("trait statistics retain ask partitions");
+        let current;
+        let (asks, observed_at) = match self.asks.as_ref() {
+            Some(book) => (book, self.evaluated_at),
+            None => {
+                current = snapshot.ask_book(&self.scope)?;
+                (&current, snapshot.observed_at())
+            }
+        };
         let mut floor = Floor::default();
         let mut budget = market_replica::catalog_read::ScanBudget::default();
         for (scanned, quote) in asks
-            .pair_quotes(model, backdrop, self.evaluated_at.as_millisecond())
+            .pair_quotes(model, backdrop, observed_at.as_millisecond())
             .enumerate()
         {
             snapshot.check_cancelled()?;
@@ -282,7 +286,9 @@ impl Statistics {
         {
             floor.identities = HashSet::new();
         }
-        if preparation == Preparation::Traits {
+        if preparation == Preparation::Traits
+            && (snapshot.policy() == crate::SnapshotPolicy::Live || !snapshot.rotates())
+        {
             stats.asks = Some(asks);
         }
         tracing::debug!(collection=%scope.collection,currency=%scope.currency,?preparation,rows=stats.collection.observations,models=stats.models.len(),backdrops=stats.backdrops.len(),patterns=stats.patterns.len(),elapsed_ms=started.elapsed().as_millis(),"prepared valuation floors");

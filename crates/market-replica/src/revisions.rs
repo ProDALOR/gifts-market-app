@@ -2,7 +2,7 @@
 use crate::{
     ReplicaReader, ReplicaView,
     state::{self, State},
-    types::{EntityKind, Key},
+    types::{ActiveMode, EntityKind, Key},
 };
 use im::OrdMap;
 use market_hub_protocol::wire as w;
@@ -13,7 +13,7 @@ use std::{
 use tonic::Status;
 
 type Book<'a> = (&'a str, &'a str, &'a str);
-type Scope = (String, String, Option<String>);
+type Scope = (String, Option<String>, Option<String>, Option<ActiveMode>);
 #[derive(Clone, Default)]
 pub(crate) struct Revisions {
     pub instance: uuid::Uuid,
@@ -87,16 +87,16 @@ fn option_group(entity: &w::Entity) -> Option<&str> {
 fn book(value: &w::BookKey) -> Book<'_> {
     (&value.item_type_id, &value.currency_id, &value.venue_id)
 }
-fn affected<'a>(entity: &'a w::Entity, books: &mut BTreeMap<Book<'a>, bool>) {
+fn affected<'a>(entity: &'a w::Entity, books: &mut BTreeMap<Book<'a>, u8>) {
     match &entity.entity {
         Some(w::entity::Entity::Order(order)) => {
-            if let Some(key) = &order.book {
-                books.insert(book(key), true);
+            if let (Some(key), Ok(mode)) = (&order.book, ActiveMode::try_from(order.mode)) {
+                *books.entry(book(key)).or_default() |= 1 << mode as u8;
             }
         }
         Some(w::entity::Entity::Feed(feed)) => {
             for key in &feed.books {
-                books.entry(book(key)).or_insert(false);
+                books.entry(book(key)).or_default();
             }
         }
         _ => {}
@@ -225,7 +225,7 @@ impl Revisions {
                 affected(entity, &mut touched);
             }
         }
-        for ((item, currency, venue), orders_changed) in touched {
+        for ((item, currency, venue), sides) in touched {
             let key = w::BookKey {
                 item_type_id: item.to_owned(),
                 currency_id: currency.to_owned(),
@@ -234,20 +234,30 @@ impl Revisions {
             if before.books().contains(&key) != after.books().contains(&key) {
                 next.directory = next.sequence;
             }
-            if !orders_changed {
+            if sides == 0 {
                 continue;
             }
-            let specific = (item.to_owned(), currency.to_owned(), Some(venue.to_owned()));
-            if after.books().has_orders(&key) {
-                next.books.insert(specific, next.sequence);
-            } else {
-                next.books.remove(&specific);
-            }
-            let group = (item.to_owned(), currency.to_owned(), None);
-            if after.books().has_group(item, currency) {
-                next.books.insert(group, next.sequence);
-            } else {
-                next.books.remove(&group);
+            for mode in [None, Some(ActiveMode::Ask), Some(ActiveMode::Bid)] {
+                if mode.is_some_and(|mode| sides & (1 << mode as u8) == 0) {
+                    continue;
+                }
+                for (currency, venue) in [
+                    (Some(currency), Some(venue)),
+                    (Some(currency), None),
+                    (None, None),
+                ] {
+                    let stamp = (
+                        item.to_owned(),
+                        currency.map(str::to_owned),
+                        venue.map(str::to_owned),
+                        mode,
+                    );
+                    if after.books().has_scoped_orders(item, currency, venue, mode) {
+                        next.books.insert(stamp, next.sequence);
+                    } else {
+                        next.books.remove(&stamp);
+                    }
+                }
             }
         }
         Ok(if data_changed { next } else { self.clone() })
@@ -287,24 +297,31 @@ impl ReplicaReader {
                     .is_none_or(|selection| selection.executed_at.is_none())
                     && !scope.modes.contains(&(w::OrderMode::Executed as i32)) =>
             {
-                match (&scope.item_type_id, &scope.currency_id) {
-                    (Some(item), Some(currency)) => revisions
-                        .books
-                        .get(&(item.clone(), currency.clone(), scope.venue_id.clone()))
-                        .copied()
-                        .unwrap_or_else(|| {
-                            let present = scope.venue_id.as_ref().map_or_else(
-                                || view.state.books().has_group(item, currency),
-                                |venue| {
-                                    view.state.books().has_orders(&w::BookKey {
-                                        item_type_id: item.clone(),
-                                        currency_id: currency.clone(),
-                                        venue_id: venue.clone(),
-                                    })
-                                },
-                            );
-                            if present { revisions.dataset } else { 0 }
-                        }),
+                let mode = match scope.modes.as_slice() {
+                    [mode] => ActiveMode::try_from(*mode).ok(),
+                    _ => None,
+                };
+                match &scope.item_type_id {
+                    Some(item) if scope.currency_id.is_some() || scope.venue_id.is_none() => {
+                        revisions
+                            .books
+                            .get(&(
+                                item.clone(),
+                                scope.currency_id.clone(),
+                                scope.venue_id.clone(),
+                                mode,
+                            ))
+                            .copied()
+                            .unwrap_or_else(|| {
+                                let present = view.state.books().has_scoped_orders(
+                                    item,
+                                    scope.currency_id.as_deref(),
+                                    scope.venue_id.as_deref(),
+                                    mode,
+                                );
+                                if present { revisions.dataset } else { 0 }
+                            })
+                    }
                     _ => revisions.sequence,
                 }
             }

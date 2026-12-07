@@ -427,6 +427,7 @@ mod tests {
             valuation: Some(Arc::new(InventoryValuation {
                 currency_id: "GRAM".into(),
                 evaluated_at: jiff::Timestamp::now(),
+                observed_at: None,
                 stale: false,
                 total: summary.total,
                 priced: summary.priced,

@@ -70,13 +70,9 @@ A published repair establishes an activity baseline. During journal catch-up, a 
 
 The activity budget counts order transitions and collection changes. Timestamp-only quote refreshes and unrelated catalog metadata still update the replica without consuming activity capacity.
 
-For large update bursts, delayed snapshots charge retained versions across sample boundaries. The comparison runs outside the read and retention locks and skips shared subtrees. The count, age and byte limits still apply, and delayed valuations use observations at or before their cutoff.
+Gift Floor uses two rotating catalog and ranked-ask snapshots while active books are live, including during execution archive repair. One is serving and the other ages for 60 seconds. If a replacement is delayed, the eligible snapshot remains readable and the estimate is marked stale. Cold starts and dataset replacements establish a new observation epoch. Each capture shares immutable ask roots, so the memory footprint depends on the ask dataset and how much data changes between observations. Bounded readers and queued Feed jobs may finish on an already pinned observation after promotion.
 
-The valuation registry sets the protected delay to the longest registered observation delay, currently 60 seconds. Gift floor uses catalog and ranked ask snapshots. Asks and bids use separate persistent partition indexes, so these captures share the ask index without retaining bid rows or the global order identity index. These captures proceed while active books are live during execution archive repair, and keep their original observation times through promotion. They leave execution rows and archive read transactions with the live replica. A delayed execution strategy can request complete snapshots.
-
-If ordinary eviction would remove the last eligible capture, the history worker drops intermediate captures and estimates retention directly between the remaining roots. It keeps an ageing successor when it fits, so the reference can rotate before it expires. When every eligible capture exceeds the limits, it preserves the oldest younger capture that fits and lets it mature. The same estimated 1 GiB budget and five-minute expiry apply. Cold starts and dataset replacements establish a fresh history.
-
-When the worker loses delayed coverage, it logs whether captures expired or were removed by the retention limits, whether capture was live, and the time until the oldest remaining capture reaches the configured delay.
+Sampled history remains available for strategies needing multiple delay lengths or complete execution history. The sampler charges estimated retained versions, skips shared subtrees, and applies byte, age and count limits to the sampled history.
 
 ## Local replay benchmark
 

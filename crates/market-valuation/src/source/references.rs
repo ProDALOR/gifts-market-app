@@ -34,12 +34,18 @@ impl ReferenceCache {
         if policy == SnapshotPolicy::Live {
             return Ok(root.clone());
         }
-        if let ReferenceTime::Event(at) = root.reference {
-            // Event cutoffs are immutable: never seed or reuse the rolling current reference.
-            let read = root
-                .reader
-                .snapshot_for_at(policy, at)
-                .map_err(history_error)?;
+        let rotating = matches!(policy, SnapshotPolicy::Delayed { seconds }
+            if root.reader.snapshot_rotation() == Some(std::time::Duration::from_secs(seconds.into())));
+        if root.fixed_reference() || rotating {
+            let at = root.reference.at();
+            let read = if root.fixed_reference() {
+                root.reader.snapshot_for_at(policy, at)
+            } else {
+                root.rotated
+                    .get_or_init(|| root.reader.snapshot_for_at(policy, at))
+                    .clone()
+            }
+            .map_err(history_error)?;
             return selected(
                 root,
                 read,
@@ -146,6 +152,7 @@ fn selected(
     policy: SnapshotPolicy,
     refresh_after: Instant,
 ) -> std::result::Result<ValuationSnapshot, crate::ValuationError> {
+    let refresh_after = read.refresh_after.unwrap_or(refresh_after);
     Ok(ValuationSnapshot {
         reader: read.reader,
         cancelled: root.cancelled.clone(),
@@ -156,6 +163,8 @@ fn selected(
         observed: read.observed_at,
         reference: root.reference,
         refresh_after,
+        stale: read.stale,
+        rotated: Default::default(),
         references: root.references.clone(),
     })
 }

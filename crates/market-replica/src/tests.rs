@@ -1360,6 +1360,54 @@ fn expired_views_release_old_roots_without_client_reads() {
 }
 
 #[test]
+fn scoped_order_revisions_distinguish_asks_bids_and_mixed_reads() {
+    let (_dir, replica) = setup();
+    let revisions = || {
+        [
+            vec![w::OrderMode::Ask as i32],
+            vec![w::OrderMode::Bid as i32],
+            vec![],
+        ]
+        .map(|modes| {
+            let mut q = read(w::ReadMode::Live as i32, false);
+            let Some(w::selection::Source::Scope(scope)) =
+                q.selection.as_mut().unwrap().source.as_mut()
+            else {
+                panic!("scope")
+            };
+            scope.modes = modes;
+            replica.reader.read_revision(&q).unwrap()
+        })
+    };
+    let mut bid = order("bid", "1", None);
+    bid.mode = w::OrderMode::Bid as i32;
+    apply(
+        &replica,
+        vec![
+            upsert(entity(E::Order(bid.clone()))),
+            upsert(entity(E::Order(order("ask", "5", None)))),
+        ],
+        "sides",
+    );
+    let [ask, old_bid, mixed] = revisions();
+    bid.price = "2".into();
+    apply(&replica, vec![upsert(entity(E::Order(bid)))], "bid");
+    let [next_ask, next_bid, next_mixed] = revisions();
+    assert_eq!(ask, next_ask);
+    assert_ne!(old_bid, next_bid);
+    assert_ne!(mixed, next_mixed);
+    apply(
+        &replica,
+        vec![upsert(entity(E::Order(order("ask", "6", None))))],
+        "ask",
+    );
+    let [updated_ask, updated_bid, updated_mixed] = revisions();
+    assert_ne!(next_ask, updated_ask);
+    assert_eq!(next_bid, updated_bid);
+    assert_ne!(next_mixed, updated_mixed);
+}
+
+#[test]
 fn scoped_revisions_survive_coalescing_moves_deletions_and_replacements() {
     let (_dir, replica) = setup();
     let mut other = order("b", "2", None);

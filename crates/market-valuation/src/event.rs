@@ -1,10 +1,9 @@
 //! Finite valuation work over exact event-time captures.
 use crate::{
-    AskFloor, GiftFloor, Strategy, StrategyFailureCode, StrategyId, StrategyOutcome,
-    StrategyValuation, ValuationError, ValuationErrorCode, ValuationIssueCode, ValuationMetric,
-    ValuationQuery, ValuationSnapshot, ValuationTarget,
+    AskFloor, GiftFloor, Strategy, StrategyId, ValuationError, ValuationErrorCode,
+    ValuationIssueCode, ValuationMetric, ValuationQuery, ValuationSnapshot, ValuationTarget,
     floors::BookCache,
-    market::{BatchInput, ValuationSession, evaluate_batch},
+    market::{BatchInput, ValuationSession, map_batch},
 };
 use market_gifts::{Amount, CurrencyId};
 use market_replica::SnapshotIdentity;
@@ -50,13 +49,16 @@ struct Group {
     requests: Vec<(usize, EventValuationQuery)>,
 }
 
-pub(crate) fn evaluate(
+pub struct PreparedEventValuations {
+    groups: Vec<Group>,
+    errors: Vec<(usize, ValuationErrorCode)>,
+}
+
+pub(crate) fn prepare(
     root: &ValuationSnapshot,
-    books: &BookCache,
     queries: Vec<EventValuationQuery>,
-    mut report: impl FnMut(usize, Result<EventEstimate, ValuationErrorCode>),
-) -> Result<(), ValuationError> {
-    let count = queries.len();
+) -> Result<PreparedEventValuations, ValuationError> {
+    let mut errors = Vec::new();
     let mut captures = HashMap::new();
     let mut groups = Vec::new();
     for (index, query) in queries.into_iter().enumerate() {
@@ -68,7 +70,7 @@ pub(crate) fn evaluate(
         {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                report(index, Err(error.code()));
+                errors.push((index, error.code()));
                 continue;
             }
         };
@@ -85,15 +87,21 @@ pub(crate) fn evaluate(
         });
         groups[group].requests.push((index, query));
     }
-    tracing::debug!(
-        events = count,
-        captures = groups.len(),
-        "event valuations grouped"
-    );
-
+    Ok(PreparedEventValuations { groups, errors })
+}
+pub(crate) fn evaluate(
+    job: &ValuationSnapshot,
+    books: &BookCache,
+    prepared: PreparedEventValuations,
+    mut report: impl FnMut(usize, Result<EventEstimate, ValuationErrorCode>),
+) -> Result<(), ValuationError> {
+    for (index, error) in prepared.errors {
+        report(index, Err(error));
+    }
     // Input order chooses the first capture to evaluate. The batch engine
     // then evaluates each collection/currency together on that pinned capture.
-    for Group { snapshot, requests } in groups {
+    for Group { snapshot, requests } in prepared.groups {
+        let snapshot = snapshot.with_job_cancellation(job);
         let mut indices = Vec::with_capacity(requests.len());
         let mut inputs = Vec::with_capacity(requests.len());
         for (index, query) in requests {
@@ -108,16 +116,20 @@ pub(crate) fn evaluate(
         }
         let observed_at = snapshot.observed_at();
         let mut session = ValuationSession::new(&snapshot, books);
-        evaluate_batch(
+        map_batch(
             &mut session,
             inputs,
-            |index, _, outcomes| {
-                let result = estimate(outcomes.into_iter().next().expect("one event strategy"))
+            |index, input, session| {
+                let result = session
+                    .estimate(&input.target, &input.currency)
+                    .map_err(|error| error.code())
+                    .and_then(estimate)
                     .map(|estimate| EventEstimate {
                         estimate,
                         observed_at,
                     });
                 report(indices[index], result);
+                Ok(())
             },
             |_| {},
         )?;
@@ -125,25 +137,8 @@ pub(crate) fn evaluate(
     Ok(())
 }
 
-fn estimate(outcome: StrategyOutcome) -> Result<Amount, ValuationErrorCode> {
+fn estimate(metric: ValuationMetric) -> Result<Amount, ValuationErrorCode> {
     use ValuationErrorCode as Code;
-    let metric = match outcome {
-        StrategyOutcome::Value(StrategyValuation::GiftFloor(value)) => value.final_mark,
-        StrategyOutcome::Value(StrategyValuation::AskFloor(value)) => value.price,
-        StrategyOutcome::Error { error, .. } => {
-            return Err(match error.code {
-                StrategyFailureCode::InvalidQuery => Code::InvalidQuery,
-                StrategyFailureCode::NotFound => Code::NotFound,
-                StrategyFailureCode::CapacityExceeded => Code::CapacityExceeded,
-                StrategyFailureCode::Unavailable => Code::Unavailable,
-                StrategyFailureCode::TimedOut => Code::TimedOut,
-                StrategyFailureCode::NotEnoughData => Code::NotEnoughData,
-                StrategyFailureCode::InvalidBaseline => Code::InvalidBaseline,
-                StrategyFailureCode::UnsupportedTarget => Code::UnsupportedTarget,
-            });
-        }
-        _ => unreachable!("event valuations select the gift floor or ask floor"),
-    };
     match metric {
         ValuationMetric::Value { value } => Ok(value),
         ValuationMetric::Unavailable { error } => Err(match error.code {
@@ -174,8 +169,9 @@ pub(crate) mod tests {
     ) -> Vec<Result<EventEstimate, ValuationErrorCode>> {
         let mut results = vec![None; queries.len()];
         let (send, receive) = std::sync::mpsc::channel();
+        let prepared = handle.prepare_events(queries).unwrap();
         handle
-            .event_batch(queries, move |index, value| {
+            .evaluate_events(prepared, move |index, value| {
                 send.send((index, value)).unwrap()
             })
             .await
@@ -184,6 +180,56 @@ pub(crate) mod tests {
             assert!(results[index].replace(value).is_none());
         }
         results.into_iter().map(Option::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn queued_event_keeps_its_observation_after_rotation() {
+        let (_dir, writer) = book();
+        let reader = writer.reader();
+        let config = crate::required_snapshot_history().unwrap();
+        let history = crate::test_support::history::History::start(reader.clone(), config).await;
+        let stop = CancellationToken::new();
+        let reads =
+            market_replica::ReadRuntime::new(reader.clone(), 2, stop.child_token()).unwrap();
+        let data = market_actors::MarketDataService::start(reads.handle(), 1)
+            .await
+            .unwrap();
+        let (handle, task) = ValuationHandle::start(&data.arbiter(), reads.handle())
+            .await
+            .unwrap();
+        let at = Instant::now();
+        let original = reader
+            .snapshot_for(GiftFloor::SNAPSHOT)
+            .unwrap()
+            .observed_at_ms;
+        let prepared = handle
+            .prepare_events(vec![EventValuationQuery {
+                target: ValuationTarget::Selection {
+                    collection_id: "gift".into(),
+                    criteria: Default::default(),
+                },
+                currency_id: "GRAM".into(),
+                identity: reader.snapshot_identity().unwrap(),
+                at,
+            }])
+            .unwrap();
+
+        history.capture_after(config.rotation.unwrap()).await;
+        assert!(reader.snapshot_for_at(GiftFloor::SNAPSHOT, at).is_err());
+        let (send, receive) = std::sync::mpsc::channel();
+        handle
+            .evaluate_events(prepared, move |_, value| send.send(value).unwrap())
+            .await
+            .unwrap();
+        let estimate = receive.recv().unwrap().unwrap();
+        assert_eq!(estimate.estimate.as_str(), "3");
+        assert_eq!(estimate.observed_at.as_millisecond(), original);
+
+        task.shutdown().await.unwrap();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+        history.stop().await;
+        reads.shutdown().await;
     }
 
     #[tokio::test]

@@ -46,6 +46,7 @@ fn sample(count: usize) -> PortfolioState {
         valuation: Some(std::sync::Arc::new(market_valuation::InventoryValuation {
             currency_id: "GRAM".into(),
             evaluated_at: jiff::Timestamp::now(),
+            observed_at: None,
             stale: false,
             total: Some((count * 2).to_string().try_into().unwrap()),
             priced: count,
@@ -539,6 +540,7 @@ fn visible_unverified_and_hosted_gifts_remain_in_reports_and_totals() {
         valuation: Some(std::sync::Arc::new(market_valuation::InventoryValuation {
             currency_id: "GRAM".into(),
             evaluated_at: jiff::Timestamp::now(),
+            observed_at: None,
             stale: false,
             total: Some("6".into()),
             priced: 3,
@@ -589,6 +591,7 @@ fn reports_expose_partial_inventory_and_plain_text_fallback() {
         valuation: Some(std::sync::Arc::new(market_valuation::InventoryValuation {
             currency_id: "GRAM".into(),
             evaluated_at: jiff::Timestamp::now(),
+            observed_at: None,
             stale: false,
             total: None,
             priced: 0,
@@ -607,13 +610,9 @@ fn reports_expose_partial_inventory_and_plain_text_fallback() {
             .unwrap()
             .contains("Partial inventory")
     );
-    assert!(
-        reply
-            .buttons
-            .iter()
-            .flatten()
-            .any(|b| matches!(b,ReplyButton::OpenApp{payload,..} if payload.starts_with("portfolio-")))
-    );
+    assert!(reply.buttons.iter().flatten().any(
+        |b| matches!(b,ReplyButton::OpenApp{payload,..} if payload.starts_with("portfolio-"))
+    ));
 }
 
 #[test]

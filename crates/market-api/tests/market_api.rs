@@ -246,7 +246,11 @@ impl TestMarket {
         let stop = CancellationToken::new();
         let history = history::History::start(
             replica.reader.clone(),
-            market_valuation::required_snapshot_history().expect("delayed valuation configured"),
+            market_replica::SnapshotHistoryConfig {
+                rotation: None,
+                ..market_valuation::required_snapshot_history()
+                    .expect("delayed valuation configured")
+            },
         )
         .await;
         let reads =

@@ -16,7 +16,7 @@ pub use strategy::{
 };
 mod client;
 mod event;
-pub use event::{EventEstimate, EventValuationQuery};
+pub use event::{EventEstimate, EventValuationQuery, PreparedEventValuations};
 mod market;
 pub use market::*;
 mod service;

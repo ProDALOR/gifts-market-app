@@ -69,6 +69,7 @@ pub(crate) mod tests {
             value: Amount::new(value).unwrap(),
         };
         let report = GiftFloorValuation {
+            observed_at: None,
             collection_floor: FloorValuation {
                 price: metric("3.123456789"),
                 count: 12,

@@ -44,7 +44,18 @@ impl History {
         };
         if history.owner.reader.status().state == SyncState::Live {
             captured_since(&history.owner, since).await;
-            advance(Duration::from_secs(60)).await;
+            if let Some(delay) = config.rotation {
+                let first = history
+                    .owner
+                    .reader
+                    .snapshot_for(SnapshotPolicy::Delayed { seconds: 0 })
+                    .unwrap()
+                    .observed_at;
+                advance((first + delay).saturating_duration_since(Instant::now())).await;
+                captured_since(&history.owner, first + delay).await;
+            } else {
+                advance(Duration::from_secs(60)).await;
+            }
         }
         history
     }
@@ -87,7 +98,7 @@ async fn captured_since(owner: &Owner, since: Instant) {
     .await
     .expect("history capture made progress");
 }
-async fn advance(duration: Duration) {
+pub async fn advance(duration: Duration) {
     tokio::time::pause();
     tokio::time::advance(duration).await;
     tokio::time::resume();

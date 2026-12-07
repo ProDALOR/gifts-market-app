@@ -36,6 +36,9 @@ pub struct PortfolioValuationSummary {
     pub currency_id: market_gifts::CurrencyId,
     #[schema(value_type = String, format = DateTime)]
     pub evaluated_at: jiff::Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub observed_at: Option<jiff::Timestamp>,
     pub stale: bool,
     #[serde(flatten)]
     pub selection: market_portfolio::PortfolioSelection,
@@ -54,6 +57,7 @@ impl<'a> From<&'a PortfolioState> for PortfolioResponse<'a> {
                     version: version.clone(),
                     currency_id: report.currency_id.clone(),
                     evaluated_at: report.evaluated_at,
+                    observed_at: report.observed_at,
                     stale: report.stale,
                     selection: market_portfolio::PortfolioSelection::full(report),
                 },

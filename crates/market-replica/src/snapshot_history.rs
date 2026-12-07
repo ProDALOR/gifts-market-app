@@ -184,6 +184,9 @@ pub struct SnapshotHistoryConfig {
     pub max_bytes: usize,
     /// Preserve a reference for this delay by dropping intermediate captures under pressure.
     pub protected_delay: Option<Duration>,
+    /// Rotate two immutable roots for one delayed policy. Sampled history uses
+    /// the retention, count and estimated byte limits instead.
+    pub rotation: Option<Duration>,
 }
 impl Default for SnapshotHistoryConfig {
     fn default() -> Self {
@@ -194,6 +197,7 @@ impl Default for SnapshotHistoryConfig {
             max_snapshots: 64,
             max_bytes: 1024 * 1024 * 1024,
             protected_delay: None,
+            rotation: None,
         }
     }
 }
@@ -207,6 +211,9 @@ impl SnapshotHistoryConfig {
                 .protected_delay
                 .is_some_and(|delay| delay.is_zero() || delay > self.retention)
             || Instant::now().checked_add(self.retention).is_none()
+            || self
+                .rotation
+                .is_some_and(|delay| delay.is_zero() || delay > self.retention)
         {
             return Err(Status::invalid_argument("invalid snapshot history limits"));
         }
@@ -372,14 +379,28 @@ fn accounted_bytes(delta: u128, entries: usize) -> usize {
 #[derive(Default)]
 pub(crate) struct History {
     retained: Mutex<Retention>,
+    changed: tokio::sync::watch::Sender<()>,
 }
 /// One pinned coherent view and the time at which its contents were observed.
+#[derive(Clone)]
 pub struct SnapshotRead {
     pub reader: ReplicaReader,
     pub observed_at_ms: i64,
     pub observed_at: Instant,
+    /// The next expected rotation, including a retry deadline if overdue.
+    pub refresh_after: Option<Instant>,
+    pub stale: bool,
 }
 impl ReplicaReader {
+    pub fn snapshot_updates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.0.history.changed.subscribe()
+    }
+    pub fn rotates_snapshots(&self) -> bool {
+        self.snapshot_rotation().is_some()
+    }
+    pub fn snapshot_rotation(&self) -> Option<Duration> {
+        self.0.history.retained.lock().ok()?.config?.rotation
+    }
     pub fn snapshot_identity(&self) -> Result<SnapshotIdentity, Status> {
         Ok(self.view()?.identity())
     }
@@ -423,6 +444,8 @@ impl ReplicaReader {
                 reader: self.pin(view),
                 observed_at_ms: crate::now(),
                 observed_at: reference,
+                refresh_after: None,
+                stale: false,
             }),
             SnapshotPolicy::Delayed { seconds } => {
                 let cutoff = reference
@@ -450,7 +473,7 @@ impl ReplicaReader {
                     .rev()
                     .find(|entry| {
                         entry.at <= cutoff
-                            && Instant::now() <= entry.expires
+                            && (config.rotation.is_some() || Instant::now() <= entry.expires)
                             && entry.view.identity().same_dataset(view.identity())
                             && entry.view.revisions.sequence <= view.revisions.sequence
                     })
@@ -461,10 +484,30 @@ impl ReplicaReader {
                             SnapshotError::Evicted
                         }
                     })?;
+                let rotation = config
+                    .rotation
+                    .filter(|delay| *delay == Duration::from_secs(seconds.into()));
+                let now = Instant::now();
+                let stale_at = rotation.map(|delay| entry.at + delay + delay);
+                let next = rotation.map(|delay| {
+                    let promotion = retained
+                        .entries
+                        .back()
+                        .filter(|pending| pending.at > entry.at)
+                        .map(|pending| pending.at + delay);
+                    stale_at
+                        .into_iter()
+                        .chain(promotion)
+                        .filter(|deadline| *deadline > now)
+                        .min()
+                        .unwrap_or(now + config.interval)
+                });
                 Ok(SnapshotRead {
                     reader: self.pin(entry.view.clone()),
                     observed_at_ms: entry.observed_at_ms,
                     observed_at: entry.at,
+                    refresh_after: next,
+                    stale: stale_at.is_some_and(|deadline| reference >= deadline),
                 })
             }
         }
@@ -516,6 +559,38 @@ impl SnapshotHistoryTask {
             retained.epoch_started = None;
         }
         retained.dataset = Some(view.identity());
+        if let Some(delay) = self.config.rotation {
+            if live
+                && retained
+                    .entries
+                    .back()
+                    .is_none_or(|pending| at >= pending.at + delay)
+            {
+                if retained.entries.len() == 2 {
+                    retained.entries.pop_front();
+                }
+                retained.epoch_started.get_or_insert(at);
+                retained.entries.push_back(Entry {
+                    at,
+                    expires: at + self.config.retention,
+                    observed_at_ms,
+                    view,
+                    watermark: 0,
+                });
+            }
+            let mut current = history.lock().map_err(crate::storage::failure)?;
+            let changed = current.entries.front().map(|entry| entry.at)
+                != retained.entries.front().map(|entry| entry.at)
+                || current.entries.back().map(|entry| entry.at)
+                    != retained.entries.back().map(|entry| entry.at);
+            let retired = std::mem::replace(&mut *current, retained);
+            drop(current);
+            if changed {
+                self.reader.0.history.changed.send_replace(());
+            }
+            drop(retired);
+            return Ok(());
+        }
         let cutoff = self
             .config
             .protected_delay
@@ -596,10 +671,26 @@ impl SnapshotHistoryTask {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let task = Arc::new(self);
         let result = loop {
+            let maturity = task.config.rotation.and_then(|delay| {
+                task.reader
+                    .0
+                    .history
+                    .retained
+                    .lock()
+                    .ok()
+                    .and_then(|retained| retained.entries.back().map(|entry| entry.at + delay))
+                    .filter(|deadline| *deadline > Instant::now())
+            });
             tokio::select! { biased;
                 _ = stop.cancelled() => break Ok(()),
                 _ = task.reader.1.cancelled() => break Ok(()),
                 _ = timer.tick() => {}
+                _ = async {
+                    match maturity {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
             }
             let worker = task.clone();
             let cancel = stop.clone();

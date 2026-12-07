@@ -1,7 +1,8 @@
-//! Lazy event enrichment; ingestion never waits for estimates.
+//! Bounded background enrichment of events against their pinned observations.
 use crate::*;
 use market_gifts::{Amount, GiftOrderKind, GiftTarget};
 use market_valuation::{EventValuationQuery, ValuationErrorCode};
+pub(super) const VALUATION_BUDGET: Duration = Duration::from_secs(2);
 pub(crate) fn comparable(event: &Activity, include_bids: bool) -> bool {
     match (&event.order.target, event.order.kind) {
         (GiftTarget::Gift { .. }, GiftOrderKind::Ask | GiftOrderKind::Executed) => true,
@@ -57,64 +58,125 @@ fn query(event: &Activity, at: tokio::time::Instant) -> EventValuationQuery {
     }
 }
 
+pub(super) struct Pending {
+    observations: market_valuation::PreparedEventValuations,
+    events: Arc<[Arc<Activity>]>,
+    epoch: CancellationToken,
+    deadline: tokio::time::Instant,
+}
+
+fn unavailable(event: &Activity, code: ValuationErrorCode) {
+    let _ = event.valuation.set(FeedValuation::Unavailable { code });
+}
+
 impl FeedHandle {
-    pub(super) async fn enrich(&self, events: &[Arc<Activity>], include_bids: bool) {
-        let needed =
-            |event: &Activity| event.valuation.get().is_none() && comparable(event, include_bids);
-        if !events.iter().any(|event| needed(event)) {
-            return;
-        }
-        let Ok(_permit) = self.0.enrichment.acquire().await else {
-            return;
-        };
-        let mut pending = events
-            .iter()
-            .rev()
-            .filter(|event| needed(event))
+    pub(super) fn queue_valuations(
+        &self,
+        queue: &tokio::sync::mpsc::Sender<Pending>,
+        events: Vec<Arc<Activity>>,
+        epoch: &CancellationToken,
+    ) {
+        let candidates: Vec<_> = events
+            .into_iter()
             .filter_map(|event| {
-                let Some(at) = observation_at(event) else {
-                    let _ = event.valuation.set(FeedValuation::Unavailable {
-                        code: ValuationErrorCode::NotEnoughData,
-                    });
+                if !comparable(&event, true) {
+                    return None;
+                }
+                let Some(at) = observation_at(&event) else {
+                    unavailable(&event, ValuationErrorCode::NotEnoughData);
                     return None;
                 };
-                Some((query(event, at), event.clone()))
-            });
-        loop {
-            let (queries, events): (Vec<_>, Vec<_>) = pending
-                .by_ref()
-                .take(market_valuation::MAX_VALUATION_BATCH)
-                .unzip();
-            if queries.is_empty() {
-                break;
-            }
-            let result = self
-                .0
-                .valuation
-                .event_batch(queries, move |index, result| {
-                    let event = &events[index];
-                    let value = match result {
-                        Ok(value) => valued(value.estimate, &event.order.price, value.observed_at)
-                            .or_else(|| unavailable(ValuationErrorCode::InvalidBaseline)),
-                        Err(code) => unavailable(code),
-                    };
-                    if let Some(value) = value {
-                        let _ = event.valuation.set(value);
+                Some((event, at))
+            })
+            .collect();
+        for batch in candidates.rchunks(market_valuation::MAX_VALUATION_BATCH) {
+            let Ok(slot) = queue.try_reserve() else {
+                for (event, _) in batch {
+                    unavailable(event, ValuationErrorCode::CapacityExceeded);
+                }
+                continue;
+            };
+            let queries = batch.iter().map(|(event, at)| query(event, *at)).collect();
+            match self.0.valuation.prepare_events(queries) {
+                Ok(observations) => slot.send(Pending {
+                    observations,
+                    events: batch.iter().map(|(event, _)| event.clone()).collect(),
+                    epoch: epoch.clone(),
+                    deadline: tokio::time::Instant::now() + VALUATION_BUDGET,
+                }),
+                Err(error) => {
+                    for (event, _) in batch {
+                        unavailable(event, error.code());
                     }
-                })
-                .await;
-            if result.is_err() {
-                // An admission or runtime failure applies to the work, not to individual events.
-                break;
+                }
             }
         }
     }
-}
-fn unavailable(code: ValuationErrorCode) -> Option<FeedValuation> {
-    use ValuationErrorCode as C;
-    match code {
-        C::Unavailable | C::CapacityExceeded | C::TimedOut | C::RestartRead => None,
-        _ => Some(FeedValuation::Unavailable { code }),
+
+    pub(super) async fn value_pending(
+        &self,
+        mut queue: tokio::sync::mpsc::Receiver<Pending>,
+        stop: &CancellationToken,
+    ) {
+        loop {
+            let Some(Pending {
+                observations,
+                events,
+                epoch,
+                deadline,
+            }) = (tokio::select! { biased;
+                _ = stop.cancelled() => return,
+                next = queue.recv() => next,
+            })
+            else {
+                return;
+            };
+            let publish = events.clone();
+            let work = self
+                .0
+                .valuation
+                .evaluate_events(observations, move |index, result| {
+                    let event = &publish[index];
+                    match result {
+                        Ok(value) => {
+                            if let Some(value) =
+                                valued(value.estimate, &event.order.price, value.observed_at)
+                            {
+                                let _ = event.valuation.set(value);
+                            } else {
+                                unavailable(event, ValuationErrorCode::InvalidBaseline);
+                            }
+                        }
+                        Err(code) => unavailable(event, code),
+                    }
+                });
+            let outcome = tokio::select! { biased;
+                _ = stop.cancelled() => return,
+                _ = epoch.cancelled() => continue,
+                result = tokio::time::timeout_at(deadline, work) => match result {
+                    Ok(result) => result,
+                    Err(_) => Err(market_valuation::ValuationError::timed_out("Feed valuation deadline elapsed")),
+                },
+            };
+            if let Err(error) = outcome {
+                for event in events.iter() {
+                    unavailable(event, error.code());
+                }
+            }
+            self.0.valued.send_replace(());
+        }
+    }
+
+    pub(super) async fn wait_for_valuations(&self, events: &[Arc<Activity>], include_bids: bool) {
+        let mut updates = self.0.valued.subscribe();
+        while events
+            .iter()
+            .any(|event| comparable(event, include_bids) && event.valuation.get().is_none())
+        {
+            if updates.changed().await.is_err() {
+                break;
+            }
+        }
     }
 }
 fn valued(estimate: Amount, price: &Amount, observed_at: jiff::Timestamp) -> Option<FeedValuation> {
@@ -135,23 +197,6 @@ fn valued(estimate: Amount, price: &Amount, observed_at: jiff::Timestamp) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn temporary_failures_are_not_cached_as_missing_history() {
-        use ValuationErrorCode as Code;
-        for code in [
-            Code::Unavailable,
-            Code::TimedOut,
-            Code::CapacityExceeded,
-            Code::RestartRead,
-        ] {
-            assert!(unavailable(code).is_none());
-        }
-        for code in [Code::NotEnoughData, Code::InvalidBaseline, Code::NotFound] {
-            assert!(
-                matches!(unavailable(code), Some(FeedValuation::Unavailable { code: recorded }) if recorded == code)
-            );
-        }
-    }
     #[test]
     fn discounts_use_the_delayed_mark_as_baseline_and_keep_negative_comparisons() {
         for (estimate, price, discount) in [

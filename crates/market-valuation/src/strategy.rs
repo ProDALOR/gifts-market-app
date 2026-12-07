@@ -122,9 +122,18 @@ pub fn required_snapshot_history() -> Option<market_replica::SnapshotHistoryConf
         }
     }
     let (delay, contents) = config?;
+    let delay = (delay != 0).then(|| std::time::Duration::from_secs(delay.into()));
+    let rotation = delay.filter(|delay| {
+        contents == SnapshotContents::AsksAndCatalog
+            && REGISTRY.iter().all(|entry| match entry.metadata.snapshot {
+                SnapshotPolicy::Live => true,
+                SnapshotPolicy::Delayed { seconds } => u64::from(seconds) == delay.as_secs(),
+            })
+    });
     Some(market_replica::SnapshotHistoryConfig {
         contents,
-        protected_delay: (delay != 0).then(|| std::time::Duration::from_secs(delay.into())),
+        protected_delay: if rotation.is_none() { delay } else { None },
+        rotation,
         ..Default::default()
     })
 }

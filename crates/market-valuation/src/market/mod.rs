@@ -5,7 +5,7 @@ use batch::evaluate_strategies;
 #[cfg(test)]
 #[path = "../strategy_snapshot_tests.rs"]
 mod strategy_snapshot_tests;
-pub(crate) use batch::{BatchInput, evaluate_batch};
+pub(crate) use batch::{BatchInput, evaluate_batch, map_batch};
 pub use batch::{
     MAX_VALUATION_BATCH, ValuationBatchItem, ValuationBatchQuery, ValuationBatchReport,
 };
@@ -110,7 +110,7 @@ impl ValuationQuery {
 pub(crate) struct PreparedQuery {
     target: ValuationTarget,
     currency_id: CurrencyId,
-    strategies: Vec<&'static crate::strategy::Registration>,
+    pub(crate) strategies: Vec<&'static crate::strategy::Registration>,
     period: Option<ExecutionPeriod>,
     external_gift: Option<market_gifts::TelegramGiftDetails>,
 }

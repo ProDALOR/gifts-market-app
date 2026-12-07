@@ -100,6 +100,7 @@ impl ValuationProvider for Quotes {
         Ok(Arc::new(InventoryValuation {
             currency_id: currency,
             evaluated_at: jiff::Timestamp::now(),
+            observed_at: None,
             stale: false,
             total: Some((gifts.len() * 2).to_string().try_into().unwrap()),
             priced: gifts.len(),

@@ -45,8 +45,17 @@ pub struct ValuationSnapshot {
     references: Arc<references::ReferenceCache>,
     reference: ReferenceTime,
     pub(crate) refresh_after: tokio::time::Instant,
+    pub(crate) stale: bool,
+    rotated: Arc<
+        std::sync::OnceLock<
+            std::result::Result<market_replica::SnapshotRead, market_replica::SnapshotError>,
+        >,
+    >,
 }
 impl ValuationSource {
+    pub(crate) fn snapshot_updates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.executor.reader().snapshot_updates()
+    }
     #[cfg(test)]
     pub(crate) fn executor(&self) -> ReadExecutor {
         self.executor.clone()
@@ -93,6 +102,8 @@ impl ValuationSnapshot {
             references,
             reference: ReferenceTime::Current(reference),
             refresh_after: reference + crate::floors::REFRESH_INTERVAL,
+            stale: false,
+            rotated: Default::default(),
         }
     }
     /// The eligibility clock belongs to the selected observation, including expirations.
@@ -121,6 +132,26 @@ impl ValuationSnapshot {
     }
     pub(crate) fn policy(&self) -> market_replica::SnapshotPolicy {
         self.policy
+    }
+    pub(crate) fn rotates(&self) -> bool {
+        self.reader.rotates_snapshots()
+    }
+    pub(crate) fn with_job_cancellation(mut self, job: &Self) -> Self {
+        self.cancelled = job.cancelled.clone();
+        self.reader = self.reader.with_cancellation(self.cancelled.clone());
+        self
+    }
+    pub(crate) fn report_stale(
+        &self,
+        strategies: &[&crate::strategy::Registration],
+    ) -> Result<bool> {
+        Ok(self.sync()?.state != market_gifts::SyncState::Live
+            || (self.rotates()
+                && strategies.iter().any(|entry| {
+                    let policy = entry.metadata().snapshot;
+                    policy != market_replica::SnapshotPolicy::Live
+                        && self.select(policy).is_ok_and(|selected| selected.stale)
+                })))
     }
     pub(crate) fn identity(&self) -> Result<market_replica::SnapshotIdentity> {
         self.reader.snapshot_identity()

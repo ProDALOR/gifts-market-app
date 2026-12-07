@@ -283,7 +283,13 @@ async fn watch_initialization_cancellation_capacity_reset_and_shutdown_are_bound
         watch.changed().await.unwrap();
     }
     assert_eq!(watch.current().events[0].kind, ActivityKind::Repriced);
-    let held = feed.0.enrichment.acquire().await.unwrap();
+    let pending_event = feed
+        .0
+        .history
+        .lock()
+        .unwrap()
+        .record(event(99, writer.reader().snapshot_identity().unwrap()))
+        .unwrap();
     let mut pending = Box::pin(feed.query(FeedQuery::default()));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut pending)
@@ -314,7 +320,10 @@ async fn watch_initialization_cancellation_capacity_reset_and_shutdown_are_bound
         Err(FeedError::Restart)
     ));
     drop(watch);
-    drop(held);
+    let _ = pending_event.valuation.set(FeedValuation::Unavailable {
+        code: market_valuation::ValuationErrorCode::NotEnoughData,
+    });
+    feed.0.valued.send_replace(());
     assert!(matches!(pending.await, Err(FeedError::Restart)));
     stop.cancel();
     job.await.unwrap().unwrap();
@@ -425,6 +434,15 @@ impl RunningFeed {
             self.task.take().unwrap().run(self.stop.child_token()),
         ));
     }
+    fn start_with_manual_estimates(&mut self) {
+        let mut task = self.task.take().unwrap();
+        let stop = self.stop.child_token();
+        self.job = Some(tokio::spawn(async move {
+            // These filtering tests supply specific estimates independently of pricing.
+            let (queue, _pending) = mpsc::channel(4);
+            task.ingest(&stop, queue).await
+        }));
+    }
     fn apply(&mut self, id: &str, changes: Vec<w::Change>) {
         self.writer
             .apply(w::Batch {
@@ -466,6 +484,29 @@ fn listing(id: &str, price: &str) -> w::Change {
     w::Change {
         change: Some(w::change::Change::Upsert((*order(id, price, 1)).clone())),
     }
+}
+
+#[tokio::test]
+async fn a_full_valuation_queue_keeps_events_readable_without_an_estimate() {
+    let rig = RunningFeed::new(Default::default()).await;
+    let identity = rig.writer.reader().snapshot_identity().unwrap();
+    let (queue, _pending) = mpsc::channel(1);
+    let first = Arc::new(event(1, identity));
+    let full = Arc::new(event(2, identity));
+    rig.feed
+        .queue_valuations(&queue, vec![first.clone(), full.clone()], &rig.stop);
+    // The two events fit in one valuation batch.
+    assert!(first.valuation.get().is_none() && full.valuation.get().is_none());
+    let overflow = Arc::new(event(3, identity));
+    rig.feed
+        .queue_valuations(&queue, vec![overflow.clone()], &rig.stop);
+    assert!(matches!(
+        overflow.valuation.get(),
+        Some(FeedValuation::Unavailable {
+            code: market_valuation::ValuationErrorCode::CapacityExceeded
+        })
+    ));
+    rig.finish().await;
 }
 
 #[tokio::test]
@@ -761,7 +802,7 @@ async fn feed_sales_use_execution_time_for_admission_and_read_freshness() {
 #[tokio::test(start_paused = true)]
 async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_watch() {
     let mut rig = RunningFeed::new(Default::default()).await;
-    rig.start();
+    rig.start_with_manual_estimates();
     let normal = FeedQuery {
         include_valuation: false,
         ..Default::default()
@@ -851,7 +892,7 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
 #[tokio::test(start_paused = true)]
 async fn interesting_picks_cheapest_eligible_ask_per_currency_and_fall_back_after_retraction() {
     let mut rig = RunningFeed::new(Default::default()).await;
-    rig.start();
+    rig.start_with_manual_estimates();
     let mut activity = rig
         .feed
         .watch(FeedQuery {
@@ -945,7 +986,7 @@ async fn interesting_picks_cheapest_eligible_ask_per_currency_and_fall_back_afte
 #[tokio::test(start_paused = true)]
 async fn interesting_filters_quotes_and_sales_at_five_percent_before_applying_the_limit() {
     let mut rig = RunningFeed::new(Default::default()).await;
-    rig.start();
+    rig.start_with_manual_estimates();
     let mut all = rig
         .feed
         .watch(FeedQuery {

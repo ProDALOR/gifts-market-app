@@ -33,6 +33,83 @@ fn price(reader: &ReplicaReader) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rotation_keeps_two_frames_and_serves_stale_until_replacement() {
+    let (_dir, mut writer) = replica();
+    let reader = writer.reader();
+    let mut updates = reader.snapshot_updates();
+    let delay = Duration::from_secs(60);
+    let policy = SnapshotPolicy::Delayed { seconds: 60 };
+    let task = reader
+        .snapshot_history(SnapshotHistoryConfig {
+            contents: SnapshotContents::AsksAndCatalog,
+            rotation: Some(delay),
+            ..Default::default()
+        })
+        .unwrap();
+    task.capture().unwrap();
+    updates.changed().await.unwrap();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::WarmingUp)
+    ));
+    tokio::time::advance(delay).await;
+    writer
+        .apply(w::Batch {
+            cursor: "next".into(),
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "one", "20", None,
+            ))))],
+        })
+        .unwrap();
+    task.capture().unwrap();
+    updates.changed().await.unwrap();
+    let pinned = reader.snapshot_for(policy).unwrap();
+    assert_eq!(price(&pinned.reader), "10");
+    assert!(!pinned.stale);
+    tokio::time::advance(delay - Duration::from_secs(1)).await;
+    let event_time = Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    task.capture().unwrap();
+    updates.changed().await.unwrap();
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 2);
+    assert_eq!(price(&reader.snapshot_for(policy).unwrap().reader), "20");
+    assert!(matches!(
+        reader.snapshot_for_at(policy, event_time),
+        Err(SnapshotError::Evicted)
+    ));
+    assert_eq!(
+        price(&pinned.reader),
+        "10",
+        "an admitted event survives the swap"
+    );
+
+    writer.mark(SyncState::Stale);
+    tokio::time::advance(Duration::from_secs(360)).await;
+    task.capture().unwrap();
+    let stale = reader.snapshot_for(policy).unwrap();
+    assert!(stale.stale);
+    assert_eq!(price(&stale.reader), "20");
+    writer.mark(SyncState::Live);
+    task.capture().unwrap();
+    assert!(
+        reader.snapshot_for(policy).unwrap().stale,
+        "an aging replacement cannot freshen an old reference"
+    );
+    let replacement = writer
+        .begin_snapshot()
+        .unwrap()
+        .finish("new-generation")
+        .unwrap();
+    writer.install_snapshot(replacement).unwrap();
+    assert!(matches!(
+        reader.snapshot_for(policy),
+        Err(SnapshotError::WarmingUp)
+    ));
+    task.capture().unwrap();
+    assert_eq!(reader.0.history.retained.lock().unwrap().entries.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_selection_uses_cutoff_and_shares_immutable_roots_without_blocking_live() {
     let (_dir, mut writer) = replica();
     let reader = writer.reader();

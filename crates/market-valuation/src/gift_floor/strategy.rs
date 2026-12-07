@@ -17,6 +17,30 @@ impl Strategy for GiftFloor {
         input: &Self::Input,
         context: &ValuationContext<'_>,
     ) -> Result<Self::Output, ValuationError> {
+        let (stats, pair) = Self::floors(input, context)?;
+        let mut report = stats.report(&input.traits, pair);
+        report.observed_at = Some(context.snapshot().observed_at());
+        Ok(report)
+    }
+}
+impl GiftFloor {
+    pub(crate) fn estimate(
+        input: &GiftAttributes,
+        context: &ValuationContext<'_>,
+    ) -> Result<crate::ValuationMetric, ValuationError> {
+        let (stats, pair) = Self::floors(input, context)?;
+        Ok(stats.estimate(&input.traits, &pair))
+    }
+    fn floors(
+        input: &GiftAttributes,
+        context: &ValuationContext<'_>,
+    ) -> Result<
+        (
+            std::sync::Arc<crate::floors::Statistics>,
+            crate::FloorValuation,
+        ),
+        ValuationError,
+    > {
         let stats = context.floor_statistics(&input.collection_id)?;
         let pair = match (input.traits.model.as_ref(), input.traits.backdrop.as_ref()) {
             (Some(model), Some(backdrop))
@@ -27,6 +51,6 @@ impl Strategy for GiftFloor {
             }
             _ => crate::floors::Floor::default().valuation(false),
         };
-        Ok(stats.report(&input.traits, pair))
+        Ok((stats, pair))
     }
 }

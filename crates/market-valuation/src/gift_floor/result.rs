@@ -12,6 +12,10 @@ pub enum GiftFloorBasis {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 pub struct GiftFloorValuation {
+    /// Time of the ask observation used to calculate this estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="schema", schema(value_type=Option<String>, format=DateTime))]
+    pub observed_at: Option<jiff::Timestamp>,
     pub collection_floor: FloorValuation,
     pub model_floor: FloorValuation,
     pub backdrop_floor: FloorValuation,

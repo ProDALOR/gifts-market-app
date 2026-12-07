@@ -114,20 +114,16 @@ impl ValuationHandle {
                                 target: input.target.as_ref().clone(),
                                 currency_id: input.currency.clone(),
                                 evaluated_at,
-                                stale: false,
+                                stale: snapshot.report_stale(&input.strategies).unwrap_or(true),
                                 results,
                             })
                         },
                         |_| {},
                     )?;
-                    let stale = snapshot.sync()?.state != market_gifts::SyncState::Live;
                     let results: Vec<_> = results
                         .into_iter()
                         .map(|item| match item {
-                            Ok(mut data) => {
-                                Arc::make_mut(&mut data).stale = stale;
-                                ValuationBatchItem::Value { data }
-                            }
+                            Ok(data) => ValuationBatchItem::Value { data },
                             Err(error) => ValuationBatchItem::Error { error },
                         })
                         .collect();
@@ -148,16 +144,21 @@ impl ValuationHandle {
         }
     }
 
-    /// Process independent event cutoffs in one admitted read. Results are published
-    /// by input index as they complete, including partial progress on cancellation.
-    pub async fn event_batch(
+    /// Select each event's immutable reference before it enters a bounded queue.
+    pub fn prepare_events(
         &self,
         queries: Vec<EventValuationQuery>,
-        report: impl FnMut(usize, Result<EventEstimate, ValuationErrorCode>) + Send + 'static,
-    ) -> Result<(), ValuationError> {
+    ) -> Result<PreparedEventValuations, ValuationError> {
         if queries.is_empty() || queries.len() > MAX_VALUATION_BATCH {
             return Err(ValuationError::invalid("select 1..=100 batch queries"));
         }
+        crate::event::prepare(&self.source.snapshot()?, queries)
+    }
+    pub async fn evaluate_events(
+        &self,
+        prepared: PreparedEventValuations,
+        report: impl FnMut(usize, Result<EventEstimate, ValuationErrorCode>) + Send + 'static,
+    ) -> Result<(), ValuationError> {
         let _permit = self
             .batch_slots
             .try_acquire()
@@ -165,7 +166,7 @@ impl ValuationHandle {
         let books = self.books.clone();
         let work = self
             .source
-            .prepare(move |snapshot| crate::event::evaluate(&snapshot, &books, queries, report));
+            .prepare(move |snapshot| crate::event::evaluate(&snapshot, &books, prepared, report));
         tokio::select! { biased;
             _ = self.native.closed() => Err(ValuationError::unavailable("Valuation service stopped")),
             result = tokio::time::timeout(std::time::Duration::from_secs(30), work) => {
@@ -192,13 +193,20 @@ impl ValuationHandle {
             .try_acquire_owned()
             .map_err(|_| ValuationError::capacity("Valuation watch capacity reached"))?;
         let mut status = self.status.clone();
-        status.borrow_and_update();
+        let market_stale = status.borrow_and_update().state != market_replica::SyncState::Live;
+        let observations = request
+            .strategies
+            .iter()
+            .any(|strategy| strategy.metadata().snapshot != SnapshotPolicy::Live)
+            .then(|| self.source.snapshot_updates());
         let current = self.read(request.clone(), None).await?;
         Ok(ValuationWatch {
             handle: self.clone(),
             request,
             current,
             status,
+            market_stale,
+            observations,
             _permit: permit,
         })
     }
@@ -258,6 +266,8 @@ pub struct ValuationWatch {
     request: crate::market::PreparedQuery,
     current: Arc<crate::market::ValuationRead>,
     status: watch::Receiver<market_replica::SyncStatus>,
+    market_stale: bool,
+    observations: Option<watch::Receiver<()>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 impl ValuationWatch {
@@ -265,15 +275,31 @@ impl ValuationWatch {
         self.current.report.clone()
     }
     pub async fn changed(&mut self) -> Result<Arc<ValuationReport>, ValuationError> {
+        let mut promotion_pending = false;
         loop {
             let stale = self.status.borrow_and_update().state != market_replica::SyncState::Live;
-            if stale == self.current.report.stale
+            let promoted = self.observations.as_mut().is_some_and(|observations| {
+                let changed = observations.has_changed().unwrap_or(false);
+                observations.borrow_and_update();
+                changed
+            });
+            if stale == self.market_stale
+                && !promoted
+                && !promotion_pending
                 && tokio::time::Instant::now() < self.current.deadline()
             {
                 tokio::select! {
                     _ = self.handle.native.closed() => return Err(ValuationError::unavailable("Valuation service stopped")),
                     _ = tokio::time::sleep_until(self.current.deadline()) => {},
                     changed = self.status.changed() => changed.map_err(|_|ValuationError::unavailable("Valuation source closed"))?,
+                    _ = async {
+                        match &mut self.observations {
+                            Some(observations) => {
+                                observations.changed().await.ok();
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => promotion_pending = true,
                 }
                 continue;
             }
@@ -284,6 +310,8 @@ impl ValuationWatch {
             let changed = !Arc::ptr_eq(&next.report, &self.current.report);
             // Always retain the new deadline, including when the report is unchanged.
             self.current = next;
+            self.market_stale = stale;
+            promotion_pending = false;
             if changed {
                 return Ok(self.current());
             }

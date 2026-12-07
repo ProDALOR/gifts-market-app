@@ -73,6 +73,33 @@ pub(crate) fn evaluate_batch<T>(
     session: &mut super::context::ValuationSession<'_>,
     inputs: Vec<Result<BatchInput, StrategyFailure>>,
     mut project: impl FnMut(usize, &BatchInput, Vec<StrategyOutcome>) -> T,
+    progress: impl FnMut(usize),
+) -> Result<Vec<Result<T, StrategyFailure>>, ValuationError> {
+    map_batch(
+        session,
+        inputs,
+        |index, input, session| {
+            let outcomes = evaluate_strategies(
+                input.target.clone(),
+                &input.strategies,
+                input.period,
+                &input.currency,
+                session,
+            )?;
+            Ok(project(index, input, outcomes))
+        },
+        progress,
+    )
+}
+
+pub(crate) fn map_batch<T>(
+    session: &mut super::context::ValuationSession<'_>,
+    inputs: Vec<Result<BatchInput, StrategyFailure>>,
+    mut evaluate: impl FnMut(
+        usize,
+        &BatchInput,
+        &mut super::context::ValuationSession<'_>,
+    ) -> Result<T, ValuationError>,
     mut progress: impl FnMut(usize),
 ) -> Result<Vec<Result<T, StrategyFailure>>, ValuationError> {
     let snapshot = session.snapshot();
@@ -102,17 +129,10 @@ pub(crate) fn evaluate_batch<T>(
         }
     }
     progress(completed);
-    for ((currency, _), entries) in groups {
+    for entries in groups.into_values() {
         for (index, input) in entries {
             snapshot.check_cancelled()?;
-            let outcomes = evaluate_strategies(
-                input.target.clone(),
-                &input.strategies,
-                input.period,
-                &currency,
-                session,
-            )?;
-            results[index] = Some(Ok(project(index, &input, outcomes)));
+            results[index] = Some(Ok(evaluate(index, &input, session)?));
             completed += 1;
             if completed.is_multiple_of(25) {
                 progress(completed);

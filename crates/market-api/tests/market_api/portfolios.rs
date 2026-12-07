@@ -270,6 +270,7 @@ impl market_portfolio::ValuationProvider for Values {
         Ok(Arc::new(market_valuation::InventoryValuation {
             currency_id: currency,
             evaluated_at: jiff::Timestamp::now(),
+            observed_at: None,
             stale: false,
             total: Some(total.try_into().unwrap()),
             priced: gifts.len(),

@@ -21,6 +21,9 @@ pub struct InventoryValuation {
     pub currency_id: CurrencyId,
     #[cfg_attr(feature="schema", schema(value_type=String, format=DateTime))]
     pub evaluated_at: jiff::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="schema", schema(value_type=Option<String>, format=DateTime))]
+    pub observed_at: Option<jiff::Timestamp>,
     pub stale: bool,
     pub total: Option<Amount>,
     pub priced: usize,
@@ -44,10 +47,13 @@ impl crate::ValuationHandle {
             .prepare(move |snapshot| -> Result<_, ValuationError> {
                 snapshot.require_currency(&currency)?;
                 let mut session = crate::market::ValuationSession::new(&snapshot, &books);
-                if !gifts.is_empty() {
-                    // Warmup must not resolve/scan thousands of gifts or publish an unpriced total.
-                    session.prepare(GiftFloor::SNAPSHOT)?;
-                }
+                // Warmup must not resolve thousands of gifts or publish an unpriced total.
+                let (observed_at, observation_stale) = if gifts.is_empty() {
+                    (None, false)
+                } else {
+                    let selected = session.selected(GiftFloor::SNAPSHOT)?;
+                    (Some(selected.observed_at()), selected.stale)
+                };
                 let started = std::time::Instant::now();
                 tracing::info!(
                     gifts = gifts.len(),
@@ -108,24 +114,19 @@ impl crate::ValuationHandle {
                     resolution_ms,
                     "portfolio attributes resolved"
                 );
-                let estimates = crate::market::evaluate_batch(
+                let estimates = crate::market::map_batch(
                     &mut session,
                     inputs,
-                    |_, _, outcomes| match outcomes
-                        .into_iter()
-                        .next()
-                        .expect("one inventory strategy")
-                    {
-                        crate::StrategyOutcome::Value(crate::StrategyValuation::GiftFloor(
-                            value,
-                        )) => match value.final_mark {
-                            ValuationMetric::Value { value } => Ok(value),
-                            ValuationMetric::Unavailable { error } => {
-                                Err(format!("{:?}", error.code))
-                            }
-                        },
-                        crate::StrategyOutcome::Error { error, .. } => Err(error.message),
-                        _ => unreachable!("inventory requests the gift floor strategy"),
+                    |_, input, session| {
+                        Ok(session
+                            .estimate(&input.target, &input.currency)
+                            .map_err(|error| error.message().to_owned())
+                            .and_then(|metric| match metric {
+                                ValuationMetric::Value { value } => Ok(value),
+                                ValuationMetric::Unavailable { error } => {
+                                    Err(format!("{:?}", error.code))
+                                }
+                            }))
                     },
                     |count| {
                         progress.send_replace(count);
@@ -160,7 +161,9 @@ impl crate::ValuationHandle {
                 Ok(Arc::new(InventoryValuation {
                     currency_id: currency,
                     evaluated_at: jiff::Timestamp::now(),
-                    stale: snapshot.sync()?.state != market_gifts::SyncState::Live,
+                    observed_at,
+                    stale: observation_stale
+                        || snapshot.sync()?.state != market_gifts::SyncState::Live,
                     total: if priced > 0 || gifts.is_empty() {
                         Some(
                             Amount::new(total.to_string())
@@ -325,10 +328,7 @@ mod tests {
             crate::SnapshotPolicy::Delayed { seconds: 60 }
         );
         let history = crate::required_snapshot_history().unwrap();
-        assert_eq!(
-            history.protected_delay,
-            Some(std::time::Duration::from_secs(60))
-        );
+        assert_eq!(history.rotation, Some(std::time::Duration::from_secs(60)));
         assert_eq!(
             history.contents,
             market_replica::SnapshotContents::AsksAndCatalog

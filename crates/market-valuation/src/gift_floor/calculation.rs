@@ -5,8 +5,21 @@ use crate::types::*;
 use market_gifts::*;
 use rust_decimal::Decimal;
 
+type Floors = [crate::FloorValuation; 3];
 impl Statistics {
     pub fn report(&self, traits: &GiftTraits, pair: crate::FloorValuation) -> GiftFloorValuation {
+        let [collection, model, backdrop] = self.gift_floors(traits);
+        calculate(collection, model, backdrop, pair)
+    }
+    pub(crate) fn estimate(
+        &self,
+        traits: &GiftTraits,
+        pair: &crate::FloorValuation,
+    ) -> ValuationMetric {
+        let [collection, model, backdrop] = self.gift_floors(traits);
+        Prepared::new(&collection, &model, &backdrop).mark(pair)
+    }
+    fn gift_floors(&self, traits: &GiftTraits) -> Floors {
         let empty = Floor::default();
         let model = traits
             .model
@@ -20,12 +33,11 @@ impl Statistics {
         let backdrop_floor = backdrop
             .and_then(|id| self.backdrops.get(id))
             .unwrap_or(&empty);
-        calculate(
+        [
             self.collection.valuation(true),
             model_floor.valuation(model.is_some()),
             backdrop_floor.valuation(backdrop.is_some()),
-            pair,
-        )
+        ]
     }
 }
 
@@ -70,64 +82,96 @@ fn ratio(base: &Calculation, selected: &Calculation) -> Calculation {
         .checked_div(base.clone()?)
         .ok_or_else(overflow)
 }
+struct Prepared {
+    base: Calculation,
+    model: Calculation,
+    backdrop: Calculation,
+    model_premium: Calculation,
+    backdrop_premium: Calculation,
+    estimate: Calculation,
+}
+impl Prepared {
+    fn new(
+        collection_floor: &crate::FloorValuation,
+        model_floor: &crate::FloorValuation,
+        backdrop_floor: &crate::FloorValuation,
+    ) -> Self {
+        let base = value(
+            &collection_floor.price,
+            ValuationDependency::CollectionFloor,
+        )
+        .and_then(|base| {
+            if base > Decimal::ZERO {
+                Ok(base)
+            } else {
+                Err(ValuationIssue {
+                    code: ValuationIssueCode::InvalidBaseline,
+                    message: "Collection floor must be positive".into(),
+                    required_samples: None,
+                    available_samples: None,
+                    dependency: Some(ValuationDependency::CollectionFloor),
+                })
+            }
+        });
+        let model = value(&model_floor.price, ValuationDependency::ModelFloor);
+        let backdrop = value(&backdrop_floor.price, ValuationDependency::BackdropFloor);
+        let model_premium = premium(&base, &model);
+        let backdrop_premium = premium(&base, &backdrop);
+        let estimate = (|| {
+            let base = base.clone()?;
+            let model_premium = model_premium.clone()?;
+            let backdrop_premium = backdrop_premium.clone()?;
+            base.checked_add(model_premium)
+                .and_then(|value| value.checked_add(backdrop_premium))
+                .ok_or_else(overflow)
+        })();
+        Self {
+            base,
+            model,
+            backdrop,
+            model_premium,
+            backdrop_premium,
+            estimate,
+        }
+    }
+    fn mark(&self, pair: &crate::FloorValuation) -> ValuationMetric {
+        let cap = pair.value().map(Amount::decimal);
+        let mark = match self.estimate.clone() {
+            Ok(estimate) => Ok(cap.map_or(estimate, |cap| estimate.min(cap))),
+            // All summands are nonnegative: an overflowing sum exceeds a representable cap.
+            Err(error)
+                if error.code == ValuationIssueCode::CalculationOverflow && cap.is_some() =>
+            {
+                Ok(cap.unwrap())
+            }
+            Err(error) => Err(error),
+        };
+        metric(mark, true)
+    }
+}
+
 fn calculate(
     collection_floor: crate::FloorValuation,
     model_floor: crate::FloorValuation,
     backdrop_floor: crate::FloorValuation,
     model_backdrop_floor: crate::FloorValuation,
 ) -> GiftFloorValuation {
-    let base = value(
-        &collection_floor.price,
-        ValuationDependency::CollectionFloor,
-    )
-    .and_then(|base| {
-        if base > Decimal::ZERO {
-            Ok(base)
-        } else {
-            Err(ValuationIssue {
-                code: ValuationIssueCode::InvalidBaseline,
-                message: "Collection floor must be positive".into(),
-                required_samples: None,
-                available_samples: None,
-                dependency: Some(ValuationDependency::CollectionFloor),
-            })
-        }
-    });
-    let model = value(&model_floor.price, ValuationDependency::ModelFloor);
-    let backdrop = value(&backdrop_floor.price, ValuationDependency::BackdropFloor);
-    let model_premium = premium(&base, &model);
-    let backdrop_premium = premium(&base, &backdrop);
-    let estimate = (|| {
-        let base = base.clone()?;
-        let model_premium = model_premium.clone()?;
-        let backdrop_premium = backdrop_premium.clone()?;
-        base.checked_add(model_premium)
-            .and_then(|value| value.checked_add(backdrop_premium))
-            .ok_or_else(overflow)
-    })();
-    let cap = model_backdrop_floor.value().map(Amount::decimal);
-    let mark = match estimate.clone() {
-        Ok(estimate) => Ok(cap.map_or(estimate, |cap| estimate.min(cap))),
-        // All summands are nonnegative: an overflowing sum exceeds a representable cap.
-        Err(error) if error.code == ValuationIssueCode::CalculationOverflow && cap.is_some() => {
-            Ok(cap.unwrap())
-        }
-        Err(error) => Err(error),
-    };
-    let final_mark = metric(mark, true);
+    let prepared = Prepared::new(&collection_floor, &model_floor, &backdrop_floor);
+    let final_mark = prepared.mark(&model_backdrop_floor);
     let basis = final_mark.value().map(|_| {
-        if cap.is_some() {
+        if model_backdrop_floor.value().is_some() {
             GiftFloorBasis::PairCapped
         } else {
             GiftFloorBasis::Additive
         }
     });
     GiftFloorValuation {
-        model_multiplier: metric(ratio(&base, &model), true),
-        backdrop_multiplier: metric(ratio(&base, &backdrop), true),
-        model_premium: metric(model_premium, false),
-        backdrop_premium: metric(backdrop_premium, false),
-        additive_estimate: metric(estimate, false),
+        observed_at: None,
+        model_multiplier: metric(ratio(&prepared.base, &prepared.model), true),
+        backdrop_multiplier: metric(ratio(&prepared.base, &prepared.backdrop), true),
+        model_premium: metric(prepared.model_premium, false),
+        backdrop_premium: metric(prepared.backdrop_premium, false),
+        additive_estimate: metric(prepared.estimate, false),
         final_mark,
         basis,
         collection_floor,

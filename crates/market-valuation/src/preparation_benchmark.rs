@@ -21,7 +21,6 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
     const BIDS: usize = 20_000;
     const BID_UPDATES: usize = 2_048;
     const TICKS: usize = 90;
-    const MIB: usize = 1024 * 1024;
     let (_dir, mut writer) = book();
     let ask_row = |i: usize, price: &str| {
         ask(
@@ -66,10 +65,8 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
 
     let reader = writer.reader();
     let seed_generation = reader.snapshot_identity().unwrap().generation();
-    let config = market_replica::SnapshotHistoryConfig {
-        max_bytes: 32 * MIB,
-        ..crate::required_snapshot_history().unwrap()
-    };
+    let config = crate::required_snapshot_history().unwrap();
+    let rotation = config.rotation.expect("rotating history");
     assert_eq!(
         config.contents,
         market_replica::SnapshotContents::AsksAndCatalog
@@ -117,7 +114,7 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
     let first = evaluate(None).await.0;
     assert_eq!(mark(&first), "1");
     let preparations = books.preparations.load(Ordering::Relaxed);
-    test_support::refresh_interval().await;
+    history.capture_after(rotation).await;
     let baseline = evaluate(Some(first)).await.0;
     assert_eq!(mark(&baseline), "1");
     let idle_preparations = books.preparations.load(Ordering::Relaxed) - preparations;
@@ -131,13 +128,16 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
     let early = evaluate(Some(baseline.clone())).await.0;
     assert!(Arc::ptr_eq(&baseline.report, &early.report));
     let preparations = books.preparations.load(Ordering::Relaxed);
-    test_support::refresh_interval().await;
+    history.capture_after(rotation).await;
     let (mut previous, _, mut report_observation) = evaluate(Some(early)).await;
     assert_eq!(mark(&previous), "1");
     let bid_only_preparations = books.preparations.load(Ordering::Relaxed) - preparations;
     println!(
         "ask preparations on refresh: {idle_preparations} with no updates, {bid_only_preparations} after bid-only update"
     );
+
+    assert_eq!(idle_preparations, 0);
+    assert_eq!(bid_only_preparations, 0);
 
     let mut expected = BTreeMap::from([
         (seed_generation, "1".to_owned()),
@@ -173,7 +173,17 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
             reader.snapshot_identity().unwrap().generation(),
             price.as_str().to_owned(),
         );
-        history.capture_after(config.interval).await;
+        let next = reader
+            .snapshot_for(GiftFloor::SNAPSHOT)
+            .unwrap()
+            .refresh_after
+            .unwrap();
+        let remaining = next.saturating_duration_since(tokio::time::Instant::now());
+        if remaining <= config.interval {
+            history.capture_after(remaining).await;
+        } else {
+            test_support::history::advance(config.interval).await;
+        }
         let started = Instant::now();
         let (current, generation, observed_at) = evaluate(Some(previous.clone())).await;
         latencies.push(started.elapsed());
@@ -190,12 +200,15 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
         refreshes > 1,
         "churn must advance the delayed valuation reference"
     );
+    assert!(
+        max_age <= rotation * 2 + Duration::from_secs(1),
+        "oldest estimate: {max_age:?}"
+    );
     latencies.sort_unstable();
     let p95 = latencies[(latencies.len() * 95).div_ceil(100) - 1];
     println!(
-        "asks-only: {ASKS} seeded asks, {BIDS} bids, {ask_updates} ask updates, {} bid updates, {TICKS}/{TICKS} gift-floor reads, {refreshes} report refreshes, p95={p95:?}, max observation age={max_age:?}, budget={} MiB",
-        TICKS * BID_UPDATES,
-        config.max_bytes / MIB
+        "asks-only: {ASKS} seeded asks, {BIDS} bids, {ask_updates} ask updates, {} bid updates, {TICKS}/{TICKS} gift-floor reads, {refreshes} report refreshes, p95={p95:?}, max observation age={max_age:?}, two rotating roots",
+        TICKS * BID_UPDATES
     );
     history.stop().await;
     runtime.shutdown().await;

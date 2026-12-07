@@ -369,14 +369,42 @@ impl BookIndex {
     pub(crate) fn contains(&self, key: &w::BookKey) -> bool {
         self.references.contains_key(&Book::from(key))
     }
-    pub(crate) fn has_orders(&self, key: &w::BookKey) -> bool {
-        self.active(&Book::from(key))
-    }
-    pub(crate) fn has_group(&self, item: &str, currency: &str) -> bool {
-        self.groups.contains_key(&BookGroup {
+    pub(crate) fn has_scoped_orders(
+        &self,
+        item: &str,
+        currency: Option<&str>,
+        venue: Option<&str>,
+        mode: Option<ActiveMode>,
+    ) -> bool {
+        let present = |book: &Book| {
+            venue.is_none_or(|venue| venue == book.venue_id)
+                && mode.map_or_else(
+                    || self.active(book),
+                    |mode| {
+                        self.partitions(mode).contains_key(&BookPartition {
+                            book: book.clone(),
+                            mode,
+                        })
+                    },
+                )
+        };
+        if let Some(currency) = currency {
+            return self
+                .groups
+                .get(&BookGroup {
+                    item_type_id: item.into(),
+                    currency_id: currency.into(),
+                })
+                .is_some_and(|books| books.iter().any(present));
+        }
+        let start = BookGroup {
             item_type_id: item.into(),
-            currency_id: currency.into(),
-        })
+            currency_id: String::new(),
+        };
+        self.groups
+            .range(start..)
+            .take_while(|(group, _)| group.item_type_id == item)
+            .any(|(_, books)| books.iter().any(present))
     }
 
     fn add_book(&mut self, book: Book) {

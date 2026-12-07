@@ -24,7 +24,7 @@ impl ValuationRead {
         books: &BookCache,
         previous: Option<&Arc<Self>>,
     ) -> Result<Arc<Self>, ValuationError> {
-        let stale = snapshot.sync()?.state != market_gifts::SyncState::Live;
+        let stale = snapshot.report_stale(&input.strategies)?;
         if let Some(previous) =
             previous.filter(|previous| previous.external_gift == input.external_gift)
         {
@@ -87,7 +87,6 @@ impl ValuationRead {
                 "Valuation refresh elapsed during the read; retry",
             ));
         }
-        let stale = snapshot.sync()?.state != market_gifts::SyncState::Live;
         Ok(Arc::new(Self {
             external_gift: input.external_gift.clone(),
             report: Arc::new(ValuationReport {

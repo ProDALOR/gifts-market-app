@@ -80,18 +80,22 @@ impl History {
             self.floor = event.id.sequence;
         }
     }
-    pub fn append(&mut self, mut event: Activity) -> bool {
+    #[cfg(test)]
+    pub fn append(&mut self, event: Activity) -> bool {
+        self.record(event).is_some()
+    }
+    pub fn record(&mut self, mut event: Activity) -> Option<Arc<Activity>> {
         self.trim();
         if !recent(&event, tokio::time::Instant::now()) {
-            return false;
+            return None;
         }
         if let Some(key) = execution(&event)
             && !self.executions.insert(key)
         {
-            return false;
+            return None;
         }
         if !self.quotes.should_publish(&mut event) {
-            return false;
+            return None;
         }
         self.sequence = self
             .sequence
@@ -102,9 +106,10 @@ impl History {
             sequence: self.sequence,
         };
         self.bytes = self.bytes.saturating_add(event.bytes);
-        self.events.push_back(Arc::new(event));
+        let event = Arc::new(event);
+        self.events.push_back(event.clone());
         self.trim();
-        true
+        Some(event)
     }
     pub(super) fn validate(&self, cursor: FeedCursor) -> Result<(), FeedError> {
         if cursor.epoch != self.epoch

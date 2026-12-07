@@ -413,9 +413,6 @@ impl<'a> ValuationSession<'a> {
         });
         self.frames.len() - 1
     }
-    pub fn prepare(&mut self, policy: crate::SnapshotPolicy) -> Result<(), ValuationError> {
-        self.selected(policy).map(|_| ())
-    }
     pub fn selected(
         &mut self,
         policy: crate::SnapshotPolicy,
@@ -446,6 +443,31 @@ impl<'a> ValuationSession<'a> {
         } else {
             entry.metadata().snapshot
         };
+        entry.evaluate(target, period, self.context(policy, currency)?)
+    }
+    pub(crate) fn estimate(
+        &mut self,
+        target: &Arc<super::ResolvedTarget>,
+        currency: &CurrencyId,
+    ) -> Result<crate::ValuationMetric, ValuationError> {
+        use crate::{AskFloor, GiftFloor, Strategy, StrategyInput};
+        let context = self.context(GiftFloor::SNAPSHOT, currency)?;
+        match target.as_ref() {
+            super::ResolvedTarget::GiftAttributes(gift) => GiftFloor::estimate(gift, context),
+            super::ResolvedTarget::Selection { .. } => {
+                let input = <AskFloor as Strategy>::Input::resolve(target.clone(), None)?;
+                AskFloor.evaluate(&input, context).map(|floor| floor.price)
+            }
+            _ => Err(ValuationError::unsupported_target(
+                "Unsupported estimate target",
+            )),
+        }
+    }
+    fn context(
+        &mut self,
+        policy: crate::SnapshotPolicy,
+        currency: &CurrencyId,
+    ) -> Result<&ValuationContext<'a>, ValuationError> {
         let index = self.frame(policy);
         let frame = &mut self.frames[index];
         let selected = frame.snapshot.as_ref().map_err(Clone::clone)?;
@@ -456,10 +478,9 @@ impl<'a> ValuationSession<'a> {
         {
             frame.context = None;
         }
-        let context = frame
+        Ok(frame
             .context
-            .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books));
-        entry.evaluate(target, period, context)
+            .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books)))
     }
     pub(super) fn into_reads(
         self,

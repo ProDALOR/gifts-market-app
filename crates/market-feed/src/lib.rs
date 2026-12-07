@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 pub use types::*;
 
@@ -58,7 +58,7 @@ struct Shared {
     changed: watch::Sender<bool>,
     stopped: CancellationToken,
     watches: Arc<Semaphore>,
-    enrichment: Semaphore,
+    valued: watch::Sender<()>,
     valuation: market_valuation::ValuationHandle,
 }
 #[derive(Clone)]
@@ -96,7 +96,7 @@ impl FeedService {
             changed: watch::channel(false).0,
             stopped: CancellationToken::new(),
             watches: Arc::new(Semaphore::new(config.max_watches)),
-            enrichment: Semaphore::new(1),
+            valued: watch::channel(()).0,
             valuation,
         }));
         Ok(Self {
@@ -115,12 +115,24 @@ impl Drop for FeedTask {
     fn drop(&mut self) {
         self.handle.0.stopped.cancel();
         self.handle.0.watches.close();
-        self.handle.0.enrichment.close();
     }
 }
 impl FeedTask {
     pub async fn run(mut self, stop: CancellationToken) -> Result<(), FeedError> {
-        self.rebaseline(&stop, false).await?;
+        let (queue, pending) = mpsc::channel(4);
+        let handle = self.handle.clone();
+        tokio::select! { biased;
+            result = self.ingest(&stop, queue) => result,
+            () = handle.value_pending(pending, &stop) => Ok(()),
+        }
+    }
+    async fn ingest(
+        &mut self,
+        stop: &CancellationToken,
+        queue: mpsc::Sender<valuation::Pending>,
+    ) -> Result<(), FeedError> {
+        self.rebaseline(stop, false).await?;
+        let mut valuation_epoch = stop.child_token();
         loop {
             let change = tokio::select! {biased;
                 _=stop.cancelled()=>return Ok(()),
@@ -134,14 +146,18 @@ impl FeedTask {
                     {
                         continue;
                     }
-                    self.rebaseline(&stop, true).await?;
+                    valuation_epoch.cancel();
+                    valuation_epoch = stop.child_token();
+                    self.rebaseline(stop, true).await?;
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(
                         skipped,
                         "activity source lagged; resetting bounded feed history"
                     );
-                    self.rebaseline(&stop, true).await?;
+                    valuation_epoch.cancel();
+                    valuation_epoch = stop.child_token();
+                    self.rebaseline(stop, true).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Err(FeedError::Stopped),
                 Ok(EntityChanges::Batch {
@@ -151,7 +167,7 @@ impl FeedTask {
                     changes,
                 }) => {
                     let Some(baseline) = self.baseline else {
-                        self.rebaseline(&stop, true).await?;
+                        self.rebaseline(stop, true).await?;
                         continue;
                     };
                     // The pinned baseline may already cover buffered changes, including older datasets.
@@ -159,7 +175,9 @@ impl FeedTask {
                         continue;
                     }
                     if !baseline.identity.same_dataset(checkpoint.identity) {
-                        self.rebaseline(&stop, true).await?;
+                        valuation_epoch.cancel();
+                        valuation_epoch = stop.child_token();
+                        self.rebaseline(stop, true).await?;
                         continue;
                     }
                     let identity = checkpoint.identity;
@@ -209,13 +227,15 @@ impl FeedTask {
                         .history
                         .lock()
                         .map_err(|_| FeedError::Stopped)?;
-                    let mut published = false;
                     self.baseline = Some(checkpoint);
-                    for event in events {
-                        published |= history.append(event);
-                    }
+                    let events: Vec<_> = events
+                        .into_iter()
+                        .filter_map(|event| history.record(event))
+                        .collect();
                     drop(history);
-                    if published {
+                    if !events.is_empty() {
+                        self.handle
+                            .queue_valuations(&queue, events, &valuation_epoch);
                         self.handle.0.changed.send_replace(true);
                     }
                 }
@@ -326,10 +346,11 @@ impl FeedHandle {
             interesting::retain_active(&self.0.reader, &mut page.events)?;
         }
         if query.include_valuation {
-            // A cold estimate never blocks ingestion. Cancelled callers release admission.
+            // Wait briefly for already queued results so a forward watch can deliver
+            // the estimate with its event. Query clients never start valuation work.
             tokio::select! {biased;
                 _=self.0.stopped.cancelled()=>return Err(FeedError::Stopped),
-                _=tokio::time::timeout(Duration::from_secs(2),self.enrich(&page.events, query.filters.interesting_only))=>{},
+                _=tokio::time::timeout(valuation::VALUATION_BUDGET,self.wait_for_valuations(&page.events, query.filters.interesting_only))=>{},
             }
         }
         if self.0.stopped.is_cancelled() {
