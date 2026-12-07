@@ -35,7 +35,39 @@ pub struct ReadBatch {
     /// Monotonic observation clock within this reader instance; not a scoped cache key.
     pub observed: u64,
     pub snapshot: Option<SnapshotId>,
+    pending_snapshot: Option<ReadSnapshotLease>,
 }
+impl ReadBatch {
+    pub fn take_pending_snapshot(&mut self) -> Option<ReadSnapshotLease> {
+        self.pending_snapshot.take()
+    }
+}
+
+/// A newly retained view until the transport hands its ID to the caller.
+pub struct ReadSnapshotLease {
+    reader: Weak<ReadState>,
+    key: Option<String>,
+}
+impl ReadSnapshotLease {
+    pub fn commit(mut self) {
+        self.key = None;
+    }
+}
+impl Drop for ReadSnapshotLease {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Some(reader) = self.reader.upgrade()
+        {
+            let retired = reader
+                .views
+                .lock()
+                .ok()
+                .and_then(|mut views| views.remove(&key));
+            drop(retired);
+        }
+    }
+}
+
 fn entity_rank(entity: &w::Entity, sort: Sort, history: bool) -> Result<Decimal, Status> {
     let order = state::order(entity).ok_or_else(|| Status::data_loss("missing order"))?;
     if sort == Sort::Identity {
@@ -74,8 +106,23 @@ impl ReplicaReader {
             include,
         )
     }
-    /// Resolve application selectors inside the retained/pinned view, before compiling indexes.
+    /// Resolve selectors inside the retained view and return a caller-owned snapshot.
     pub fn query_range_prepared(
+        &self,
+        request: w::ReadRequest,
+        read: RangeRequest,
+        complete: bool,
+        prepare: impl FnOnce(&Self, w::ReadRequest) -> Result<w::ReadRequest, Status>,
+        include: impl Fn(&w::Entity) -> Result<bool, Status>,
+    ) -> Result<ReadBatch, Status> {
+        let mut batch = self.query_range_for_delivery(request, read, complete, prepare, include)?;
+        if let Some(lease) = batch.take_pending_snapshot() {
+            lease.commit();
+        }
+        Ok(batch)
+    }
+    /// Resolve selectors inside the retained view. New leases are released unless committed.
+    pub fn query_range_for_delivery(
         &self,
         request: w::ReadRequest,
         read: RangeRequest,
@@ -327,6 +374,8 @@ impl ReplicaReader {
                 "watched range exceeds row budget; narrow its bounds",
             ));
         }
+        let revision = reader.read_revision(&request)?;
+        let mut pending_snapshot = None;
         if let Some(id) = &snapshot {
             let mut views = self.0.views.lock().map_err(storage::failure)?;
             self.check_cancelled()?;
@@ -340,14 +389,19 @@ impl ReplicaReader {
                 if views.len() >= READ_LIMITS.max_retained_snapshots {
                     return Err(Status::resource_exhausted("snapshot capacity reached"));
                 }
+                let key = id.to_string();
                 views.insert(
-                    id.to_string(),
+                    key.clone(),
                     RetainedView {
                         view: view.clone(),
                         until: Instant::now()
                             + Duration::from_secs(READ_LIMITS.snapshot_idle_seconds),
                     },
                 );
+                pending_snapshot = Some(ReadSnapshotLease {
+                    reader: Arc::downgrade(&self.0),
+                    key: Some(key),
+                });
             }
         }
         let coverage = if !complete && has_after {
@@ -363,9 +417,10 @@ impl ReplicaReader {
         Ok(ReadBatch {
             entries,
             range: coverage,
-            revision: reader.read_revision(&request)?,
+            revision,
             observed: view.revisions.sequence,
             snapshot,
+            pending_snapshot,
         })
     }
     pub fn release_snapshot(&self, id: SnapshotId) -> Result<(), Status> {

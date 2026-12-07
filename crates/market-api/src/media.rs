@@ -119,15 +119,8 @@ pub(crate) async fn get(
         Ok(image) => image,
         Err(error) => return Ok(failure(error)),
     };
-    let unchanged = crate::http::etag_matches(&request, image.etag());
-    let mut response = if unchanged {
-        HttpResponse::NotModified()
-    } else {
-        HttpResponse::Ok()
-    };
-    response
-        .insert_header((header::ETAG, image.etag()))
-        .insert_header((header::CACHE_CONTROL, "public,max-age=86400"));
+    let (mut response, unchanged) =
+        crate::http::conditional(&request, image.etag(), "public,max-age=86400");
     if image.content_type() == "image/svg+xml" {
         response
             .insert_header((header::VARY, "Accept-Encoding"))

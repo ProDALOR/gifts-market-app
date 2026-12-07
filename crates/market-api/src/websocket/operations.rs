@@ -9,7 +9,6 @@ use crate::{
     error::{ApiError, Result},
     models::{ApiRequest, ApiResult, ServerFrame},
 };
-use actix_web::web::Bytes;
 use market_actors::{DataUpdate, DataWatch};
 use std::{future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -57,9 +56,8 @@ impl OperationContext {
     async fn fail(&self, error: ApiError) -> End {
         end(self.send(Payload::Error(error), true).await)
     }
-    async fn finish(&self, result: Result<Bytes>) -> End {
-        let payload = result.map(Payload::Encoded).unwrap_or_else(Payload::Error);
-        end(self.send(payload, true).await)
+    async fn finish(&self, result: Result<Payload>) -> End {
+        end(self.send(result.unwrap_or_else(Payload::Error), true).await)
     }
     async fn setup<T>(
         &self,
@@ -261,6 +259,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                         )
                     })
                     .await
+                    .map(Payload::Encoded)
             }
             ApiRequest::PortfolioQuery { id, params } => {
                 let data = market.portfolio_query(params).await?;
@@ -275,6 +274,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                         )
                     })
                     .await
+                    .map(Payload::Encoded)
             }
             ApiRequest::PortfolioRefresh { id, params } => {
                 let data = market.portfolio_refresh(params).await?;
@@ -289,6 +289,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                         )
                     })
                     .await
+                    .map(Payload::Encoded)
             }
             ApiRequest::ValuationBatch { id, params } => {
                 let report = market.valuation_batch(*params).await?;
@@ -305,6 +306,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                         )
                     })
                     .await
+                    .map(Payload::Encoded)
             }
             ApiRequest::Valuation { id, params } => {
                 let report = market.valuation(*params).await?;
@@ -319,20 +321,24 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                         )
                     })
                     .await
+                    .map(Payload::Encoded)
             }
             ApiRequest::Orders { id, params } => {
-                let read = market.query_orders(*params).await?;
-                market
-                    .encode_response(move |writer| {
+                let (body, lease) = market
+                    .encode_order_read(*params, move |writer, read| {
                         serde_json::to_writer(
                             writer,
                             &ServerFrame::Result(ApiResult::Orders {
                                 id: &id,
-                                data: (&read).into(),
+                                data: read.into(),
                             }),
                         )
                     })
-                    .await
+                    .await?;
+                Ok(match lease {
+                    Some(lease) => Payload::OrderRead(body, lease),
+                    None => Payload::Encoded(body),
+                })
             }
         }
     };
@@ -519,7 +525,7 @@ mod tests {
             "user_id":7,"refresh_id":1,
             "progress":{"stage":"ready","checked":1,"valued":1,"collectibles":1},
             "inventory":{"checked_at":"2026-01-01T00:00:00Z","count":1,"scanned":1,"regular":0,"skipped":0,"complete":true},
-            "valuation":{"currency_id":"GRAM","evaluated_at":"2026-01-01T00:00:00Z","stale":false,"total":"0","priced":0,"unpriced":0,"items":[]}
+            "valuation":{"currency_id":"GRAM","evaluated_at":"2026-01-01T00:00:00Z","stale":false,"total":"0","priced":0,"unpriced":0,"unverified":0,"collections":[],"items":[]}
         })).unwrap();
         let mut next = original.clone();
         next.refresh_id += 1;

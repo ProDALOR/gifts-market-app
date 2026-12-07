@@ -320,43 +320,53 @@ impl AliasCatalog {
         Ok(result.into_iter().collect())
     }
     pub fn filters(&self, filters: &GiftFilters) -> Result<ResolvedGiftFilters, AliasError> {
-        let collection = filters
-            .collection_id
-            .as_ref()
-            .map(|c| self.collection(c))
-            .transpose()?;
+        let traits = self.traits(
+            filters.collection_id.as_ref(),
+            &filters.models,
+            &filters.backdrops,
+            &filters.patterns,
+        )?;
         Ok(ResolvedGiftFilters {
-            collection_id: collection.clone(),
+            collection_id: traits.collection_id,
             currency_id: filters.currency_id.clone(),
             venue_id: filters.venue_id.clone(),
+            models: traits.models,
+            backdrops: traits.backdrops,
+            patterns: traits.patterns,
+            number: filters.number.clone(),
+            price: filters.price.clone(),
+        })
+    }
+
+    pub fn traits(
+        &self,
+        collection: Option<&CollectionRef>,
+        models: &[crate::input::ModelRef],
+        backdrops: &[crate::input::BackdropRef],
+        patterns: &[crate::input::PatternRef],
+    ) -> Result<TraitSelection, AliasError> {
+        let collection_id = collection.map(|c| self.collection(c)).transpose()?;
+        let invalid = |_| AliasError::InvalidCatalog("invalid trait identity");
+        Ok(TraitSelection {
             models: self
-                .options(GiftTraitKind::Model, collection.as_ref(), &filters.models)?
+                .options(GiftTraitKind::Model, collection_id.as_ref(), models)?
                 .into_iter()
                 .map(ModelId::try_from)
                 .collect::<Result<_, _>>()
-                .map_err(|_| AliasError::InvalidCatalog("invalid trait identity"))?,
+                .map_err(invalid)?,
             backdrops: self
-                .options(
-                    GiftTraitKind::Backdrop,
-                    collection.as_ref(),
-                    &filters.backdrops,
-                )?
+                .options(GiftTraitKind::Backdrop, collection_id.as_ref(), backdrops)?
                 .into_iter()
                 .map(BackdropId::try_from)
                 .collect::<Result<_, _>>()
-                .map_err(|_| AliasError::InvalidCatalog("invalid trait identity"))?,
+                .map_err(invalid)?,
             patterns: self
-                .options(
-                    GiftTraitKind::Pattern,
-                    collection.as_ref(),
-                    &filters.patterns,
-                )?
+                .options(GiftTraitKind::Pattern, collection_id.as_ref(), patterns)?
                 .into_iter()
                 .map(PatternId::try_from)
                 .collect::<Result<_, _>>()
-                .map_err(|_| AliasError::InvalidCatalog("invalid trait identity"))?,
-            number: filters.number.clone(),
-            price: filters.price.clone(),
+                .map_err(invalid)?,
+            collection_id,
         })
     }
 }

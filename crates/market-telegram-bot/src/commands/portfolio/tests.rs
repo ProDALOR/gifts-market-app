@@ -51,6 +51,8 @@ fn sample(count: usize) -> PortfolioState {
             total: Some((count * 2).to_string().try_into().unwrap()),
             priced: count,
             unpriced: 0,
+            unverified: 0,
+            collections: vec![],
             items,
         })),
     }
@@ -545,6 +547,8 @@ fn visible_unverified_and_hosted_gifts_remain_in_reports_and_totals() {
             total: Some("6".into()),
             priced: 3,
             unpriced: 0,
+            unverified: 0,
+            collections: vec![],
             items,
         })),
     };
@@ -596,6 +600,8 @@ fn reports_expose_partial_inventory_and_plain_text_fallback() {
             total: None,
             priced: 0,
             unpriced: 1,
+            unverified: 0,
+            collections: vec![],
             items: vec![],
         })),
         refresh_after: None,

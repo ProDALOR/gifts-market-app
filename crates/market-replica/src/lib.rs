@@ -15,7 +15,7 @@ mod range;
 #[cfg(test)]
 mod range_tests;
 mod read_key;
-pub use range::{KeyRange, RangeRequest, ReadBatch, ReadEntry};
+pub use range::{KeyRange, RangeRequest, ReadBatch, ReadEntry, ReadSnapshotLease};
 pub use types::Sort;
 mod revisions;
 pub use revisions::{DirectoryRevision, MetadataDependencies, MetadataRevision, ReadRevision};

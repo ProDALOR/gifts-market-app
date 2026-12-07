@@ -73,15 +73,17 @@ pub(crate) fn include_order(entity: &w::Entity) -> std::result::Result<bool, ton
 
 /// Projection stays inside the admitted blocking read, including its cancellation/slot lifetime.
 pub(crate) fn projected_read(
-    batch: market_replica::ReadBatch,
+    mut batch: market_replica::ReadBatch,
 ) -> std::result::Result<crate::OrderSnapshot, tonic::Status> {
     let version = batch.revision;
     let observed = batch.observed;
+    let pending_snapshot = batch.take_pending_snapshot();
     let read =
         order_result(batch).map_err(|error| tonic::Status::unavailable(error.to_string()))?;
     Ok(crate::OrderSnapshot {
         read,
         version,
         observed,
+        pending_snapshot,
     })
 }

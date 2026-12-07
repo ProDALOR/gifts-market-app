@@ -122,8 +122,9 @@ async fn drive_with_writer(
             }
             result=async {write.as_mut().expect("guarded writer").await},if write.is_some()=>{
                 write=None;
-                let (frame,ok)=result;
+                let (mut frame,ok)=result;
                 if !ok {break CloseCode::Again;}
+                frame.delivered();
                 if frame.terminal && let Scope::Operation(key)=&frame.scope {registry.finish(key);}
             }
             Some(ok)=controls.next(),if !controls.is_empty()=>{if !ok {break CloseCode::Again;}}

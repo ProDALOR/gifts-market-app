@@ -55,6 +55,8 @@ pub type ModelRef = CatalogSelector<ModelId>;
 pub type BackdropRef = CatalogSelector<BackdropId>;
 pub type PatternRef = CatalogSelector<PatternId>;
 pub type GiftFilters = market_gifts::GiftFilters<CollectionRef, ModelRef, BackdropRef, PatternRef>;
+pub type TraitSelection =
+    market_gifts::TraitSelection<CollectionRef, ModelRef, BackdropRef, PatternRef>;
 pub type GiftOrderQuery = market_gifts::GiftOrderQuery<GiftFilters>;
 pub type GiftCriteriaInput = market_gifts::GiftCriteria<ModelRef, BackdropRef, PatternRef>;
 pub type GiftTraitsInput = market_gifts::GiftTraits<ModelRef, BackdropRef, PatternRef>;

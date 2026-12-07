@@ -29,8 +29,8 @@ pub(crate) struct Versions {
 }
 
 #[derive(Message)]
-#[rtype(result = "Result<market_gifts::ResolvedGiftFilters,Status>")]
-pub(crate) struct ResolveFilters {
-    pub filters: market_gifts_hub::input::GiftFilters,
+#[rtype(result = "Result<market_gifts::TraitSelection,Status>")]
+pub(crate) struct ResolveTraits {
+    pub selection: market_gifts_hub::input::TraitSelection,
     pub permit: market_replica::ReadPermit,
 }

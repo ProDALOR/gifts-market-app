@@ -160,8 +160,14 @@ impl From<gifts::GiftCollectionCatalog> for GiftCollectionCatalog {
 const REPRESENTATION: &[u8] = b"gift-catalog:slug-name\0";
 /// A stable 128-bit cache validator; tokens are opaque and provide no authentication.
 pub(crate) fn revision(domain: &str) -> String {
+    revision_for_preview(domain, market_media::PREVIEW_VERSION)
+}
+
+fn revision_for_preview(domain: &str, preview_version: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(REPRESENTATION);
+    hash.update(preview_version.as_bytes());
+    hash.update(b"\0");
     hash.update(domain);
     let digest = hash.finalize();
     URL_SAFE_NO_PAD.encode(&digest[..16])
@@ -176,9 +182,133 @@ pub(crate) fn versions(
     value
 }
 
+/// Only encoded representations are retained here. The catalog actor owns data revisions.
+#[derive(Default)]
+pub(crate) struct CatalogResponses {
+    cache: std::sync::Mutex<EncodedCatalog>,
+    // A fixed number of gates coalesces cold reads without retaining keys for waiters.
+    encoding: [tokio::sync::Mutex<()>; 8],
+}
+
+#[derive(Default)]
+struct EncodedCatalog {
+    entries: std::collections::VecDeque<(String, actix_web::web::Bytes)>,
+    bytes: usize,
+}
+impl EncodedCatalog {
+    fn get(&mut self, etag: &str) -> Option<actix_web::web::Bytes> {
+        let index = self.entries.iter().position(|(key, _)| key == etag)?;
+        let entry = self
+            .entries
+            .remove(index)
+            .expect("located catalog response");
+        let body = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(body)
+    }
+
+    fn insert(&mut self, etag: &str, body: actix_web::web::Bytes, budget: usize) {
+        const MAX_ENTRIES: usize = 32;
+        if body.len() > budget {
+            return;
+        }
+        while self.entries.len() >= MAX_ENTRIES || self.bytes + body.len() > budget {
+            let (_, removed) = self
+                .entries
+                .pop_front()
+                .expect("cache can fit the response");
+            self.bytes -= removed.len();
+        }
+        self.bytes += body.len();
+        self.entries.push_back((etag.to_owned(), body));
+    }
+}
+
+impl CatalogResponses {
+    pub(crate) async fn response<T, U>(
+        &self,
+        market: &crate::MarketApi,
+        snapshot: market_actors::CatalogSnapshot<T>,
+        request: &actix_web::HttpRequest,
+        present: impl FnOnce(T) -> U + Send + 'static,
+    ) -> crate::error::Result<actix_web::HttpResponse>
+    where
+        T: Send + 'static,
+        U: Serialize,
+    {
+        let token = revision(&snapshot.revision);
+        let etag = format!("\"{token}\"");
+        let (mut response, unchanged) = crate::http::conditional(request, &etag, "no-cache");
+        if unchanged {
+            return Ok(response.finish());
+        }
+        let body = self
+            .body(market, token.as_bytes()[0], &etag, move |writer| {
+                serde_json::to_writer(writer, &present(snapshot.data))
+            })
+            .await?;
+        Ok(response.content_type("application/json").body(body))
+    }
+
+    async fn body(
+        &self,
+        market: &crate::MarketApi,
+        bucket: u8,
+        etag: &str,
+        serialize: impl FnOnce(&mut crate::encoding::ResponseWriter) -> serde_json::Result<()>
+        + Send
+        + 'static,
+    ) -> crate::error::Result<actix_web::web::Bytes> {
+        if let Some(body) = self.cache.lock().expect("catalog response cache").get(etag) {
+            return Ok(body);
+        }
+        let _encode = self.encoding[usize::from(bucket) % self.encoding.len()]
+            .lock()
+            .await;
+        if let Some(body) = self.cache.lock().expect("catalog response cache").get(etag) {
+            return Ok(body);
+        }
+        let body = market.encode_response(serialize).await?;
+        self.cache.lock().expect("catalog response cache").insert(
+            etag,
+            body.clone(),
+            8 * 1024 * 1024,
+        );
+        Ok(body)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_url_version_changes_catalog_validators_without_a_data_change() {
+        assert_eq!(
+            revision("same-catalog"),
+            revision_for_preview("same-catalog", market_media::PREVIEW_VERSION)
+        );
+        assert_ne!(
+            revision_for_preview("same-catalog", "1"),
+            revision_for_preview("same-catalog", "2")
+        );
+    }
+
+    #[test]
+    fn encoded_catalog_evicts_least_recently_used_bodies_within_its_byte_budget() {
+        use actix_web::web::Bytes;
+        let mut cache = EncodedCatalog::default();
+        cache.insert("first", Bytes::from_static(b"old"), 6);
+        cache.insert("second", Bytes::from_static(b"two"), 6);
+        assert_eq!(cache.get("first").unwrap(), b"old".as_slice());
+        cache.insert("third", Bytes::from_static(b"new"), 6);
+        assert!(cache.get("second").is_none());
+        assert!(cache.get("first").is_some());
+        assert!(cache.get("third").is_some());
+        cache.insert("oversize", Bytes::from_static(b"too large"), 6);
+        assert!(cache.get("oversize").is_none());
+        assert_eq!(cache.bytes, 6);
+    }
+
     #[test]
     fn catalog_presentation_preserves_numeric_and_craft_rarity_for_all_traits() {
         let percentage = gifts::GiftRarity::Percentage {
@@ -230,7 +360,10 @@ mod tests {
     }
     #[test]
     fn revisions_are_short_stable_opaque_tokens_derived_from_the_full_content_version() {
-        assert_eq!(revision("content"), "NTmNeEUKPaNIhk42HQwVjA");
+        assert_eq!(
+            revision_for_preview("content", "5"),
+            "fLSqklcbw90OUQpO60E5eA"
+        );
         let old = Sha256::digest([b"gift-catalog:svg-media\0".as_slice(), b"content"].concat());
         assert_ne!(
             revision("content"),

@@ -11,6 +11,7 @@ pub struct MarketApi {
     valuation: market_valuation::ValuationHandle,
     pub(crate) feed: Option<market_feed::FeedHandle>,
     encoder: Arc<crate::encoding::ResponseEncoder>,
+    pub(crate) catalog_responses: Arc<crate::catalog::CatalogResponses>,
     pub(crate) portfolio_reads: Arc<market_portfolio::PortfolioReadCache>,
 }
 impl MarketApi {
@@ -54,6 +55,7 @@ impl MarketApi {
             feed: None,
             portfolio_reads: Default::default(),
             encoder: Arc::new(crate::encoding::ResponseEncoder::new(limit)),
+            catalog_responses: Default::default(),
         }
     }
     pub fn with_feed(mut self, feed: market_feed::FeedHandle) -> Self {
@@ -96,6 +98,33 @@ impl MarketApi {
     {
         self.encoder.encode(serialize).await
     }
+    pub(crate) async fn json_response<F>(&self, serialize: F) -> Result<actix_web::HttpResponse>
+    where
+        F: FnOnce(&mut crate::encoding::ResponseWriter) -> serde_json::Result<()> + Send + 'static,
+    {
+        Ok(crate::http::json(self.encode_response(serialize).await?))
+    }
+
+    pub(crate) async fn encode_order_read(
+        &self,
+        query: GiftOrderQuery,
+        serialize: impl FnOnce(
+            &mut crate::encoding::ResponseWriter,
+            &market_actors::OrderRead,
+        ) -> serde_json::Result<()>
+        + Send
+        + 'static,
+    ) -> Result<(
+        actix_web::web::Bytes,
+        Option<market_actors::ReadSnapshotLease>,
+    )> {
+        let (read, lease) = self.data.query_orders_for_delivery(query).await?;
+        let body = self
+            .encode_response(move |writer| serialize(writer, &read))
+            .await?;
+        Ok((body, lease))
+    }
+
     pub(crate) async fn prepare_response<T: Send + 'static>(
         &self,
         work: impl FnOnce(tokio_util::sync::CancellationToken) -> Result<T> + Send + 'static,

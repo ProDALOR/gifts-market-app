@@ -1207,6 +1207,11 @@ async fn oversized_order_batches_report_terminal_errors_and_release_the_id() {
     .await;
     assert_eq!(status, 429);
     assert_eq!(body["error"]["code"], "capacity_exceeded");
+    for path in ["/catalog", "/collections/tg.gift.123"] {
+        let (status, _, body) = http(address, "GET", path, "", "").await;
+        assert_eq!(status, 429, "{path} uses the response byte budget");
+        assert_eq!(body["error"]["code"], "capacity_exceeded");
+    }
     let valuation = serde_json::json!({"target":{"kind":"selection","collection_id":"tg.gift.123","criteria":{}},"currency_id":"GRAM","strategies":["ask_floor"]});
     for method in ["valuation.query", "valuation.watch"] {
         let command = if method == "valuation.query" {

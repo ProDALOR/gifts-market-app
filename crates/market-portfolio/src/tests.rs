@@ -105,6 +105,11 @@ impl ValuationProvider for Quotes {
             total: Some((gifts.len() * 2).to_string().try_into().unwrap()),
             priced: gifts.len(),
             unpriced: 0,
+            unverified: gifts
+                .iter()
+                .filter(|gift| gift.relation == crate::GiftRelation::Unverified)
+                .count(),
+            collections: vec![],
             items: gifts
                 .iter()
                 .cloned()

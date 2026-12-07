@@ -212,6 +212,62 @@ impl<F> GiftOrderQuery<F> {
         })
     }
 }
+/// Catalog trait alternatives and their optional collection scope.
+pub struct TraitSelection<C = CollectionId, M = ModelId, B = BackdropId, P = PatternId> {
+    pub collection_id: Option<C>,
+    pub models: Vec<M>,
+    pub backdrops: Vec<B>,
+    pub patterns: Vec<P>,
+}
+impl<C, M, B, P> TraitSelection<C, M, B, P>
+where
+    C: crate::CatalogReference<Id = CollectionId>,
+    M: crate::CatalogReference<Id = ModelId>,
+    B: crate::CatalogReference<Id = BackdropId>,
+    P: crate::CatalogReference<Id = PatternId>,
+{
+    pub fn has_aliases(&self) -> bool {
+        Self::refs_have_aliases(
+            self.collection_id.as_ref(),
+            &self.models,
+            &self.backdrops,
+            &self.patterns,
+        )
+    }
+
+    fn refs_have_aliases(
+        collection: Option<&C>,
+        models: &[M],
+        backdrops: &[B],
+        patterns: &[P],
+    ) -> bool {
+        collection.is_some_and(crate::CatalogReference::is_alias)
+            || models.iter().any(crate::CatalogReference::is_alias)
+            || backdrops.iter().any(crate::CatalogReference::is_alias)
+            || patterns.iter().any(crate::CatalogReference::is_alias)
+    }
+
+    pub fn into_resolved(self) -> Result<TraitSelection, crate::AliasError> {
+        fn ids<T: crate::CatalogReference>(
+            values: Vec<T>,
+        ) -> Result<Vec<T::Id>, crate::AliasError> {
+            values
+                .into_iter()
+                .map(crate::CatalogReference::into_id)
+                .collect()
+        }
+        Ok(TraitSelection {
+            collection_id: self
+                .collection_id
+                .map(crate::CatalogReference::into_id)
+                .transpose()?,
+            models: ids(self.models)?,
+            backdrops: ids(self.backdrops)?,
+            patterns: ids(self.patterns)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
@@ -254,41 +310,35 @@ where
     P: crate::CatalogReference<Id = PatternId>,
 {
     pub fn has_aliases(&self) -> bool {
-        self.collection_id
-            .as_ref()
-            .is_some_and(crate::CatalogReference::is_alias)
-            || self.models.iter().any(crate::CatalogReference::is_alias)
-            || self.backdrops.iter().any(crate::CatalogReference::is_alias)
-            || self.patterns.iter().any(crate::CatalogReference::is_alias)
+        TraitSelection::refs_have_aliases(
+            self.collection_id.as_ref(),
+            &self.models,
+            &self.backdrops,
+            &self.patterns,
+        )
     }
+
     pub fn into_resolved(self) -> Result<ResolvedGiftFilters, crate::AliasError> {
+        let traits = TraitSelection {
+            collection_id: self.collection_id,
+            models: self.models,
+            backdrops: self.backdrops,
+            patterns: self.patterns,
+        }
+        .into_resolved()?;
         Ok(ResolvedGiftFilters {
-            collection_id: self
-                .collection_id
-                .map(crate::CatalogReference::into_id)
-                .transpose()?,
+            collection_id: traits.collection_id,
             currency_id: self.currency_id,
             venue_id: self.venue_id,
-            models: self
-                .models
-                .into_iter()
-                .map(crate::CatalogReference::into_id)
-                .collect::<Result<_, _>>()?,
-            backdrops: self
-                .backdrops
-                .into_iter()
-                .map(crate::CatalogReference::into_id)
-                .collect::<Result<_, _>>()?,
-            patterns: self
-                .patterns
-                .into_iter()
-                .map(crate::CatalogReference::into_id)
-                .collect::<Result<_, _>>()?,
+            models: traits.models,
+            backdrops: traits.backdrops,
+            patterns: traits.patterns,
             number: self.number,
             price: self.price,
         })
     }
 }
+
 impl<F> GiftOrderQuery<F> {
     pub fn map_filters<T>(self, filters: T) -> GiftOrderQuery<T> {
         GiftOrderQuery {

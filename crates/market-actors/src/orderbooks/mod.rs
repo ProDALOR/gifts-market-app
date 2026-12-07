@@ -55,7 +55,7 @@ impl Handler<messages::ReadRange> for OrderbooksActor {
                 }
             };
             reader
-                .query_range_prepared(
+                .query_range_for_delivery(
                     request,
                     message.read,
                     message.complete,

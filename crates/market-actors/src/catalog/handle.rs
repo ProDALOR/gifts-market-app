@@ -9,14 +9,14 @@ pub(crate) struct CatalogHandle {
     pub projections: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl CatalogHandle {
-    pub async fn resolve_filters(
+    pub async fn resolve_traits(
         &self,
-        filters: market_gifts_hub::input::GiftFilters,
-    ) -> Result<market_gifts::ResolvedGiftFilters, Status> {
+        selection: market_gifts_hub::input::TraitSelection,
+    ) -> Result<market_gifts::TraitSelection, Status> {
         let permit = self.budget.try_query()?;
         let _cancel = permit.cancel_on_drop();
         self.address
-            .send(super::messages::ResolveFilters { filters, permit })
+            .send(super::messages::ResolveTraits { selection, permit })
             .await
             .map_err(closed)?
     }

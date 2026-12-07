@@ -1,5 +1,5 @@
 //! Activity presentation reuses the public order DTO in HTTP and WebSocket.
-use market_actors::input::{BackdropRef, GiftFilters, PatternRef};
+use market_actors::input::{BackdropRef, PatternRef, TraitSelection};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -7,45 +7,18 @@ pub type FeedQuery = market_feed::FeedQuery<BackdropRef, PatternRef>;
 
 pub(crate) async fn resolve_query(
     data: &market_actors::MarketDataHandle,
-    query: FeedQuery,
+    mut query: FeedQuery,
 ) -> crate::error::Result<market_feed::FeedQuery> {
     query.validate()?;
-    let filters = &query.filters;
-    let (backdrops, patterns) = if filters.backdrops.iter().any(BackdropRef::is_alias)
-        || filters.patterns.iter().any(PatternRef::is_alias)
-    {
-        let resolved = data
-            .resolve_filters(GiftFilters {
-                collection_id: None,
-                currency_id: filters
-                    .currencies
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "GRAM".into()),
-                venue_id: None,
-                models: vec![],
-                backdrops: filters.backdrops.clone(),
-                patterns: filters.patterns.clone(),
-                number: None,
-                price: None,
-            })
-            .await?;
-        (resolved.backdrops, resolved.patterns)
-    } else {
-        (
-            filters
-                .backdrops
-                .iter()
-                .filter_map(|v| v.as_id().cloned())
-                .collect(),
-            filters
-                .patterns
-                .iter()
-                .filter_map(|v| v.as_id().cloned())
-                .collect(),
-        )
-    };
-    Ok(query.with_resolved_traits(backdrops, patterns))
+    let traits = data
+        .resolve_traits(TraitSelection {
+            collection_id: None,
+            models: vec![],
+            backdrops: std::mem::take(&mut query.filters.backdrops),
+            patterns: std::mem::take(&mut query.filters.patterns),
+        })
+        .await?;
+    Ok(query.with_resolved_traits(traits.backdrops, traits.patterns))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -95,13 +68,9 @@ pub(crate) async fn query(
     query: actix_web::web::Json<FeedQuery>,
 ) -> crate::error::Result<actix_web::HttpResponse> {
     let page = state.feed_query(query.into_inner()).await?;
-    let body = state
-        .encode_response(move |writer| serde_json::to_writer(writer, &FeedResponse::from(&page)))
-        .await?;
-    Ok(actix_web::HttpResponse::Ok()
-        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-        .content_type("application/json")
-        .body(body))
+    state
+        .json_response(move |writer| serde_json::to_writer(writer, &FeedResponse::from(&page)))
+        .await
 }
 
 #[cfg(test)]

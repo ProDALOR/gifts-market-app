@@ -1,6 +1,6 @@
 //! HTTP deadlines and conditional requests, independent of domain handlers.
 use actix_web::{
-    HttpRequest,
+    HttpRequest, HttpResponse, HttpResponseBuilder,
     body::MessageBody,
     dev::{ServiceRequest, ServiceResponse},
     http::header,
@@ -33,12 +33,36 @@ pub(crate) async fn deadline<B: MessageBody + 'static>(
     }
 }
 
+pub(crate) fn json(body: impl MessageBody + 'static) -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .content_type("application/json")
+        .body(body)
+}
+
+pub(crate) fn conditional(
+    request: &HttpRequest,
+    etag: &str,
+    cache_control: &'static str,
+) -> (HttpResponseBuilder, bool) {
+    let unchanged = etag_matches(request, etag);
+    let mut response = if unchanged {
+        HttpResponse::NotModified()
+    } else {
+        HttpResponse::Ok()
+    };
+    response
+        .insert_header((header::ETAG, etag))
+        .insert_header((header::CACHE_CONTROL, cache_control));
+    (response, unchanged)
+}
+
 pub(crate) fn etag_matches(req: &HttpRequest, etag: &str) -> bool {
     let etag = etag.trim_start_matches("W/");
     req.headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|value| {
+        .get_all(header::IF_NONE_MATCH)
+        .filter_map(|v| v.to_str().ok())
+        .any(|value| {
             value
                 .split(',')
                 .any(|value| value.trim().trim_start_matches("W/") == etag || value.trim() == "*")
@@ -50,6 +74,42 @@ mod tests {
     use super::*;
     use actix_web::{App, HttpResponse, middleware::from_fn, test, web};
     use tokio_util::sync::CancellationToken;
+
+    #[actix_web::test]
+    async fn conditional_responses_preserve_cache_headers_and_accept_weak_or_repeated_validators() {
+        const ETAG: &str = "\"catalog-token\"";
+        for values in [
+            vec![ETAG],
+            vec!["\"old\", W/\"catalog-token\""],
+            vec!["\"old\"", "W/\"catalog-token\""],
+            vec!["*"],
+        ] {
+            let mut request = test::TestRequest::get();
+            for value in values {
+                request = request.append_header((header::IF_NONE_MATCH, value));
+            }
+            let (mut response, unchanged) =
+                conditional(&request.to_http_request(), ETAG, "no-cache");
+            assert!(unchanged);
+            let response = response.finish();
+            assert_eq!(response.status(), 304);
+            assert_eq!(response.headers().get(header::ETAG).unwrap(), ETAG);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-cache"
+            );
+        }
+        for value in [None, Some("\"old\"")] {
+            let mut request = test::TestRequest::get();
+            if let Some(value) = value {
+                request = request.insert_header((header::IF_NONE_MATCH, value));
+            }
+            let (mut response, unchanged) =
+                conditional(&request.to_http_request(), ETAG, "no-cache");
+            assert!(!unchanged);
+            assert_eq!(response.finish().status(), 200);
+        }
+    }
 
     #[actix_web::test]
     async fn handler_deadline_returns_structured_error_cancels_work_and_keeps_server_usable() {

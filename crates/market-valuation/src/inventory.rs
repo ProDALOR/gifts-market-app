@@ -28,6 +28,8 @@ pub struct InventoryValuation {
     pub total: Option<Amount>,
     pub priced: usize,
     pub unpriced: usize,
+    pub unverified: usize,
+    pub collections: Vec<market_gifts::CollectionId>,
     pub items: Vec<InventoryValue>,
 }
 impl crate::ValuationHandle {
@@ -100,10 +102,12 @@ impl crate::ValuationHandle {
                     .iter()
                     .filter_map(|input| input.as_ref().ok()?.target.collection())
                     .collect::<std::collections::BTreeSet<_>>()
-                    .len();
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>();
                 tracing::info!(
                     gifts = gifts.len(),
-                    collections,
+                    collections = collections.len(),
                     resolution_ms,
                     "portfolio attributes resolved"
                 );
@@ -128,8 +132,12 @@ impl crate::ValuationHandle {
                 )?;
                 let mut total = rust_decimal::Decimal::ZERO;
                 let mut priced = 0;
+                let mut unverified = 0;
                 for (item, estimate) in items.iter_mut().zip(estimates) {
                     snapshot.check_cancelled()?;
+                    unverified += usize::from(
+                        item.gift.relation == market_gifts::inventory::GiftRelation::Unverified,
+                    );
                     match estimate
                         .map_err(|error| error.message)
                         .and_then(|result| result)
@@ -146,7 +154,7 @@ impl crate::ValuationHandle {
                 }
                 tracing::info!(
                     gifts = gifts.len(),
-                    collections,
+                    collections = collections.len(),
                     priced,
                     resolution_ms,
                     elapsed_ms = started.elapsed().as_millis(),
@@ -168,6 +176,8 @@ impl crate::ValuationHandle {
                     },
                     priced,
                     unpriced: gifts.len() - priced,
+                    unverified,
+                    collections,
                     items,
                 }))
             });
@@ -420,8 +430,10 @@ mod tests {
                 )],
             })
             .unwrap();
-        let identity = writer.reader().snapshot_identity().unwrap();
+        let reader = writer.reader();
+        let identity = reader.snapshot_identity().unwrap();
         let at = tokio::time::Instant::now();
+        let original_capture = reader.snapshot_for_at(GiftFloor::SNAPSHOT, at).unwrap();
         // Cold historical work must not seed the current reference or its floor cache.
         let floor = serde_json::from_value::<crate::ValuationQuery>(serde_json::json!({
             "target": {"kind":"selection","collection_id":"gift","criteria":{"models":["m"]}},
@@ -446,12 +458,12 @@ mod tests {
             ])
             .unwrap();
         crate::test_support::refresh_interval().await;
-        let mut current = crate::event::tests::collect(
-            &handle,
-            vec![event(gift_floor.clone(), tokio::time::Instant::now())],
-        )
-        .await
-        .into_iter();
+        let latest = tokio::time::Instant::now();
+        let latest_capture = reader.snapshot_for_at(GiftFloor::SNAPSHOT, latest).unwrap();
+        let mut current =
+            crate::event::tests::collect(&handle, vec![event(gift_floor.clone(), latest)])
+                .await
+                .into_iter();
         let new = current.next().unwrap().unwrap();
         let mut values = crate::event::tests::collect_prepared(&handle, historical, 4)
             .await
@@ -472,7 +484,16 @@ mod tests {
         assert_eq!(ask_floor.estimate.as_str(), "10");
         assert_eq!(ask_floor.observed_at, original.observed_at);
         assert_eq!(same_capture, original);
-        assert!(new.observed_at > original.observed_at);
+        // The fixture advances monotonic time. Both captures can share a wall-clock millisecond.
+        assert!(latest_capture.observed_at > original_capture.observed_at);
+        assert_eq!(
+            original.observed_at.as_millisecond(),
+            original_capture.observed_at_ms
+        );
+        assert_eq!(
+            new.observed_at.as_millisecond(),
+            latest_capture.observed_at_ms
+        );
         let current_floor = handle.query(floor).await.unwrap();
         assert!(current_floor.results.iter().any(|result| matches!(result,
             crate::StrategyOutcome::Value(crate::StrategyValuation::AskFloor(value))

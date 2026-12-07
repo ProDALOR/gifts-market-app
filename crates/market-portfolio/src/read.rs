@@ -133,21 +133,8 @@ impl PortfolioSelection {
             count: report.items.len(),
             priced: report.priced,
             unpriced: report.unpriced,
-            unverified: report
-                .items
-                .iter()
-                .filter(|item| {
-                    item.gift.relation == market_gifts::inventory::GiftRelation::Unverified
-                })
-                .count(),
-            collections: report
-                .items
-                .iter()
-                .filter_map(|item| item.resolved.as_ref().map(|gift| &gift.collection_id))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .cloned()
-                .collect(),
+            unverified: report.unverified,
+            collections: report.collections.clone(),
             total: report.total.clone(),
         }
     }
@@ -336,8 +323,11 @@ fn build_index(
             positions.push(index);
         }
     }
-    let selection =
-        PortfolioSelection::summarize(positions.iter().map(|index| &report.items[*index]))?;
+    let selection = if positions.len() == report.items.len() {
+        PortfolioSelection::full(report)
+    } else {
+        PortfolioSelection::summarize(positions.iter().map(|index| &report.items[*index]))?
+    };
     match key.sort {
         PortfolioSort::PositionAsc => {}
         PortfolioSort::PositionDesc => positions.reverse(),
@@ -432,6 +422,8 @@ mod tests {
                 total: summary.total,
                 priced: summary.priced,
                 unpriced: summary.unpriced,
+                unverified: summary.unverified,
+                collections: summary.collections,
                 items,
             })),
         }

@@ -120,15 +120,21 @@ impl Handler<messages::Versions> for CatalogActor {
     }
 }
 
-impl Handler<messages::ResolveFilters> for CatalogActor {
-    type Result = ResponseFuture<Result<market_gifts::ResolvedGiftFilters, Status>>;
-    fn handle(&mut self, message: messages::ResolveFilters, _: &mut Self::Context) -> Self::Result {
+impl Handler<messages::ResolveTraits> for CatalogActor {
+    type Result = ResponseFuture<Result<market_gifts::TraitSelection, Status>>;
+    fn handle(&mut self, message: messages::ResolveTraits, _: &mut Self::Context) -> Self::Result {
         let aliases = self.aliases.clone();
         self.environment.blocking(message.permit, move |reader| {
             let reader = reader.snapshot()?;
+            let selection = message.selection;
             aliases
                 .get(&reader)?
-                .filters(&message.filters)
+                .traits(
+                    selection.collection_id.as_ref(),
+                    &selection.models,
+                    &selection.backdrops,
+                    &selection.patterns,
+                )
                 .map_err(crate::aliases::alias_status)
         })
     }

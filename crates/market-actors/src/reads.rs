@@ -14,11 +14,12 @@ pub struct OrderRead {
     pub result: OrderResult,
     pub snapshot: Option<market_gifts::ReadSnapshotId>,
 }
-pub use market_replica::{KeyRange, ReadPosition, ReadRevision};
+pub use market_replica::{KeyRange, ReadPosition, ReadRevision, ReadSnapshotLease};
 
 /// One pinned actor read and its internal publication metadata.
 pub(crate) struct OrderSnapshot {
     pub read: OrderRead,
     pub version: ReadRevision,
     pub observed: u64,
+    pub pending_snapshot: Option<ReadSnapshotLease>,
 }

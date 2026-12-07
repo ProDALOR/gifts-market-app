@@ -551,6 +551,59 @@ async fn gift_snapshot_pages_survive_requests_and_catalog_replacement() {
 }
 
 #[tokio::test]
+async fn order_snapshot_leases_release_undelivered_reads_and_preserve_continuations() {
+    use market_gifts::ReadView;
+    use market_gifts_hub::input::{GiftFilters, GiftOrderQuery};
+    let (_dir, writer) = fixture();
+    let service = TestData::start(writer.reader(), 2, 1).await.unwrap();
+    let mut query = GiftOrderQuery::new(GiftFilters::new("gift".into(), "GRAM".into()));
+    query.view = ReadView::Snapshot { id: None };
+    let (read, lease) = service
+        .handle
+        .query_orders_for_delivery(query.clone())
+        .await
+        .unwrap();
+    let discarded = read.snapshot.unwrap();
+    drop(lease.unwrap());
+    let mut continuation = query.clone();
+    continuation.view = ReadView::Snapshot {
+        id: Some(discarded),
+    };
+    let result = service.handle.query_orders(continuation.clone()).await;
+    assert!(
+        matches!(result, Err(error) if error.code() == crate::error::DataErrorCode::RestartRead)
+    );
+
+    let (read, lease) = service
+        .handle
+        .query_orders_for_delivery(query)
+        .await
+        .unwrap();
+    lease.unwrap().commit();
+    let delivered = read.snapshot.unwrap();
+    continuation.view = ReadView::Snapshot {
+        id: Some(delivered.clone()),
+    };
+    let (read, lease) = service
+        .handle
+        .query_orders_for_delivery(continuation.clone())
+        .await
+        .unwrap();
+    assert_eq!(read.snapshot.as_ref(), Some(&delivered));
+    assert!(lease.is_none());
+    assert!(service.handle.query_orders(continuation).await.is_ok());
+    service
+        .handle
+        .release_read_snapshot(delivered)
+        .await
+        .unwrap();
+
+    let stop = CancellationToken::new();
+    stop.cancel();
+    service.task.run(stop).await.unwrap();
+}
+
+#[tokio::test]
 async fn saturated_snapshot_capacity_leaves_normal_reads_available() {
     let (_dir, writer) = fixture();
     let service = TestData::start(writer.reader(), 4, 1).await.unwrap();

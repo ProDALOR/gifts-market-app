@@ -102,24 +102,14 @@ impl MarketApi {
         query: PortfolioReadQuery,
     ) -> Result<market_portfolio::PortfolioPage> {
         query.validate().map_err(failure)?;
-        let input = market_actors::input::GiftFilters {
+        let input = market_actors::input::TraitSelection {
             collection_id: query.filters.collection_id,
-            currency_id: query.currency_id.clone(),
-            venue_id: None,
             models: query.filters.models,
             backdrops: query.filters.backdrops,
             patterns: query.filters.patterns,
-            number: None,
-            price: None,
         };
         let uses_aliases = input.has_aliases();
-        let filters = if uses_aliases {
-            self.data.resolve_filters(input).await?
-        } else {
-            input
-                .into_resolved()
-                .map_err(|e| ApiError::invalid(e.to_string()))?
-        };
+        let filters = self.data.resolve_traits(input).await?;
         let mut query = market_portfolio::ResolvedPortfolioReadQuery {
             user_id: query.user_id,
             currency_id: query.currency_id,
@@ -213,16 +203,11 @@ pub(crate) async fn query(
         currency_id: currency.into_inner().currency_id,
     };
     let result = state.portfolio_state(query).await?;
-    Ok(HttpResponse::Ok()
-        .insert_header(("cache-control", "no-store"))
-        .content_type("application/json")
-        .body(
-            state
-                .encode_response(move |writer| {
-                    serde_json::to_writer(writer, &PortfolioResponse::from(result.as_ref()))
-                })
-                .await?,
-        ))
+    state
+        .json_response(move |writer| {
+            serde_json::to_writer(writer, &PortfolioResponse::from(result.as_ref()))
+        })
+        .await
 }
 #[utoipa::path(post,path="/portfolios/{user_id}/refresh",tag="Portfolios",params(("user_id"=UserId,Path)),request_body=CurrencyBody,responses((status=200,body=PortfolioResponse),(status=400,body=crate::error::ErrorResponse),(status=429,body=crate::error::ErrorResponse),(status=503,body=crate::error::ErrorResponse)))]
 pub(crate) async fn refresh(
@@ -235,16 +220,11 @@ pub(crate) async fn refresh(
         currency_id: body.into_inner().currency_id,
     };
     let result = state.portfolio_refresh(query).await?;
-    Ok(HttpResponse::Ok()
-        .insert_header(("cache-control", "no-store"))
-        .content_type("application/json")
-        .body(
-            state
-                .encode_response(move |writer| {
-                    serde_json::to_writer(writer, &PortfolioResponse::from(result.as_ref()))
-                })
-                .await?,
-        ))
+    state
+        .json_response(move |writer| {
+            serde_json::to_writer(writer, &PortfolioResponse::from(result.as_ref()))
+        })
+        .await
 }
 #[utoipa::path(post,path="/portfolios/query",tag="Portfolios",summary="Page through a filtered and sorted portfolio",description="Defaults to 100 gifts, at most 100 per request. Filters, sorting and selection totals cover the entire inventory. Reuse the returned version for subsequent pages; changed item data returns restart_read. Progress and totals come from portfolio.watch or GET /portfolios/{user_id} without downloading gift rows.",request_body=PortfolioReadQuery,responses((status=200,body=market_portfolio::PortfolioPage),(status=400,body=crate::error::ErrorResponse),(status=409,body=crate::error::ErrorResponse),(status=503,body=crate::error::ErrorResponse)))]
 pub(crate) async fn read(
@@ -252,13 +232,9 @@ pub(crate) async fn read(
     query: web::Json<PortfolioReadQuery>,
 ) -> Result<HttpResponse> {
     let result = state.portfolio_query(query.into_inner()).await?;
-    let bytes = state
-        .encode_response(move |writer| serde_json::to_writer(writer, &result))
-        .await?;
-    Ok(HttpResponse::Ok()
-        .insert_header(("cache-control", "no-store"))
-        .content_type("application/json")
-        .body(bytes))
+    state
+        .json_response(move |writer| serde_json::to_writer(writer, &result))
+        .await
 }
 #[derive(Deserialize, utoipa::ToSchema, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]

@@ -3,9 +3,9 @@ use crate::{config::WebSocketLimits, error::ApiError, models::ServerFrame, proto
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
-#[derive(Clone)]
 pub(super) enum Payload {
     Encoded(actix_web::web::Bytes),
+    OrderRead(actix_web::web::Bytes, market_actors::ReadSnapshotLease),
     MarketStatus(crate::status::MarketAvailability),
     Catalog(market_actors::input::CatalogVersions),
     Error(ApiError),
@@ -16,9 +16,16 @@ impl Payload {
     pub fn test_orders(result: Arc<str>) -> Self {
         Self::Encoded(serde_json::json!({"type":"orders.snapshot","id":"offers","sequence":0,"data":[],"range":{"start":null,"end":null},"padding":&*result}).to_string().into())
     }
-    pub fn into_bytes(self, id: Option<&OperationId>) -> actix_web::web::Bytes {
+    fn into_parts(
+        self,
+        id: Option<&OperationId>,
+    ) -> (
+        actix_web::web::Bytes,
+        Option<market_actors::ReadSnapshotLease>,
+    ) {
         let text = match self {
-            Self::Encoded(encoded) => return encoded,
+            Self::Encoded(encoded) => return (encoded, None),
+            Self::OrderRead(body, lease) => return (body, Some(lease)),
             Self::MarketStatus(availability) => {
                 serde_json::to_string(&ServerFrame::MarketStatus { availability })
                     .expect("market status serializes")
@@ -38,7 +45,7 @@ impl Payload {
             })
             .expect("public error serializes"),
         };
-        text.into()
+        (text.into(), None)
     }
 }
 #[derive(Clone)]
@@ -68,6 +75,14 @@ pub(super) struct Frame {
     pub text: actix_web::web::Bytes,
     pub terminal: bool,
     _bytes: OwnedSemaphorePermit,
+    lease: Option<market_actors::ReadSnapshotLease>,
+}
+impl Frame {
+    pub fn delivered(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.commit();
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) struct Sender {
@@ -105,7 +120,7 @@ impl Sender {
         if cancel.is_cancelled() {
             return Err(QueueError::Cancelled);
         }
-        let text: actix_web::web::Bytes = payload.into_bytes(scope.id());
+        let (text, lease) = payload.into_parts(scope.id());
         let size = text.len();
         if size > self.limits.queue_bytes {
             return Err(QueueError::SlowConsumer);
@@ -123,6 +138,7 @@ impl Sender {
                     text,
                     terminal,
                     _bytes: permit,
+                    lease,
                 })
                 .await
                 .map_err(|_| QueueError::SlowConsumer)
@@ -136,7 +152,7 @@ impl Sender {
         self.try_payload(scope, Payload::CommandError(error))
     }
     fn try_payload(&self, scope: Scope, payload: Payload) -> Result<(), QueueError> {
-        let text: actix_web::web::Bytes = payload.into_bytes(scope.id());
+        let (text, lease) = payload.into_parts(scope.id());
         let size = text.len();
         let permit = self
             .bytes
@@ -149,6 +165,7 @@ impl Sender {
                 text,
                 terminal: false,
                 _bytes: permit,
+                lease,
             })
             .map_err(|_| QueueError::SlowConsumer)
     }
@@ -164,7 +181,7 @@ mod tests {
             Payload::CommandError(ApiError::invalid("failed")),
         ] {
             let frame: serde_json::Value =
-                serde_json::from_slice(&payload.into_bytes(Some(&id))).unwrap();
+                serde_json::from_slice(&payload.into_parts(Some(&id)).0).unwrap();
             assert_eq!(frame["id"], "request.1");
             assert_eq!(
                 frame["error"],
@@ -172,7 +189,9 @@ mod tests {
             );
         }
         let frame: serde_json::Value = serde_json::from_slice(
-            &Payload::CommandError(ApiError::invalid("invalid API message")).into_bytes(None),
+            &Payload::CommandError(ApiError::invalid("invalid API message"))
+                .into_parts(None)
+                .0,
         )
         .unwrap();
         assert_eq!(
@@ -184,7 +203,8 @@ mod tests {
                 status: crate::models::MarketStatus::Available,
                 orders: None,
             })
-            .into_bytes(None),
+            .into_parts(None)
+            .0,
         )
         .unwrap();
         assert_eq!(
@@ -196,11 +216,16 @@ mod tests {
     async fn encoded_frames_share_the_serialization_buffer_through_the_queue() {
         let bytes = actix_web::web::Bytes::from(vec![b'x'; 1024]);
         let payload = Payload::Encoded(bytes.clone());
-        assert_eq!(payload.clone().into_bytes(None).as_ptr(), bytes.as_ptr());
+        assert_eq!(payload.into_parts(None).0.as_ptr(), bytes.as_ptr());
         let (tx, mut rx) = channel(&WebSocketLimits::default());
-        tx.send(Scope::Global, payload, false, &CancellationToken::new())
-            .await
-            .unwrap();
+        tx.send(
+            Scope::Global,
+            Payload::Encoded(bytes.clone()),
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let frame = rx.recv().await.unwrap();
         assert_eq!(frame.text.as_ptr(), bytes.as_ptr());
         assert_eq!(frame.text, bytes);
@@ -219,15 +244,10 @@ mod tests {
         let mut registry = Registry::new(1, 1);
         let (old, _) = registry.reserve(id.clone(), &stop).unwrap();
         let identity = Arc::new(old);
-        let payload = Payload::test_orders(Arc::from(" ".repeat(600)));
-        tx.send(
-            Scope::Operation(identity.clone()),
-            payload.clone(),
-            false,
-            &stop,
-        )
-        .await
-        .unwrap();
+        let payload = || Payload::test_orders(Arc::from(" ".repeat(600)));
+        tx.send(Scope::Operation(identity.clone()), payload(), false, &stop)
+            .await
+            .unwrap();
         let inflight = rx.recv().await.unwrap();
         let Scope::Operation(shared) = &inflight.scope else {
             panic!("operation frame");
@@ -237,13 +257,15 @@ mod tests {
             "frames retain the same operation identity"
         );
         assert_eq!(
-            tx.send(Scope::Global, payload.clone(), false, &stop).await,
+            tx.send(Scope::Global, payload(), false, &stop).await,
             Err(QueueError::SlowConsumer)
         );
         registry.remove(&id);
         registry.reserve(id, &stop).unwrap();
         assert!(!inflight.scope.current(&registry));
         drop(inflight);
-        tx.send(Scope::Global, payload, false, &stop).await.unwrap();
+        tx.send(Scope::Global, payload(), false, &stop)
+            .await
+            .unwrap();
     }
 }

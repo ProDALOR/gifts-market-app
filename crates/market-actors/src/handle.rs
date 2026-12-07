@@ -23,7 +23,38 @@ impl MarketDataHandle {
         &self,
         filters: GiftFilters,
     ) -> error::Result<ResolvedGiftFilters> {
-        Ok(self.catalog.resolve_filters(filters).await?)
+        let traits = self
+            .catalog
+            .resolve_traits(market_gifts_hub::input::TraitSelection {
+                collection_id: filters.collection_id,
+                models: filters.models,
+                backdrops: filters.backdrops,
+                patterns: filters.patterns,
+            })
+            .await?;
+        Ok(ResolvedGiftFilters {
+            collection_id: traits.collection_id,
+            currency_id: filters.currency_id,
+            venue_id: filters.venue_id,
+            models: traits.models,
+            backdrops: traits.backdrops,
+            patterns: traits.patterns,
+            number: filters.number,
+            price: filters.price,
+        })
+    }
+
+    pub async fn resolve_traits(
+        &self,
+        selection: market_gifts_hub::input::TraitSelection,
+    ) -> error::Result<TraitSelection> {
+        if selection.has_aliases() {
+            Ok(self.catalog.resolve_traits(selection).await?)
+        } else {
+            selection
+                .into_resolved()
+                .map_err(|error| error::DataError::invalid(error.to_string()))
+        }
     }
 
     pub fn status_updates(&self) -> watch::Receiver<SyncStatus> {
@@ -48,8 +79,19 @@ impl MarketDataHandle {
             .map_err(Into::into)
     }
     pub async fn query_orders(&self, query: GiftOrderQuery) -> error::Result<crate::OrderRead> {
+        let (read, lease) = self.query_orders_for_delivery(query).await?;
+        if let Some(lease) = lease {
+            lease.commit();
+        }
+        Ok(read)
+    }
+    pub async fn query_orders_for_delivery(
+        &self,
+        query: GiftOrderQuery,
+    ) -> error::Result<(crate::OrderRead, Option<crate::ReadSnapshotLease>)> {
         let (request, read) = crate::query::compile(query)?;
-        Ok(self.orderbooks.query(request, read).await?.read)
+        let result = self.orderbooks.query(request, read).await?;
+        Ok((result.read, result.pending_snapshot))
     }
     pub async fn release_read_snapshot(&self, snapshot: ReadSnapshotId) -> error::Result<()> {
         Ok(self

@@ -275,6 +275,15 @@ impl market_portfolio::ValuationProvider for Values {
             total: Some(total.try_into().unwrap()),
             priced: gifts.len(),
             unpriced: 0,
+            unverified: gifts
+                .iter()
+                .filter(|gift| gift.relation == market_portfolio::GiftRelation::Unverified)
+                .count(),
+            collections: if gifts.is_empty() {
+                vec![]
+            } else {
+                vec!["gift".into()]
+            },
             items,
         }))
     }

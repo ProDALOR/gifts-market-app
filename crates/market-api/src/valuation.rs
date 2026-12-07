@@ -163,16 +163,8 @@ impl Content {
         }
     }
     fn response(&self, req: &actix_web::HttpRequest) -> actix_web::HttpResponse {
-        use actix_web::{HttpResponse, http::header};
-        let unchanged = crate::http::etag_matches(req, &self.etag);
-        let mut response = if unchanged {
-            HttpResponse::NotModified()
-        } else {
-            HttpResponse::Ok()
-        };
-        response
-            .insert_header((header::ETAG, self.etag.as_str()))
-            .insert_header((header::CACHE_CONTROL, "public, no-cache"));
+        let (mut response, unchanged) =
+            crate::http::conditional(req, &self.etag, "public, no-cache");
         if unchanged {
             response.finish()
         } else {
