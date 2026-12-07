@@ -9,7 +9,7 @@ use actix::prelude::*;
 use tonic::Status;
 pub use version::CatalogSnapshot;
 pub(crate) struct CatalogActor {
-    pub aliases: std::sync::Arc<crate::aliases::AliasCache>,
+    pub aliases: crate::aliases::AliasCache,
     pub cache: std::sync::Arc<cache::ProjectionCache>,
     pub environment: ActorEnvironment,
 }

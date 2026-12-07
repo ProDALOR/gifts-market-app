@@ -195,6 +195,36 @@ async fn cancelling_a_seed_waiting_for_capacity_releases_its_initialization_slot
 }
 
 #[tokio::test]
+async fn cold_shared_seed_survives_cancelling_one_caller() {
+    let (_directory, writer) = fixture();
+    let h = Harness::new(writer.reader(), 1).await;
+    let busy = h.reads.handle().budget().try_query().unwrap();
+    let handle = h.service.handle.clone();
+    let mut first = tokio::spawn(async move { handle.watch_orders(query("gift")).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut first)
+            .await
+            .is_err()
+    );
+    let handle = h.service.handle.clone();
+    let mut second = tokio::spawn(async move { handle.watch_orders(query("gift")).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut second)
+            .await
+            .is_err(),
+        "the second caller must share the single initialization slot"
+    );
+    first.abort();
+    assert!(matches!(first.await, Err(error) if error.is_cancelled()));
+    drop(busy);
+    let (lease, mut updates) = second.await.unwrap().unwrap().test_parts();
+    price(&mut updates, "3").await;
+    drop(lease);
+    terminal(&mut updates).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn equivalent_catalog_watches_share_a_feed_and_keep_independent_leases() {
     let (_directory, mut writer) = fixture();
     let h = Harness::new(writer.reader(), 2).await;

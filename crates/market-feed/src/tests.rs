@@ -800,6 +800,40 @@ async fn feed_sales_use_execution_time_for_admission_and_read_freshness() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn concurrent_highlights_share_the_wait_budget_for_pending_values() {
+    let mut rig = RunningFeed::new(Default::default()).await;
+    rig.start_with_manual_estimates();
+    let mut activity = rig
+        .feed
+        .watch(FeedQuery {
+            include_valuation: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rig.apply("pending", vec![listing("pending", "100")]);
+    assert_eq!(activity.changed().await.unwrap().events.len(), 1);
+    let query = FeedQuery {
+        filters: FeedFilters {
+            interesting_only: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(rig.feed.query(query.clone()), rig.feed.watch(query))
+    })
+    .await
+    .expect("two readers should share a two-second budget");
+    assert!(first.unwrap().events.is_empty());
+    let second = second.unwrap();
+    assert!(second.current().events.is_empty());
+    drop(second);
+    drop(activity);
+    rig.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_watch() {
     let mut rig = RunningFeed::new(Default::default()).await;
     rig.start_with_manual_estimates();
@@ -841,6 +875,10 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
     let mut interesting = interesting.unwrap();
     let mut equivalent = equivalent.unwrap();
     assert!(Arc::ptr_eq(&interesting.current, &equivalent.current));
+    assert!(Arc::ptr_eq(
+        &interesting.interesting.as_ref().unwrap().0,
+        &equivalent.interesting.as_ref().unwrap().0
+    ));
     let different_limit = rig
         .feed
         .watch(FeedQuery {
@@ -849,7 +887,10 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
         })
         .await
         .unwrap();
-    assert!(!Arc::ptr_eq(&interesting.current, &different_limit.current));
+    assert!(Arc::ptr_eq(
+        &interesting.interesting.as_ref().unwrap().0,
+        &different_limit.interesting.as_ref().unwrap().0
+    ));
     drop(different_limit);
     assert_eq!(interesting.current().events.len(), 1);
     assert!(!interesting.current().more);
@@ -869,10 +910,22 @@ async fn discounted_asks_recheck_live_price_and_disappear_from_an_interesting_wa
             .await
             .is_err()
     );
+    assert!(
+        rig.feed
+            .query(interesting_query.clone())
+            .await
+            .unwrap()
+            .events
+            .is_empty(),
+        "a one-shot read must recheck a cached quote immediately"
+    );
     let (first, second) = tokio::join!(interesting.changed(), equivalent.changed());
     assert!(first.unwrap().events.is_empty());
     assert!(second.unwrap().events.is_empty());
-    assert!(Arc::ptr_eq(&interesting.current, &equivalent.current));
+    assert!(Arc::ptr_eq(
+        &interesting.interesting.as_ref().unwrap().0,
+        &equivalent.interesting.as_ref().unwrap().0
+    ));
 
     let completed = interesting.current.clone();
     drop(feed_watch);
@@ -1004,7 +1057,7 @@ async fn interesting_filters_quotes_and_sales_at_five_percent_before_applying_th
             order.item_id = None;
         }
         if kind == w::OrderMode::Executed {
-            order.executed_at_ms = Some(jiff::Timestamp::now().as_millisecond());
+            order.executed_at_ms = Some(jiff::Timestamp::now().as_millisecond() - 3_599_000);
         }
         w::Change {
             change: Some(w::change::Change::Upsert(entity)),
@@ -1076,6 +1129,17 @@ async fn interesting_filters_quotes_and_sales_at_five_percent_before_applying_th
         assert_eq!(ids(&page), [id]);
         assert!(!page.more);
     }
+    // The cached result expires even if no new event or replica publication arrives.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let after_sale_aged_out = rig.feed.query(query.clone()).await.unwrap();
+    assert_eq!(after_sale_aged_out.cursor, mixed.cursor);
+    assert_eq!(ids(&after_sale_aged_out).len(), 2);
+    assert!(
+        ids(&after_sale_aged_out)
+            .iter()
+            .all(|id| !id.starts_with("sale"))
+    );
+
     let mut bids = rig
         .feed
         .watch(FeedQuery {

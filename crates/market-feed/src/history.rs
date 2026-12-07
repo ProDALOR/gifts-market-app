@@ -5,7 +5,7 @@ const MAX_SALE_AGE_MS: i64 = 60 * 60 * 1000;
 const INTERESTING_CANDIDATES: usize = 400;
 
 /// Use execution time for age, then let it advance with the observer's monotonic clock.
-fn recent(event: &Activity, now: tokio::time::Instant) -> bool {
+pub(super) fn recent(event: &Activity, now: tokio::time::Instant) -> bool {
     if event.kind != ActivityKind::Sold {
         return true;
     }
@@ -121,6 +121,10 @@ impl History {
             Ok(())
         }
     }
+    pub(super) fn at_head(&self, cursor: FeedCursor) -> bool {
+        cursor.epoch == self.epoch && cursor.sequence == self.sequence
+    }
+
     pub(super) fn validate_current(&mut self, cursor: FeedCursor) -> Result<(), FeedError> {
         self.trim();
         self.validate(cursor)

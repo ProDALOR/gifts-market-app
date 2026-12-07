@@ -216,10 +216,18 @@ impl ValuationHandle {
         arbiter: &actix::ArbiterHandle,
         reads: market_replica::ReadExecutor,
     ) -> Result<(Self, ValuationTask), ServiceError> {
+        Self::start_with_aliases(arbiter, reads, Default::default()).await
+    }
+
+    pub async fn start_with_aliases(
+        arbiter: &actix::ArbiterHandle,
+        reads: market_replica::ReadExecutor,
+        alias_indexes: Arc<market_gifts_hub::AliasCatalogCache<market_replica::MetadataRevision>>,
+    ) -> Result<(Self, ValuationTask), ServiceError> {
         let status = reads.reader().status_updates();
         let gift_resolver: GiftResolverState = Default::default();
         let actor_resolver = gift_resolver.clone();
-        let source = ValuationSource::new(reads);
+        let source = ValuationSource::with_aliases(reads, alias_indexes);
         let books = Arc::new(crate::floors::BookCache::default());
         let actor_source = source.clone();
         let actor_books = books.clone();

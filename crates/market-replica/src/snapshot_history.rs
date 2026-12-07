@@ -148,7 +148,7 @@ pub struct SnapshotRead {
 }
 impl ReplicaReader {
     pub fn snapshot_updates(&self) -> tokio::sync::watch::Receiver<()> {
-        self.0.history.changed.subscribe()
+        self.observations.history.changed.subscribe()
     }
 
     pub fn snapshot_identity(&self) -> Result<SnapshotIdentity, Status> {
@@ -163,7 +163,7 @@ impl ReplicaReader {
         self.check_cancelled()?;
         config.validate()?;
         let mut retained = self
-            .0
+            .observations
             .history
             .retained
             .lock()
@@ -202,7 +202,7 @@ impl ReplicaReader {
             });
         };
         let retained = self
-            .0
+            .observations
             .history
             .retained
             .lock()
@@ -263,25 +263,33 @@ pub struct SnapshotHistoryTask {
 impl SnapshotHistoryTask {
     fn capture(&self) -> Result<(), Status> {
         self.reader.check_cancelled()?;
-        let (view, at, observed_at_ms, live) = {
-            let published = self
-                .reader
-                .0
-                .published
-                .read()
-                .map_err(crate::storage::failure)?;
-            let Some(view) = published.visible() else {
-                return Ok(());
-            };
-            let status = self.reader.status();
-            let live = if published.active.is_some() {
-                status.active_live
+        let (view, at, observed_at_ms, live) =
+            if let crate::ReadSource::Pinned(pinned) = &self.reader.source {
+                (
+                    pinned.view.clone(),
+                    Instant::now(),
+                    crate::now(),
+                    pinned.status.state == crate::SyncState::Live,
+                )
             } else {
-                status.state == crate::SyncState::Live
+                let published = self
+                    .reader
+                    .live_state()
+                    .published
+                    .read()
+                    .map_err(crate::storage::failure)?;
+                let Some(view) = published.visible() else {
+                    return Ok(());
+                };
+                let status = self.reader.status();
+                let live = if published.active.is_some() {
+                    status.active_live
+                } else {
+                    status.state == crate::SyncState::Live
+                };
+                (view.clone(), Instant::now(), crate::now(), live)
             };
-            (view.clone(), Instant::now(), crate::now(), live)
-        };
-        let history = &self.reader.0.history;
+        let history = &self.reader.observations.history;
         let identity = view.identity();
         let mut retained = history.retained.lock().map_err(crate::storage::failure)?;
         let new_dataset = retained
@@ -326,7 +334,7 @@ impl SnapshotHistoryTask {
         let result = loop {
             let maturity = task
                 .reader
-                .0
+                .observations
                 .history
                 .retained
                 .lock()
@@ -335,7 +343,7 @@ impl SnapshotHistoryTask {
                 .filter(|deadline| *deadline > Instant::now());
             tokio::select! { biased;
                 _ = stop.cancelled() => break Ok(()),
-                _ = task.reader.1.cancelled() => break Ok(()),
+                _ = task.reader.cancelled.cancelled() => break Ok(()),
                 _ = timer.tick() => {}
                 _ = async {
                     match maturity {
@@ -358,7 +366,7 @@ impl SnapshotHistoryTask {
             .map_err(|_| Status::internal("snapshot history worker panicked"))
             .and_then(|result| result);
             if let Err(error) = result {
-                break if stop.is_cancelled() || task.reader.1.is_cancelled() {
+                break if stop.is_cancelled() || task.reader.cancelled.is_cancelled() {
                     Ok(())
                 } else {
                     Err(error)
@@ -375,7 +383,7 @@ impl Drop for SnapshotHistoryTask {
     fn drop(&mut self) {
         let retired = self
             .reader
-            .0
+            .observations
             .history
             .retained
             .lock()

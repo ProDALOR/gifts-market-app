@@ -69,10 +69,12 @@ impl MarketRuntime {
             }
             let starting = std::time::Instant::now();
             tracing::info!("starting market data actors");
-            let data = market_actors::MarketDataService::start_with_shutdown(
+            let alias_indexes = Default::default();
+            let data = market_actors::MarketDataService::start_with_aliases(
                 reads.handle(),
                 subscription_limit,
                 stop.clone(),
+                std::sync::Arc::clone(&alias_indexes),
             )
             .await?;
             tracing::info!(
@@ -90,8 +92,12 @@ impl MarketRuntime {
             })?;
             let starting = std::time::Instant::now();
             tracing::info!("starting valuation service");
-            let (registry, valuation_task) =
-                market_valuation::ValuationHandle::start(&arbiter, reads.handle()).await?;
+            let (registry, valuation_task) = market_valuation::ValuationHandle::start_with_aliases(
+                &arbiter,
+                reads.handle(),
+                alias_indexes,
+            )
+            .await?;
             tracing::info!(
                 elapsed_ms = starting.elapsed().as_millis(),
                 "valuation service started"

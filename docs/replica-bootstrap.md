@@ -74,6 +74,12 @@ Gift Floor uses two rotating catalog and ranked-ask snapshots while active books
 
 Delayed strategies share one configured delay over catalog and asks. Execution strategies read the live replica, including its execution archive. The capture worker keeps two roots and checks their timestamps directly.
 
+A pinned reader holds an immutable view. Compound reads reuse that pin. Pagination lease storage and pinned notification channels are allocated only when used. In a 10,000-operation release benchmark, a fresh pin used one allocation and 96 bytes per operation. Recreating the previous eager path used three allocations and 824 bytes. Repeated pins used zero allocations. The benchmark measures reader setup, excluding order queries and retained book data.
+
+```sh
+cargo test --release --locked -p market-replica --features profile-allocations pinned_read_allocation_benchmark -- --ignored --nocapture --test-threads=1
+```
+
 ## Local replay benchmark
 
 Run without a hub or credentials:

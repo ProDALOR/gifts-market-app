@@ -448,7 +448,7 @@ fn pinned_ranges_remain_frozen_and_released_leases_cannot_reappear() {
         failed.err().unwrap().code(),
         tonic::Code::FailedPrecondition
     );
-    assert!(reader.0.views.lock().unwrap().is_empty());
+    assert!(reader.live_state().views.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -677,7 +677,7 @@ fn ranges_enforce_byte_budgets_after_row_policy_without_retaining_failed_snapsho
             match result {
                 Err(error) => {
                     assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-                    assert!(reader.0.views.lock().unwrap().is_empty());
+                    assert!(reader.live_state().views.lock().unwrap().is_empty());
                 }
                 Ok(page) => {
                     // Finite archive reads can stop at their storage byte budget;
@@ -693,7 +693,7 @@ fn ranges_enforce_byte_budgets_after_row_policy_without_retaining_failed_snapsho
                             <= READ_LIMITS.max_read_bytes
                     );
                     reader.release_snapshot(page.snapshot.unwrap()).unwrap();
-                    assert!(reader.0.views.lock().unwrap().is_empty());
+                    assert!(reader.live_state().views.lock().unwrap().is_empty());
                 }
             }
         }

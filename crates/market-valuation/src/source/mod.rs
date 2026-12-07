@@ -20,7 +20,10 @@ type Result<T> = std::result::Result<T, Status>;
 #[derive(Clone)]
 pub struct ValuationSource {
     executor: ReadExecutor,
+    alias_indexes: SharedAliasIndexes,
 }
+type SharedAliasIndexes =
+    Arc<market_gifts_hub::AliasCatalogCache<market_replica::MetadataRevision>>;
 #[derive(Clone, Copy)]
 enum ReferenceTime {
     Current(tokio::time::Instant),
@@ -38,6 +41,7 @@ pub struct ValuationSnapshot {
     reader: ReplicaReader,
     cancelled: CancellationToken,
     aliases: std::sync::OnceLock<Result<Arc<market_gifts_hub::AliasCatalog>>>,
+    alias_indexes: SharedAliasIndexes,
     policy: market_replica::SnapshotPolicy,
     observed_at: jiff::Timestamp,
     observed: tokio::time::Instant,
@@ -57,30 +61,46 @@ impl ValuationSource {
         self.executor.clone()
     }
     pub fn new(executor: ReadExecutor) -> Self {
-        Self { executor }
+        Self::with_aliases(executor, Default::default())
+    }
+
+    pub(crate) fn with_aliases(executor: ReadExecutor, alias_indexes: SharedAliasIndexes) -> Self {
+        Self {
+            executor,
+            alias_indexes,
+        }
     }
     pub fn snapshot(&self) -> Result<ValuationSnapshot> {
         Ok(ValuationSnapshot::new(
             self.executor.snapshot()?,
             self.executor.stop_token().child_token(),
+            self.alias_indexes.clone(),
         ))
     }
     pub async fn prepare<T: Send + 'static>(
         &self,
         work: impl FnOnce(ValuationSnapshot) -> T + Send + 'static,
     ) -> Result<T> {
+        let alias_indexes = self.alias_indexes.clone();
         self.executor
-            .prepare(move |reader, cancelled| work(ValuationSnapshot::new(reader, cancelled)))
+            .prepare(move |reader, cancelled| {
+                work(ValuationSnapshot::new(reader, cancelled, alias_indexes))
+            })
             .await
     }
 }
 impl ValuationSnapshot {
-    fn new(reader: ReplicaReader, cancelled: CancellationToken) -> Self {
+    fn new(
+        reader: ReplicaReader,
+        cancelled: CancellationToken,
+        alias_indexes: SharedAliasIndexes,
+    ) -> Self {
         let reference = tokio::time::Instant::now();
         Self {
             reader,
             cancelled,
             aliases: Default::default(),
+            alias_indexes,
             policy: Default::default(),
             observed_at: jiff::Timestamp::now(),
             observed: reference,

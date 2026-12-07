@@ -67,7 +67,16 @@ async fn rotation_keeps_two_frames_and_serves_stale_until_replacement() {
     tokio::time::advance(Duration::from_secs(1)).await;
     task.capture().unwrap();
     updates.changed().await.unwrap();
-    assert!(reader.0.history.retained.lock().unwrap().previous.is_some());
+    assert!(
+        reader
+            .observations
+            .history
+            .retained
+            .lock()
+            .unwrap()
+            .previous
+            .is_some()
+    );
     assert_eq!(price(&reader.snapshot_for(policy).unwrap().reader), "20");
     assert!(matches!(
         reader.snapshot_for_at(policy, event_time),
@@ -102,7 +111,7 @@ async fn rotation_keeps_two_frames_and_serves_stale_until_replacement() {
         Err(SnapshotError::WarmingUp)
     ));
     task.capture().unwrap();
-    let retained = reader.0.history.retained.lock().unwrap();
+    let retained = reader.observations.history.retained.lock().unwrap();
     assert!(retained.latest.is_some());
     assert!(retained.previous.is_none());
 }
@@ -142,7 +151,7 @@ async fn replacement_rejects_old_dataset_but_failed_publication_does_not_clear_h
             .is_err()
     );
     task.capture().unwrap();
-    let retained = reader.0.history.retained.lock().unwrap();
+    let retained = reader.observations.history.retained.lock().unwrap();
     assert!(retained.latest.is_some());
     assert!(retained.previous.is_none());
 }
@@ -163,11 +172,20 @@ async fn worker_is_single_owned_cancelled_and_drained() {
     let run = tokio::spawn(task.run(stop.clone()));
     stop.cancel();
     run.await.unwrap().unwrap();
-    assert!(reader.0.history.retained.lock().unwrap().latest.is_none());
+    assert!(
+        reader
+            .observations
+            .history
+            .retained
+            .lock()
+            .unwrap()
+            .latest
+            .is_none()
+    );
     let task = reader
         .snapshot_history(SnapshotHistoryConfig::new(Duration::from_secs(10)))
         .unwrap();
-    reader.1.cancel();
+    reader.cancelled.cancel();
     task.run(CancellationToken::new()).await.unwrap();
     assert_eq!(reader.status().state, SyncState::Live);
     assert!(reader.snapshot_for(SnapshotPolicy::Live).is_err());
@@ -279,7 +297,7 @@ async fn history_failures_distinguish_disabled_warmup_eviction_and_unsupported_d
         matches!(reader.snapshot_for(policy), Err(SnapshotError::WarmingUp)),
         "replacement invalidates the previous epoch before the next capture"
     );
-    reader.1.cancel();
+    reader.cancelled.cancel();
     assert!(matches!(
         reader.snapshot_for(policy),
         Err(SnapshotError::Read(_))

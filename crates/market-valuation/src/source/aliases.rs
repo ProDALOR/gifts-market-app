@@ -1,7 +1,7 @@
 //! Alias resolution uses the same pure catalog adapter inside the valuation's pinned view.
 use super::*;
 use market_gifts::*;
-use market_gifts_hub::input::{CollectionRef, GiftCriteriaInput, GiftFilters};
+use market_gifts_hub::input::{CollectionRef, GiftCriteriaInput, TraitSelection};
 use market_hub_protocol::wire as w;
 impl ValuationSnapshot {
     pub(crate) fn alias_revision(&self) -> Result<market_replica::MetadataRevision> {
@@ -15,35 +15,27 @@ impl ValuationSnapshot {
         self.aliases
             .get_or_init(|| {
                 self.check_cancelled()?;
-                let items = market_replica::catalog_read::entities_cancellable(
-                    &self.reader,
-                    w::EntityKind::ItemType,
-                    None,
-                    &self.cancelled,
-                )?
-                .into_iter()
-                .filter_map(|v| match v {
-                    w::entity::Entity::ItemType(v) => Some(v),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-                let options = market_replica::catalog_read::entities_cancellable(
-                    &self.reader,
-                    w::EntityKind::AttributeOption,
-                    None,
-                    &self.cancelled,
-                )?
-                .into_iter()
-                .filter_map(|v| match v {
-                    w::entity::Entity::AttributeOption(v) => Some(v),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-                market_gifts_hub::AliasCatalog::new_checked(&items, &options, || {
-                    self.check_cancelled().map_err(|_| AliasError::Cancelled)
-                })
-                .map(Arc::new)
-                .map_err(alias_status)
+                let revision = self.alias_revision()?;
+                let result = self.alias_indexes.get(revision, || {
+                    market_gifts_hub::AliasCatalog::from_entities(
+                        market_replica::catalog_read::entities_cancellable(
+                            &self.reader,
+                            w::EntityKind::ItemType,
+                            None,
+                            &self.cancelled,
+                        )?,
+                        market_replica::catalog_read::entities_cancellable(
+                            &self.reader,
+                            w::EntityKind::AttributeOption,
+                            None,
+                            &self.cancelled,
+                        )?,
+                        || self.check_cancelled().map_err(|_| AliasError::Cancelled),
+                    )
+                    .map_err(alias_status)
+                });
+                self.check_cancelled()?;
+                result
             })
             .clone()
     }
@@ -58,42 +50,46 @@ impl ValuationSnapshot {
                 _ => self.alias_catalog()?.collection(id).map_err(alias_status),
             }
         };
-        let filters =
-            |id: &CollectionRef, criteria: &GiftCriteriaInput| -> Result<ResolvedGiftFilters> {
-                let input = GiftFilters {
-                    collection_id: Some(id.clone()),
-                    currency_id: "unused".into(),
-                    venue_id: None,
-                    models: criteria.models.clone(),
-                    backdrops: criteria.backdrops.clone(),
-                    patterns: criteria.patterns.clone(),
-                    number: criteria.number.clone(),
-                    price: None,
-                };
-                if input.has_aliases() {
-                    self.alias_catalog()?.filters(&input).map_err(alias_status)
-                } else {
-                    input.into_resolved().map_err(alias_status)
-                }
+        let traits = |id: &CollectionRef,
+                      criteria: &GiftCriteriaInput|
+         -> Result<market_gifts::TraitSelection> {
+            let input = TraitSelection {
+                collection_id: Some(id.clone()),
+                models: criteria.models.clone(),
+                backdrops: criteria.backdrops.clone(),
+                patterns: criteria.patterns.clone(),
             };
+            if input.has_aliases() {
+                self.alias_catalog()?
+                    .traits(
+                        input.collection_id.as_ref(),
+                        &input.models,
+                        &input.backdrops,
+                        &input.patterns,
+                    )
+                    .map_err(alias_status)
+            } else {
+                input.into_resolved().map_err(alias_status)
+            }
+        };
         Ok(match target {
             T::Selection {
                 collection_id,
                 criteria,
             } => {
-                let native = filters(collection_id, criteria)?;
+                let native = traits(collection_id, criteria)?;
                 R::Selection {
                     collection_id: native.collection_id.unwrap(),
                     criteria: GiftCriteria {
                         models: native.models,
                         backdrops: native.backdrops,
                         patterns: native.patterns,
-                        number: native.number,
+                        number: criteria.number.clone(),
                     },
                 }
             }
             T::GiftAttributes(gift) => {
-                let native = filters(
+                let native = traits(
                     &gift.collection_id,
                     &GiftCriteriaInput {
                         models: gift.traits.model.iter().cloned().collect(),
@@ -145,7 +141,7 @@ impl ValuationSnapshot {
                             .pair
                             .as_ref()
                             .map(|p| {
-                                let native = filters(
+                                let native = traits(
                                     &d.collection_id,
                                     &GiftCriteriaInput {
                                         models: vec![p.model_id.clone()],

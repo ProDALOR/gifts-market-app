@@ -303,6 +303,12 @@ impl FeedTask {
 }
 impl FeedHandle {
     pub async fn query(&self, query: FeedQuery) -> Result<FeedPage, FeedError> {
+        query.validate_resolved()?;
+        if query.filters.interesting_only {
+            let refresh = self.0.interesting.join(&query)?;
+            let (page, _) = refresh.read(self, &query, true).await?;
+            return Ok(page.as_ref().clone());
+        }
         self.read(&query, query.after).await
     }
     async fn ready(&self) -> Result<(), FeedError> {
@@ -326,51 +332,62 @@ impl FeedHandle {
             }
         }
     }
+    async fn page(
+        &self,
+        query: &FeedQuery,
+        after: Option<FeedCursor>,
+    ) -> Result<FeedPage, FeedError> {
+        self.ready().await?;
+        self.0
+            .history
+            .lock()
+            .map_err(|_| FeedError::Stopped)?
+            .query_after(query, after)
+    }
+
+    async fn wait_for_page_values(
+        &self,
+        events: &[Arc<Activity>],
+        include_bids: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), FeedError> {
+        // Wait briefly for already queued results so a forward watch can deliver
+        // the estimate with its event. Query clients never start valuation work.
+        tokio::select! { biased;
+            _ = self.0.stopped.cancelled() => Err(FeedError::Stopped),
+            _ = tokio::time::timeout_at(deadline, self.wait_for_valuations(events, include_bids)) => Ok(()),
+        }
+    }
+
+    fn validate_page(&self, cursor: FeedCursor) -> Result<(), FeedError> {
+        if self.0.stopped.is_cancelled() {
+            return Err(FeedError::Stopped);
+        }
+        self.0
+            .history
+            .lock()
+            .map_err(|_| FeedError::Stopped)?
+            .validate_current(cursor)
+    }
+
     async fn read(
         &self,
         query: &FeedQuery,
         after: Option<FeedCursor>,
     ) -> Result<FeedPage, FeedError> {
-        query.validate_resolved()?;
-        self.ready().await?;
-        if self.0.stopped.is_cancelled() {
-            return Err(FeedError::Stopped);
-        }
-        let mut page = self
-            .0
-            .history
-            .lock()
-            .map_err(|_| FeedError::Stopped)?
-            .query_after(query, after)?;
-        if query.filters.interesting_only {
-            interesting::retain_active(&self.0.reader, &mut page.events)?;
-        }
+        let page = self.page(query, after).await?;
         if query.include_valuation {
-            // Wait briefly for already queued results so a forward watch can deliver
-            // the estimate with its event. Query clients never start valuation work.
-            tokio::select! {biased;
-                _=self.0.stopped.cancelled()=>return Err(FeedError::Stopped),
-                _=tokio::time::timeout(valuation::VALUATION_BUDGET,self.wait_for_valuations(&page.events, query.filters.interesting_only))=>{},
-            }
+            self.wait_for_page_values(
+                &page.events,
+                false,
+                tokio::time::Instant::now() + valuation::VALUATION_BUDGET,
+            )
+            .await?;
         }
-        if self.0.stopped.is_cancelled() {
-            return Err(FeedError::Stopped);
-        }
-        if query.filters.interesting_only {
-            page.events.retain(|event| interesting::qualifies(event));
-            interesting::retain_active(&self.0.reader, &mut page.events)?;
-            interesting::retain_cheapest(&mut page.events);
-            let first = page.events.len().saturating_sub(query.limit.into());
-            page.events.drain(..first);
-        }
-        // Reject resets/evictions observed while enrichment was running.
-        self.0
-            .history
-            .lock()
-            .map_err(|_| FeedError::Stopped)?
-            .validate_current(page.cursor)?;
+        self.validate_page(page.cursor)?;
         Ok(page)
     }
+
     pub async fn watch(&self, query: FeedQuery) -> Result<FeedWatch, FeedError> {
         if self.0.stopped.is_cancelled() {
             return Err(FeedError::Stopped);
@@ -391,7 +408,7 @@ impl FeedHandle {
         let changed = self.0.changed.subscribe();
         let (current, interesting) = if query.filters.interesting_only {
             let refresh = self.0.interesting.join(&query)?;
-            let (page, next) = refresh.read(self, &query).await?;
+            let (page, next) = refresh.read(self, &query, false).await?;
             (page, Some((refresh, next)))
         } else {
             (Arc::new(self.read(&query, query.after).await?), None)
@@ -431,7 +448,7 @@ impl FeedWatch {
                     _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),
                     _=tokio::time::sleep_until(*next)=>{},
                 }
-                let (page, next_refresh) = refresh.read(&self.handle, &self.query).await?;
+                let (page, next_refresh) = refresh.read(&self.handle, &self.query, false).await?;
                 *next = next_refresh;
                 if page.cursor.epoch != self.current.cursor.epoch
                     || !page.events.iter().map(|e| e.id).eq(self

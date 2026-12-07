@@ -5,7 +5,7 @@ use market_replica::SyncStatus;
 use tonic::Status;
 #[derive(Clone)]
 pub(crate) struct OrderbooksHandle {
-    pub aliases: std::sync::Arc<crate::aliases::AliasCache>,
+    pub aliases: crate::aliases::AliasCache,
     pub address: Addr<OrderbooksActor>,
     pub budget: QueryBudget,
 }

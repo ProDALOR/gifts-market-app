@@ -121,7 +121,7 @@ impl ReplicaReader {
             .and_then(|t| t.snapshot.as_ref())
             .filter(|_| !live);
         let view = if let Some(id) = existing {
-            let mut views = self.0.views.lock().map_err(storage::failure)?;
+            let mut views = self.snapshot_views().lock().map_err(storage::failure)?;
             let retained = views.get_mut(id).ok_or_else(|| {
                 Status::failed_precondition("snapshot expired or app restarted; restart read")
             })?;
@@ -186,7 +186,7 @@ impl ReplicaReader {
         };
         let next_page_token = if let Some(position) = next {
             if let Some(id) = &id {
-                let mut views = self.0.views.lock().map_err(storage::failure)?;
+                let mut views = self.snapshot_views().lock().map_err(storage::failure)?;
                 if views.len() >= READ_LIMITS.max_retained_snapshots && !views.contains_key(id) {
                     return Err(Status::resource_exhausted("snapshot capacity reached"));
                 }
@@ -210,7 +210,10 @@ impl ReplicaReader {
             )
         } else {
             if let Some(id) = id {
-                self.0.views.lock().map_err(storage::failure)?.remove(&id);
+                self.snapshot_views()
+                    .lock()
+                    .map_err(storage::failure)?
+                    .remove(&id);
             }
             String::new()
         };

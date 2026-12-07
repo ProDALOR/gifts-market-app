@@ -101,13 +101,13 @@ impl ActiveRecovery {
     pub(crate) fn publish(&self, changed: bool) -> Result<(), Status> {
         let old = self
             .reader
-            .0
+            .live_state()
             .published
             .write()
             .map_err(storage::failure)?
             .active
             .replace(self.view.clone());
-        let activated = self.reader.0.status.send_if_modified(|status| {
+        let activated = self.reader.live_state().status.send_if_modified(|status| {
             if status.active_live {
                 return false;
             }
@@ -126,7 +126,12 @@ impl ReplicaWriter {
     /// Called after both consumers apply the last journal delivery, before direct Watch.
     pub(crate) fn promote_active_recovery(&mut self) -> Result<(), Status> {
         let retired = {
-            let mut published = self.reader.0.published.write().map_err(storage::failure)?;
+            let mut published = self
+                .reader
+                .live_state()
+                .published
+                .write()
+                .map_err(storage::failure)?;
             let Some(active) = &published.active else {
                 return Ok(());
             };
@@ -148,16 +153,21 @@ impl ReplicaWriter {
             (complete, active, old)
         };
         let complete = &retired.0;
-        self.reader.0.status.send_replace(SyncStatus {
+        self.reader.live_state().status.send_replace(SyncStatus {
             ready: true,
             state: SyncState::Live,
             updated_at: complete.updated_at,
             active_live: false,
         });
         self.reader.notify_changed();
-        let _ = self.reader.0.entity_changes.0.send(EntityChanges::Reset {
-            checkpoint: complete.change_checkpoint(),
-        });
+        let _ = self
+            .reader
+            .observations
+            .entity_changes
+            .0
+            .send(EntityChanges::Reset {
+                checkpoint: complete.change_checkpoint(),
+            });
         drop(retired);
         tracing::info!("replica execution archive caught up");
         Ok(())
@@ -165,7 +175,12 @@ impl ReplicaWriter {
 
     pub(crate) fn abort_active_recovery(&self) -> Result<bool, Status> {
         let (retired, complete, status) = {
-            let mut published = self.reader.0.published.write().map_err(storage::failure)?;
+            let mut published = self
+                .reader
+                .live_state()
+                .published
+                .write()
+                .map_err(storage::failure)?;
             let Some(active) = published.active.take() else {
                 return Ok(false);
             };
@@ -177,14 +192,19 @@ impl ReplicaWriter {
             };
             (active, published.complete.clone(), status)
         };
-        self.reader.0.status.send_replace(status);
+        self.reader.live_state().status.send_replace(status);
         self.reader.notify_changed();
         if let Some(complete) = complete
             && complete.change_sequence != retired.change_sequence
         {
-            let _ = self.reader.0.entity_changes.0.send(EntityChanges::Reset {
-                checkpoint: complete.change_checkpoint(),
-            });
+            let _ = self
+                .reader
+                .observations
+                .entity_changes
+                .0
+                .send(EntityChanges::Reset {
+                    checkpoint: complete.change_checkpoint(),
+                });
         }
         drop(retired);
         Ok(true)

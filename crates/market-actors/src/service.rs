@@ -45,6 +45,15 @@ impl MarketDataService {
         subscription_limit: usize,
         stop: CancellationToken,
     ) -> Result<Self, Status> {
+        Self::start_with_aliases(reads, subscription_limit, stop, Default::default()).await
+    }
+
+    pub async fn start_with_aliases(
+        reads: ReadExecutor,
+        subscription_limit: usize,
+        stop: CancellationToken,
+        alias_indexes: Arc<market_gifts_hub::AliasCatalogCache<market_replica::MetadataRevision>>,
+    ) -> Result<Self, Status> {
         if subscription_limit == 0 {
             return Err(Status::invalid_argument("Market limits must be positive"));
         }
@@ -100,7 +109,7 @@ impl MarketDataService {
                 let _guard = exit_guard;
                 let system = actix::System::new();
                 let actors = system.block_on(async move {
-                    let aliases = Arc::new(crate::aliases::AliasCache::default());
+                    let aliases = crate::aliases::AliasCache(alias_indexes);
                     let orders = OrderbooksActor {
                         aliases: aliases.clone(),
                         reader: reader.clone(),
@@ -117,7 +126,6 @@ impl MarketDataService {
                             aliases.clone(),
                         )),
                         aliases,
-
                         environment: environment.clone(),
                     }
                     .start();

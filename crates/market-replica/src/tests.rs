@@ -133,6 +133,39 @@ fn setup() -> (tempfile::TempDir, Fixture) {
     replica.install(store).unwrap();
     (dir, replica)
 }
+#[test]
+fn pinned_reads_reuse_the_root_and_release_live_publication_state() {
+    let (_dir, fixture) = setup();
+    let ReadSource::Live(live) = &fixture.reader.source else {
+        panic!("fixture should have a live reader");
+    };
+    let live = Arc::downgrade(live);
+    let pinned = fixture.reader.snapshot().unwrap();
+    let repeated = pinned.snapshot().unwrap();
+    let (ReadSource::Pinned(first), ReadSource::Pinned(second)) =
+        (&pinned.source, &repeated.source)
+    else {
+        panic!("snapshot should have a pinned reader");
+    };
+    assert!(Arc::ptr_eq(first, second));
+    assert!(first.views.get().is_none());
+    assert!(first.changed.get().is_none());
+    assert!(first.status_updates.get().is_none());
+
+    drop(fixture);
+    assert!(live.upgrade().is_none());
+    assert!(repeated.status().ready);
+    assert_eq!(pinned.generation().unwrap(), repeated.generation().unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let request = repeated.with_cancellation(cancel.clone());
+    cancel.cancel();
+    assert_eq!(
+        request.snapshot().err().unwrap().code(),
+        tonic::Code::Cancelled
+    );
+    assert!(pinned.snapshot().is_ok());
+}
+
 fn apply(fixture: &Fixture, changes: Vec<w::Change>, cursor: &str) {
     fixture
         .apply(w::Batch {
@@ -842,7 +875,7 @@ fn pinned_and_retained_reads_keep_the_selected_views_checkpoint_time() {
     // advanced status before the read pinned it or completed a retained page.
     let mut status = replica.status();
     status.updated_at = Some(selected.updated_at.unwrap() + 1000);
-    replica.reader.0.status.send_replace(status);
+    replica.reader.live_state().status.send_replace(status);
     let pinned = replica.pin(selected.clone());
     assert_eq!(pinned.status().updated_at, selected.updated_at);
     assert_eq!(pinned.cursor().unwrap(), selected.cursor);
@@ -1333,13 +1366,13 @@ fn expired_views_release_old_roots_without_client_reads() {
         .unwrap();
     assert!(!first.page.next_page_token.is_empty());
     let weak = {
-        let mut views = replica.reader.0.views.lock().unwrap();
+        let mut views = replica.reader.live_state().views.lock().unwrap();
         let retained = views.values_mut().next().unwrap();
         retained.until = Instant::now() - Duration::from_secs(1);
         Arc::downgrade(&retained.view)
     };
     apply(&replica, vec![], "c2"); // no subsequent API read is needed
-    assert!(replica.reader.0.views.lock().unwrap().is_empty());
+    assert!(replica.reader.live_state().views.lock().unwrap().is_empty());
     assert!(weak.upgrade().is_none());
     // Idle maintenance uses the same cleanup, including without a new commit.
     replica
@@ -1347,7 +1380,7 @@ fn expired_views_release_old_roots_without_client_reads() {
         .unwrap();
     replica
         .reader
-        .0
+        .live_state()
         .views
         .lock()
         .unwrap()
@@ -1356,7 +1389,7 @@ fn expired_views_release_old_roots_without_client_reads() {
         .unwrap()
         .until = Instant::now() - Duration::from_secs(1);
     replica.writer.lock().unwrap().expire_views();
-    assert!(replica.reader.0.views.lock().unwrap().is_empty());
+    assert!(replica.reader.live_state().views.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1472,7 +1505,7 @@ async fn maintenance_releases_expired_snapshots_during_idle_upstream() {
         .unwrap();
     replica
         .reader
-        .0
+        .live_state()
         .views
         .lock()
         .unwrap()
@@ -1495,7 +1528,7 @@ async fn maintenance_releases_expired_snapshots_during_idle_upstream() {
     let task = tokio::spawn(worker.run(hub, stop.clone()));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if replica.reader.0.views.lock().unwrap().is_empty() {
+            if replica.reader.live_state().views.lock().unwrap().is_empty() {
                 break;
             }
             tokio::task::yield_now().await;

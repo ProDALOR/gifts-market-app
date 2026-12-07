@@ -1,5 +1,7 @@
 //! Interpretation of generic hub facts as gifts. No actors, storage, HTTP or clients.
+mod alias_cache;
 mod aliases;
+pub use alias_cache::AliasCatalogCache;
 pub mod input;
 pub use aliases::{AliasCatalog, aliases};
 mod catalog;

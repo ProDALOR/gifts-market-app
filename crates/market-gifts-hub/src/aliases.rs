@@ -52,6 +52,28 @@ pub struct AliasCatalog {
     pub patterns: std::sync::Arc<Vec<GiftPattern>>,
 }
 impl AliasCatalog {
+    pub fn from_entities(
+        items: impl IntoIterator<Item = w::entity::Entity>,
+        options: impl IntoIterator<Item = w::entity::Entity>,
+        check: impl Fn() -> Result<(), AliasError>,
+    ) -> Result<Self, AliasError> {
+        let items = items
+            .into_iter()
+            .filter_map(|entity| match entity {
+                w::entity::Entity::ItemType(item) => Some(item),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let options = options
+            .into_iter()
+            .filter_map(|entity| match entity {
+                w::entity::Entity::AttributeOption(option) => Some(option),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        Self::new_checked(&items, &options, check)
+    }
+
     pub fn new(items: &[w::ItemType], options: &[w::AttributeOption]) -> Result<Self, AliasError> {
         Self::new_checked(items, options, || Ok(()))
     }

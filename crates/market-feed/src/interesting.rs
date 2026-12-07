@@ -2,7 +2,7 @@
 use crate::{Activity, FeedError, FeedFilters, FeedHandle, FeedPage, FeedQuery, FeedValuation};
 use market_gifts::{GiftOrderKind, GiftTarget};
 use market_hub_protocol::wire as w;
-use market_replica::ReplicaReader;
+use market_replica::{ReplicaReader, SnapshotIdentity};
 use rust_decimal::Decimal;
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const RECENT_SNAPSHOTS: usize = 8;
 
-type WatchKey = (u16, FeedFilters);
+type WatchKey = FeedFilters;
 
 #[derive(Default)]
 pub(crate) struct InterestingWatches(Mutex<InterestingEntries>);
@@ -40,7 +40,7 @@ impl InterestingWatches {
         canonical(&mut filters.models);
         canonical(&mut filters.backdrops);
         canonical(&mut filters.patterns);
-        let key = (query.limit, filters);
+        let key = filters;
         let mut entries = self.0.lock().map_err(|_| FeedError::Stopped)?;
         if let Some(refresh) = entries.watches.get(&key).and_then(Weak::upgrade) {
             return Ok(refresh);
@@ -69,39 +69,141 @@ impl InterestingWatches {
 }
 
 #[derive(Default)]
-pub(crate) struct InterestingRefresh(tokio::sync::Mutex<Option<(Arc<FeedPage>, Instant)>>);
+pub(crate) struct InterestingRefresh(tokio::sync::Mutex<Option<Candidates>>);
+
+struct Candidates {
+    page: FeedPage,
+    next: Instant,
+    value_deadline: Instant,
+    rendered: Option<Rendered>,
+}
+
+struct Rendered {
+    page: Arc<FeedPage>,
+    revision: Option<SnapshotIdentity>,
+    checked_at_ms: i64,
+    expires_at_ms: Option<i64>,
+}
 
 impl InterestingRefresh {
-    /// The caller owns the work while it holds the lock. Aborting it releases
-    /// the lock without replacing the previous snapshot or advancing its deadline.
+    /// One-shot queries require the feed head. Watches coalesce new activity
+    /// until their refresh deadline. Both share quote checks for the same book.
     pub(crate) async fn read(
         self: &Arc<Self>,
         handle: &FeedHandle,
         query: &FeedQuery,
+        require_head: bool,
     ) -> Result<(Arc<FeedPage>, Instant), FeedError> {
-        let mut snapshot = tokio::select! { biased;
+        handle.ready().await?;
+        let mut cached = tokio::select! { biased;
             _ = handle.0.stopped.cancelled() => return Err(FeedError::Stopped),
-            snapshot = self.0.lock() => snapshot,
+            value = self.0.lock() => value,
         };
-        if let Some((page, next)) = snapshot.as_ref()
-            && Instant::now() < *next
-            && handle
-                .0
-                .history
-                .lock()
-                .map_err(|_| FeedError::Stopped)?
-                .validate_current(page.cursor)
-                .is_ok()
+        let reusable = if let Some(previous) = cached.as_ref()
+            && Instant::now() < previous.next
         {
-            handle.0.interesting.remember(self)?;
-            return Ok((page.clone(), *next));
+            let mut history = handle.0.history.lock().map_err(|_| FeedError::Stopped)?;
+            history.validate_current(previous.page.cursor).is_ok()
+                && (!require_head || history.at_head(previous.page.cursor))
+        } else {
+            false
+        };
+        if !reusable {
+            let page = handle.page(query, None).await?;
+            let prepared = Instant::now();
+            *cached = Some(Candidates {
+                page,
+                next: prepared + REFRESH_INTERVAL,
+                value_deadline: prepared + super::valuation::VALUATION_BUDGET,
+                rendered: None,
+            });
         }
-        let page = Arc::new(handle.read(query, None).await?);
-        let next = Instant::now() + REFRESH_INTERVAL;
-        *snapshot = Some((page.clone(), next));
+        let cached = cached.as_mut().expect("candidates prepared");
+        let mut reader = quote_snapshot(handle, &cached.page)?;
+        let mut revision = quote_revision(reader.as_ref())?;
+        let now = Instant::now();
+        let mut now_ms = jiff::Timestamp::now().as_millisecond();
+        let page = if let Some(rendered) = &cached.rendered
+            && rendered.revision == revision
+            && now_ms >= rendered.checked_at_ms
+            && rendered.expires_at_ms.is_none_or(|expiry| now_ms < expiry)
+            && rendered
+                .page
+                .events
+                .iter()
+                .all(|event| super::history::recent(event, now))
+        {
+            rendered.page.clone()
+        } else {
+            let mut page = cached.page.clone();
+            page.events
+                .retain(|event| super::history::recent(event, now));
+            let mut expires_at_ms = retain_active(reader.as_ref(), &mut page.events, now_ms)?;
+            // All readers of these candidates share one wait budget.
+            if Instant::now() < cached.value_deadline
+                && !page
+                    .events
+                    .iter()
+                    .all(|event| event.valuation.get().is_some())
+            {
+                handle
+                    .wait_for_page_values(&page.events, true, cached.value_deadline)
+                    .await?;
+                // Recheck from all candidates in case an earlier quote changed again.
+                reader = quote_snapshot(handle, &cached.page)?;
+                revision = quote_revision(reader.as_ref())?;
+                now_ms = jiff::Timestamp::now().as_millisecond();
+                let now = Instant::now();
+                page.events.clone_from(&cached.page.events);
+                page.events
+                    .retain(|event| super::history::recent(event, now));
+                expires_at_ms = retain_active(reader.as_ref(), &mut page.events, now_ms)?;
+            }
+            let complete = page
+                .events
+                .iter()
+                .all(|event| event.valuation.get().is_some());
+            page.events.retain(|event| qualifies(event));
+            retain_cheapest(&mut page.events);
+            let page = Arc::new(page);
+            cached.rendered = complete.then(|| Rendered {
+                page: page.clone(),
+                revision,
+                checked_at_ms: now_ms,
+                expires_at_ms,
+            });
+            page
+        };
+        handle.validate_page(page.cursor)?;
         handle.0.interesting.remember(self)?;
-        Ok((page, next))
+        let limit = usize::from(query.limit);
+        let page = if page.events.len() <= limit {
+            page
+        } else {
+            Arc::new(FeedPage {
+                events: page.events[page.events.len() - limit..].to_vec(),
+                ..*page
+            })
+        };
+        Ok((page, cached.next))
     }
+}
+
+fn quote_snapshot(
+    handle: &FeedHandle,
+    page: &FeedPage,
+) -> Result<Option<ReplicaReader>, FeedError> {
+    page.events
+        .iter()
+        .any(|event| event.order.kind != GiftOrderKind::Executed)
+        .then(|| handle.0.reader.snapshot().map_err(|_| FeedError::Capacity))
+        .transpose()
+}
+
+fn quote_revision(reader: Option<&ReplicaReader>) -> Result<Option<SnapshotIdentity>, FeedError> {
+    reader
+        .map(|reader| reader.snapshot_identity().map_err(|_| FeedError::Capacity))
+        .transpose()
 }
 
 pub(crate) fn qualifies(event: &Activity) -> bool {
@@ -152,16 +254,14 @@ pub(crate) fn retain_cheapest(candidates: &mut Vec<Arc<Activity>>) {
 }
 
 /// Compare with one live publication. Price, gift and venue must still describe the advertised quote.
-pub(crate) fn retain_active(
-    reader: &ReplicaReader,
+fn retain_active(
+    reader: Option<&ReplicaReader>,
     candidates: &mut Vec<Arc<Activity>>,
-) -> Result<(), FeedError> {
-    if candidates
-        .iter()
-        .all(|event| event.order.kind == GiftOrderKind::Executed)
-    {
-        return Ok(());
-    }
+    now_ms: i64,
+) -> Result<Option<i64>, FeedError> {
+    let Some(reader) = reader else {
+        return Ok(None);
+    };
     let quotes = candidates
         .iter()
         .filter(|event| event.order.kind != GiftOrderKind::Executed);
@@ -170,8 +270,8 @@ pub(crate) fn retain_active(
             quotes.map(|event| (event.order.book.venue_id.as_str(), event.order.id.as_str())),
         )
         .map_err(|_| FeedError::Capacity)?;
-    let now_ms = jiff::Timestamp::now().as_millisecond();
     let mut current = current.into_iter();
+    let mut expiry = None;
     candidates.retain(|event| {
         if event.order.kind == GiftOrderKind::Executed {
             return true;
@@ -182,7 +282,7 @@ pub(crate) fn retain_active(
         else {
             return false;
         };
-        raw.expires_at_ms.is_none_or(|expiry| expiry > now_ms)
+        let matches = raw.expires_at_ms.is_none_or(|expiry| expiry > now_ms)
             && Decimal::from_str_exact(&raw.price).ok() == Some(event.order.price.decimal())
             && market_gifts_hub::is_exhausted(raw).ok() == Some(false)
             && market_gifts_hub::order_ref(raw).is_ok_and(|order| {
@@ -190,9 +290,13 @@ pub(crate) fn retain_active(
                     && order.book == event.order.book
                     && order.target == event.order.target
                     && order.quantity == event.order.quantity
-            })
+            });
+        if matches && let Some(at) = raw.expires_at_ms {
+            expiry = Some(expiry.map_or(at, |previous: i64| previous.min(at)));
+        }
+        matches
     });
-    Ok(())
+    Ok(expiry)
 }
 
 #[cfg(test)]
@@ -202,8 +306,11 @@ mod tests {
     #[test]
     fn recent_snapshots_evict_without_breaking_active_sharing() {
         let watches = InterestingWatches::default();
-        let query = |limit| FeedQuery {
-            limit,
+        let query = |index: u16| FeedQuery {
+            filters: FeedFilters {
+                collections: vec![market_gifts::CollectionId::try_from(index.to_string()).unwrap()],
+                ..Default::default()
+            },
             ..FeedQuery::default()
         };
         let active = watches.join(&query(1)).unwrap();

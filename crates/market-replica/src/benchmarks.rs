@@ -373,3 +373,58 @@ fn orderbooks_benchmark() {
             .unwrap();
     });
 }
+
+#[cfg(feature = "profile-allocations")]
+#[test]
+#[ignore = "manual allocation benchmark"]
+fn pinned_read_allocation_benchmark() {
+    const ITERATIONS: usize = 10_000;
+    fn allocations(name: &str, mut work: impl FnMut()) -> usize {
+        let region = stats_alloc::Region::new(ALLOCATOR);
+        for _ in 0..ITERATIONS {
+            work();
+        }
+        let stats = region.change();
+        println!(
+            "{name}: {:.2} allocations and {:.2} allocated bytes per pin",
+            stats.allocations as f64 / ITERATIONS as f64,
+            stats.bytes_allocated as f64 / ITERATIONS as f64,
+        );
+        stats.allocations
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "pin-benchmark").unwrap();
+    let mut snapshot = writer.begin_snapshot().unwrap();
+    snapshot.append(&fixture(0)).unwrap();
+    writer
+        .install_snapshot(snapshot.finish("bench").unwrap())
+        .unwrap();
+    let reader = writer.reader();
+    let pinned = reader.snapshot().unwrap();
+    let view = reader.view().unwrap();
+
+    // Recreate the previously eager parts of a detached reader for comparison.
+    let eager = allocations("eager detached reader", || {
+        black_box(Arc::new((
+            RwLock::new(Published {
+                complete: Some(view.clone()),
+                active: None,
+            }),
+            watch::channel(reader.status_for(&view)).0,
+            watch::channel(0u64).0,
+            SnapshotViews::default(),
+            reader.observations.clone(),
+            reader.observations.clone(),
+        )));
+    });
+    let fresh = allocations("fresh pin", || {
+        black_box(reader.snapshot().unwrap());
+    });
+    let repeated = allocations("repeat pin", || {
+        black_box(pinned.snapshot().unwrap());
+    });
+    assert!(eager > fresh);
+    assert_eq!(fresh, ITERATIONS);
+    assert_eq!(repeated, 0);
+}

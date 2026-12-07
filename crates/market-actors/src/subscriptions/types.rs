@@ -22,6 +22,7 @@ pub(super) enum QueryKey {
         range: Box<market_replica::KeyRange>,
     },
 }
+#[derive(Clone)]
 pub(super) struct OrdersFeed {
     pub request: crate::query::OrderQuery,
     pub options: market_replica::ReadOptions,

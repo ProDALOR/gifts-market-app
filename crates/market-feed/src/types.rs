@@ -306,7 +306,7 @@ pub struct Activity {
     pub(crate) bytes: usize,
     pub(crate) inserted: tokio::time::Instant,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FeedPage {
     pub include_valuation: bool,
     /// Always chronological; initial/before queries select the most recent matching rows.

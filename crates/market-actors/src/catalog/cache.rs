@@ -51,9 +51,9 @@ struct Index {
     catalog_revision: Cached<String, (MetadataRevision, DirectoryRevision)>,
 }
 #[derive(Default)]
-pub(crate) struct ProjectionCache(Mutex<Index>, pub std::sync::Arc<crate::aliases::AliasCache>);
+pub(crate) struct ProjectionCache(Mutex<Index>, pub crate::aliases::AliasCache);
 impl ProjectionCache {
-    pub fn with_aliases(aliases: std::sync::Arc<crate::aliases::AliasCache>) -> Self {
+    pub fn with_aliases(aliases: crate::aliases::AliasCache) -> Self {
         Self(Default::default(), aliases)
     }
 }

@@ -45,7 +45,7 @@ impl ReadBatch {
 
 /// A newly retained view until the transport hands its ID to the caller.
 pub struct ReadSnapshotLease {
-    reader: Weak<ReadState>,
+    views: Weak<SnapshotViews>,
     key: Option<String>,
 }
 impl ReadSnapshotLease {
@@ -56,13 +56,9 @@ impl ReadSnapshotLease {
 impl Drop for ReadSnapshotLease {
     fn drop(&mut self) {
         if let Some(key) = self.key.take()
-            && let Some(reader) = self.reader.upgrade()
+            && let Some(views) = self.views.upgrade()
         {
-            let retired = reader
-                .views
-                .lock()
-                .ok()
-                .and_then(|mut views| views.remove(&key));
+            let retired = views.lock().ok().and_then(|mut views| views.remove(&key));
             drop(retired);
         }
     }
@@ -156,7 +152,7 @@ impl ReplicaReader {
             None
         };
         let reader = if let Some(id) = &read.snapshot {
-            let mut views = self.0.views.lock().map_err(storage::failure)?;
+            let mut views = self.snapshot_views().lock().map_err(storage::failure)?;
             let retained = views
                 .get_mut(&id.to_string())
                 .ok_or_else(|| Status::failed_precondition("snapshot expired; restart read"))?;
@@ -377,7 +373,7 @@ impl ReplicaReader {
         let revision = reader.read_revision(&request)?;
         let mut pending_snapshot = None;
         if let Some(id) = &snapshot {
-            let mut views = self.0.views.lock().map_err(storage::failure)?;
+            let mut views = self.snapshot_views().lock().map_err(storage::failure)?;
             self.check_cancelled()?;
             if read.snapshot.is_some() {
                 let retained = views.get_mut(&id.to_string()).ok_or_else(|| {
@@ -399,7 +395,7 @@ impl ReplicaReader {
                     },
                 );
                 pending_snapshot = Some(ReadSnapshotLease {
-                    reader: Arc::downgrade(&self.0),
+                    views: Arc::downgrade(self.snapshot_views()),
                     key: Some(key),
                 });
             }
@@ -425,8 +421,7 @@ impl ReplicaReader {
     }
     pub fn release_snapshot(&self, id: SnapshotId) -> Result<(), Status> {
         self.check_cancelled()?;
-        self.0
-            .views
+        self.snapshot_views()
             .lock()
             .map_err(storage::failure)?
             .remove(&id.to_string());

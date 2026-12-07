@@ -62,7 +62,7 @@ impl ReplicaReader {
     /// Subscribe before starting replication. Lag is explicit; reestablish a baseline after a gap.
     /// Publication never waits for these consumers, and bootstrap rows are never replayed as events.
     pub fn entity_changes(&self) -> broadcast::Receiver<EntityChanges> {
-        self.0.entity_changes.0.subscribe()
+        self.observations.entity_changes.0.subscribe()
     }
 }
 #[derive(Default)]

@@ -11,6 +11,7 @@ pub(super) fn selected(
         reader: read.reader,
         cancelled: root.cancelled.clone(),
         aliases: Default::default(),
+        alias_indexes: root.alias_indexes.clone(),
         policy,
         observed_at: jiff::Timestamp::from_millisecond(read.observed_at_ms)
             .map_err(|error| Status::data_loss(error.to_string()))?,

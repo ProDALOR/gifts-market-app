@@ -7,7 +7,7 @@ use market_replica::{ReplicaReader, SyncStatus};
 use messages::GetStatus;
 use tonic::Status;
 pub(crate) struct OrderbooksActor {
-    pub aliases: std::sync::Arc<crate::aliases::AliasCache>,
+    pub aliases: crate::aliases::AliasCache,
     pub reader: ReplicaReader,
     pub environment: ActorEnvironment,
 }

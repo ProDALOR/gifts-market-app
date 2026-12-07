@@ -160,9 +160,10 @@ impl MarketApi {
             state = std::sync::Arc::new(selected);
         }
         let reads = self.portfolio_reads.clone();
+        let read = reads.admit(&state, query).await.map_err(failure)?;
         self.prepare_response(move |stop| {
             reads
-                .read(&state, query, || {
+                .read_admitted(read, || {
                     if stop.is_cancelled() {
                         Err(market_portfolio::PortfolioError::Stopped)
                     } else {

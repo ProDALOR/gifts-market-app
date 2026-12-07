@@ -188,14 +188,34 @@ struct Key {
     filters: ResolvedPortfolioFilters,
     sort: PortfolioSort,
 }
+impl Key {
+    fn same_selection(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.currency == other.currency
+            && self.version == other.version
+            && self.filters == other.filters
+    }
+}
+
+// At most 10,000 gifts can take part in any read.
+type Positions = Arc<Vec<u16>>;
+
 struct Index {
-    positions: Vec<usize>,
+    positions: Positions,
+    native_positions: Positions,
     selection: Arc<PortfolioSelection>,
 }
+
+#[derive(Default)]
+struct BuildGate {
+    synchronous: Mutex<()>,
+    admission: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct ReadCache {
     entries: VecDeque<(Key, Arc<Index>)>,
-    builds: Vec<(Key, Weak<Mutex<()>>)>,
+    builds: Vec<(Key, Weak<BuildGate>)>,
 }
 impl ReadCache {
     fn get(&mut self, key: &Key) -> Option<Arc<Index>> {
@@ -205,64 +225,35 @@ impl ReadCache {
         self.entries.push_back(entry);
         Some(index)
     }
-}
-/// At most 32 compact indexes; this cache retains no inventory/report snapshots.
-#[derive(Default)]
-pub struct PortfolioReadCache(Mutex<ReadCache>);
-impl PortfolioReadCache {
-    fn index(
-        &self,
-        report: &InventoryValuation,
-        key: Key,
-        check: &mut impl FnMut() -> Result<(), PortfolioError>,
-    ) -> Result<Arc<Index>, PortfolioError> {
-        let build = {
-            let mut cache = self.0.lock().map_err(|_| PortfolioError::Stopped)?;
-            if let Some(index) = cache.get(&key) {
-                return Ok(index);
-            }
-            cache.builds.retain(|(_, build)| build.strong_count() > 0);
-            if let Some(build) = cache
-                .builds
-                .iter()
-                .find_map(|(old, build)| (old == &key).then(|| build.upgrade()).flatten())
-            {
-                build
-            } else {
-                let build = Arc::new(Mutex::new(()));
-                cache.builds.push((key.clone(), Arc::downgrade(&build)));
-                build
-            }
-        };
-        // Coalesce identical selections; unrelated reads never wait on a scan or sort.
-        let _building = build.lock().map_err(|_| PortfolioError::Stopped)?;
-        check()?;
-        if let Some(index) = self
-            .0
-            .lock()
-            .map_err(|_| PortfolioError::Stopped)?
-            .get(&key)
+
+    fn gate(&mut self, key: &Key) -> Arc<BuildGate> {
+        self.builds.retain(|(_, gate)| gate.strong_count() > 0);
+        if let Some(gate) = self
+            .builds
+            .iter()
+            .find_map(|(old, gate)| old.same_selection(key).then(|| gate.upgrade()).flatten())
         {
-            return Ok(index);
+            return gate;
         }
-        let index = Arc::new(build_index(report, &key, check)?);
-        check()?;
-        let mut cache = self.0.lock().map_err(|_| PortfolioError::Stopped)?;
-        cache.entries.push_back((key, index.clone()));
-        if cache.entries.len() > 32 {
-            cache.entries.pop_front();
-        }
-        Ok(index)
+        let gate = Arc::new(BuildGate::default());
+        self.builds.push((key.clone(), Arc::downgrade(&gate)));
+        gate
     }
-    pub fn read(
-        &self,
+}
+
+struct ReadPlan {
+    key: Key,
+    offset: usize,
+    limit: usize,
+    report: Arc<InventoryValuation>,
+}
+impl ReadPlan {
+    fn new(
         state: &PortfolioState,
         mut query: ResolvedPortfolioReadQuery,
-        mut check: impl FnMut() -> Result<(), PortfolioError>,
-    ) -> Result<PortfolioPage, PortfolioError> {
+    ) -> Result<Self, PortfolioError> {
         query.validate()?;
         query.filters.normalize()?;
-        check()?;
         let report = state.valuation.as_ref().ok_or_else(|| {
             PortfolioError::InvalidData("Portfolio is still being checked".into())
         })?;
@@ -282,59 +273,193 @@ impl PortfolioReadCache {
         {
             return Err(PortfolioError::RestartRead);
         }
-        let key = Key {
-            user: query.user_id,
-            currency: query.currency_id,
-            version: version.clone(),
-            filters: query.filters,
-            sort: query.sort,
-        };
-        let index = self.index(report, key, &mut check)?;
-        check()?;
-        let end = query
+        Ok(Self {
+            key: Key {
+                user: query.user_id,
+                currency: query.currency_id,
+                version: version.clone(),
+                filters: query.filters,
+                sort: query.sort,
+            },
+            report: report.clone(),
+            offset: query.offset,
+            limit: query.limit,
+        })
+    }
+
+    fn page(self, index: &Index) -> PortfolioPage {
+        let end = self
             .offset
-            .saturating_add(query.limit)
+            .saturating_add(self.limit)
             .min(index.positions.len());
         let items = index
             .positions
-            .get(query.offset..end)
+            .get(self.offset..end)
             .unwrap_or_default()
             .iter()
-            .map(|index| report.items[*index].clone())
+            .map(|position| self.report.items[usize::from(*position)].clone())
             .collect();
-        Ok(PortfolioPage {
-            version: version.clone(),
-            offset: query.offset,
+        PortfolioPage {
+            version: self.key.version,
+            offset: self.offset,
             has_more: end < index.positions.len(),
             items,
             selection: index.selection.clone(),
-        })
-    }
-}
-fn build_index(
-    report: &InventoryValuation,
-    key: &Key,
-    check: &mut impl FnMut() -> Result<(), PortfolioError>,
-) -> Result<Index, PortfolioError> {
-    let mut positions = Vec::new();
-    for (index, item) in report.items.iter().enumerate() {
-        check()?;
-        if matches(&key.filters, item) {
-            positions.push(index);
         }
     }
-    let selection = if positions.len() == report.items.len() {
-        PortfolioSelection::full(report)
-    } else {
-        PortfolioSelection::summarize(positions.iter().map(|index| &report.items[*index]))?
-    };
-    match key.sort {
+}
+
+/// A validated read that coalesces with other queued API work before taking a worker.
+pub struct AdmittedPortfolioRead {
+    plan: ReadPlan,
+    work: ReadWork,
+}
+
+enum ReadWork {
+    Ready(Arc<Index>),
+    Build(Arc<BuildGate>, tokio::sync::OwnedMutexGuard<()>),
+}
+
+/// At most 32 compact indexes; this cache retains no inventory/report snapshots.
+#[derive(Default)]
+pub struct PortfolioReadCache(Mutex<ReadCache>);
+impl PortfolioReadCache {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ReadCache>, PortfolioError> {
+        self.0.lock().map_err(|_| PortfolioError::Stopped)
+    }
+
+    pub async fn admit(
+        &self,
+        state: &PortfolioState,
+        query: ResolvedPortfolioReadQuery,
+    ) -> Result<AdmittedPortfolioRead, PortfolioError> {
+        let plan = ReadPlan::new(state, query)?;
+        let gate = {
+            let mut cache = self.lock()?;
+            if let Some(index) = cache.get(&plan.key) {
+                return Ok(AdmittedPortfolioRead {
+                    plan,
+                    work: ReadWork::Ready(index),
+                });
+            }
+            cache.gate(&plan.key)
+        };
+        let guard = gate.admission.clone().lock_owned().await;
+        let work = match self.lock()?.get(&plan.key) {
+            Some(index) => ReadWork::Ready(index),
+            None => ReadWork::Build(gate, guard),
+        };
+        Ok(AdmittedPortfolioRead { plan, work })
+    }
+
+    pub fn read_admitted(
+        &self,
+        read: AdmittedPortfolioRead,
+        mut check: impl FnMut() -> Result<(), PortfolioError>,
+    ) -> Result<PortfolioPage, PortfolioError> {
+        let AdmittedPortfolioRead { plan, work } = read;
+        check()?;
+        let index = match work {
+            ReadWork::Ready(index) => index,
+            ReadWork::Build(gate, _admitted) => self.build(&plan, &gate, &mut check)?,
+        };
+        Ok(plan.page(&index))
+    }
+
+    pub fn read(
+        &self,
+        state: &PortfolioState,
+        query: ResolvedPortfolioReadQuery,
+        mut check: impl FnMut() -> Result<(), PortfolioError>,
+    ) -> Result<PortfolioPage, PortfolioError> {
+        let plan = ReadPlan::new(state, query)?;
+        check()?;
+        let gate = {
+            let mut cache = self.lock()?;
+            if let Some(index) = cache.get(&plan.key) {
+                drop(cache);
+                return Ok(plan.page(&index));
+            }
+            cache.gate(&plan.key)
+        };
+        let index = self.build(&plan, &gate, &mut check)?;
+        Ok(plan.page(&index))
+    }
+
+    fn build(
+        &self,
+        plan: &ReadPlan,
+        gate: &BuildGate,
+        check: &mut impl FnMut() -> Result<(), PortfolioError>,
+    ) -> Result<Arc<Index>, PortfolioError> {
+        // Synchronous bot callers share the same indexes.
+        let _build = gate
+            .synchronous
+            .lock()
+            .map_err(|_| PortfolioError::Stopped)?;
+        check()?;
+        let source = {
+            let mut cache = self.lock()?;
+            if let Some(index) = cache.get(&plan.key) {
+                return Ok(index);
+            }
+            cache
+                .entries
+                .iter()
+                .rev()
+                .find_map(|(key, index)| key.same_selection(&plan.key).then(|| index.clone()))
+        };
+        let (native_positions, selection) = if let Some(source) = source {
+            (source.native_positions.clone(), source.selection.clone())
+        } else {
+            let mut positions = Vec::new();
+            for (index, item) in plan.report.items.iter().enumerate() {
+                check()?;
+                if matches(&plan.key.filters, item) {
+                    positions.push(index as u16);
+                }
+            }
+            let selection = if positions.len() == plan.report.items.len() {
+                PortfolioSelection::full(&plan.report)
+            } else {
+                PortfolioSelection::summarize(
+                    positions
+                        .iter()
+                        .map(|index| &plan.report.items[usize::from(*index)]),
+                )?
+            };
+            (Arc::new(positions), Arc::new(selection))
+        };
+        let positions = if plan.key.sort == PortfolioSort::PositionAsc {
+            native_positions.clone()
+        } else {
+            let mut positions = native_positions.as_ref().clone();
+            sort_positions(&mut positions, &plan.report, plan.key.sort);
+            Arc::new(positions)
+        };
+        check()?;
+        let index = Arc::new(Index {
+            positions,
+            native_positions,
+            selection,
+        });
+        let mut cache = self.lock()?;
+        cache.entries.push_back((plan.key.clone(), index.clone()));
+        let retired = (cache.entries.len() > 32).then(|| cache.entries.pop_front());
+        drop(cache);
+        drop(retired);
+        Ok(index)
+    }
+}
+
+fn sort_positions(positions: &mut [u16], report: &InventoryValuation, sort: PortfolioSort) {
+    match sort {
         PortfolioSort::PositionAsc => {}
         PortfolioSort::PositionDesc => positions.reverse(),
         PortfolioSort::NumberAsc | PortfolioSort::NumberDesc => positions.sort_by_key(|index| {
-            let gift = &report.items[*index].gift.gift;
+            let gift = &report.items[usize::from(*index)].gift.gift;
             (
-                if key.sort == PortfolioSort::NumberDesc {
+                if sort == PortfolioSort::NumberDesc {
                     -i64::from(gift.number.get())
                 } else {
                     i64::from(gift.number.get())
@@ -344,12 +469,12 @@ fn build_index(
         }),
         PortfolioSort::ValueAsc | PortfolioSort::ValueDesc => {
             positions.sort_by_cached_key(|index| {
-                let item = &report.items[*index];
+                let item = &report.items[usize::from(*index)];
                 let value = item.estimate.as_ref().map(Amount::decimal);
                 let price = value.unwrap_or_default();
                 (
                     value.is_none(),
-                    if key.sort == PortfolioSort::ValueDesc {
+                    if sort == PortfolioSort::ValueDesc {
                         -price
                     } else {
                         price
@@ -360,11 +485,6 @@ fn build_index(
             })
         }
     }
-    check()?;
-    Ok(Index {
-        positions,
-        selection: Arc::new(selection),
-    })
 }
 
 #[cfg(test)]
@@ -579,6 +699,7 @@ mod tests {
             move || {
                 let mut other = query();
                 other.sort = PortfolioSort::NumberAsc;
+                other.filters.number = Some(market_gifts::GiftNumber::new(1).unwrap());
                 let page = cache.read(&state, other, || Ok(()));
                 finished.send(()).unwrap();
                 page
@@ -601,6 +722,45 @@ mod tests {
         assert_eq!(independent.items[0].gift.gift.number.get(), 1);
         assert!(Arc::ptr_eq(&first.selection, &identical.selection));
         assert_eq!(cache.0.lock().unwrap().entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn async_admission_waits_by_selection_and_sorts_share_the_summary() {
+        use std::time::Duration;
+        let state = state(6000);
+        let cache = PortfolioReadCache::default();
+        let mut first = query();
+        first.filters.collection_id = Some("gift".into());
+        let initial = cache.admit(&state, first.clone()).await.unwrap();
+        let mut reordered = first.clone();
+        reordered.sort = PortfolioSort::NumberAsc;
+        let waiting = cache.admit(&state, reordered);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        let independent = cache.admit(&state, query()).await.unwrap();
+        drop(independent);
+        let page = cache.read_admitted(initial, || Ok(())).unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut checks = 0;
+        let sorted = cache
+            .read_admitted(next, || {
+                checks += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(checks < 10, "sorting must not scan the inventory again");
+        assert!(Arc::ptr_eq(&page.selection, &sorted.selection));
+        assert_ne!(
+            page.items[0].gift.gift.number,
+            sorted.items[0].gift.gift.number
+        );
     }
 
     #[test]

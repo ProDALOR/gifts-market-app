@@ -94,13 +94,31 @@ struct RetainedView {
     view: Arc<ReplicaView>,
     until: Instant,
 }
+type SnapshotViews = Mutex<BTreeMap<String, RetainedView>>;
+
+struct PinnedRead {
+    view: Arc<ReplicaView>,
+    status: SyncStatus,
+    status_updates: std::sync::OnceLock<watch::Sender<SyncStatus>>,
+    changed: std::sync::OnceLock<watch::Sender<u64>>,
+    views: std::sync::OnceLock<Arc<SnapshotViews>>,
+}
+
 struct ReadState {
     published: RwLock<Published>,
     status: watch::Sender<SyncStatus>,
     changed: watch::Sender<u64>,
-    views: Mutex<BTreeMap<String, RetainedView>>,
-    history: Arc<snapshot_history::History>,
-    entity_changes: Arc<entity_changes::ChangeStream>,
+    views: Arc<SnapshotViews>,
+}
+#[derive(Default)]
+struct ObservationChannels {
+    history: snapshot_history::History,
+    entity_changes: entity_changes::ChangeStream,
+}
+#[derive(Clone)]
+enum ReadSource {
+    Live(Arc<ReadState>),
+    Pinned(Arc<PinnedRead>),
 }
 #[derive(Default)]
 struct Published {
@@ -134,7 +152,11 @@ enum ActivityObservation {
 }
 /// Read-only access to immutable views published by synchronization.
 #[derive(Clone)]
-pub struct ReplicaReader(Arc<ReadState>, tokio_util::sync::CancellationToken);
+pub struct ReplicaReader {
+    source: ReadSource,
+    cancelled: tokio_util::sync::CancellationToken,
+    observations: Arc<ObservationChannels>,
+}
 /// Exclusive, non-cloneable mutation engine, owned by synchronization.
 /// Cloning a `ReplicaReader` never grants this capability.
 pub struct ReplicaWriter {
@@ -232,20 +254,19 @@ impl ReplicaWriter {
             active_live: false,
         });
         let (changed, _) = watch::channel(0);
-        let replica = ReplicaReader(
-            Arc::new(ReadState {
+        let replica = ReplicaReader {
+            source: ReadSource::Live(Arc::new(ReadState {
                 published: RwLock::new(Published {
                     complete: published,
                     active: None,
                 }),
                 status,
                 changed,
-                views: Mutex::default(),
-                history: Default::default(),
-                entity_changes: Default::default(),
-            }),
-            tokio_util::sync::CancellationToken::new(),
-        );
+                views: Default::default(),
+            })),
+            cancelled: tokio_util::sync::CancellationToken::new(),
+            observations: Default::default(),
+        };
         Ok(Self {
             path,
             source: source.into(),
@@ -264,23 +285,37 @@ impl ReplicaWriter {
     }
 }
 impl ReplicaReader {
-    /// Pin one published view for a short, compound read without blocking synchronization.
     /// Attach request cancellation without changing the live or pinned view.
     pub fn with_cancellation(&self, cancelled: tokio_util::sync::CancellationToken) -> Self {
-        Self(self.0.clone(), cancelled)
+        Self {
+            cancelled,
+            ..self.clone()
+        }
     }
     pub(crate) fn cancellation_token(&self) -> &tokio_util::sync::CancellationToken {
-        &self.1
+        &self.cancelled
     }
     pub fn check_cancelled(&self) -> Result<(), Status> {
-        if self.1.is_cancelled() {
+        if self.cancelled.is_cancelled() {
             Err(Status::cancelled("Market read cancelled"))
         } else {
             Ok(())
         }
     }
+    /// Pin one published view for a short, compound read without blocking synchronization.
     pub fn snapshot(&self) -> Result<Self, Status> {
-        Ok(self.pin(self.view()?))
+        self.check_cancelled()?;
+        match self.source {
+            ReadSource::Pinned(_) => Ok(self.clone()),
+            ReadSource::Live(_) => Ok(self.pin(self.view()?)),
+        }
+    }
+
+    fn live_state(&self) -> &ReadState {
+        match &self.source {
+            ReadSource::Live(state) => state,
+            ReadSource::Pinned(_) => unreachable!("publication requires a live reader"),
+        }
     }
     /// Retain active partitions for one collection/currency, without the full replica view.
     pub fn order_book_snapshot(
@@ -311,25 +346,30 @@ impl ReplicaReader {
         Ok(OrderBookSnapshot::new(view.state.books(), scope))
     }
     fn pin(&self, view: Arc<ReplicaView>) -> Self {
-        let (status, _) = watch::channel(self.status_for(&view));
-        let (changed, _) = watch::channel(0);
-        Self(
-            Arc::new(ReadState {
-                published: RwLock::new(Published {
-                    complete: Some(view),
-                    active: None,
-                }),
+        if let ReadSource::Pinned(pinned) = &self.source
+            && Arc::ptr_eq(&pinned.view, &view)
+        {
+            return self.clone();
+        }
+        let status = self.status_for(&view);
+        Self {
+            source: ReadSource::Pinned(Arc::new(PinnedRead {
+                view,
                 status,
-                changed,
-                views: Mutex::default(),
-                history: self.0.history.clone(),
-                entity_changes: self.0.entity_changes.clone(),
-            }),
-            self.1.clone(),
-        )
+                status_updates: Default::default(),
+                changed: Default::default(),
+                views: Default::default(),
+            })),
+            cancelled: self.cancelled.clone(),
+            observations: self.observations.clone(),
+        }
     }
+
     pub fn status(&self) -> SyncStatus {
-        self.0.status.borrow().clone()
+        match &self.source {
+            ReadSource::Pinned(pinned) => pinned.status.clone(),
+            ReadSource::Live(state) => state.status.borrow().clone(),
+        }
     }
     fn status_for(&self, view: &ReplicaView) -> SyncStatus {
         let mut status = self.status();
@@ -343,7 +383,13 @@ impl ReplicaReader {
         Ok(self.view()?.revisions.sequence)
     }
     pub fn changes(&self) -> watch::Receiver<u64> {
-        self.0.changed.subscribe()
+        match &self.source {
+            ReadSource::Pinned(pinned) => pinned
+                .changed
+                .get_or_init(|| watch::channel(0).0)
+                .subscribe(),
+            ReadSource::Live(state) => state.changed.subscribe(),
+        }
     }
     fn view(&self) -> Result<Arc<ReplicaView>, Status> {
         self.published_view()?
@@ -351,8 +397,11 @@ impl ReplicaReader {
     }
     fn published_view(&self) -> Result<Option<Arc<ReplicaView>>, Status> {
         self.check_cancelled()?;
+        if let ReadSource::Pinned(pinned) = &self.source {
+            return Ok(Some(pinned.view.clone()));
+        }
         Ok(self
-            .0
+            .live_state()
             .published
             .read()
             .map_err(storage::failure)?
@@ -361,8 +410,11 @@ impl ReplicaReader {
     }
     fn complete_view(&self) -> Result<Option<Arc<ReplicaView>>, Status> {
         self.check_cancelled()?;
+        if let ReadSource::Pinned(pinned) = &self.source {
+            return Ok(Some(pinned.view.clone()));
+        }
         Ok(self
-            .0
+            .live_state()
             .published
             .read()
             .map_err(storage::failure)?
@@ -370,12 +422,25 @@ impl ReplicaReader {
             .clone())
     }
     fn notify_changed(&self) {
-        self.0
+        self.live_state()
             .changed
             .send_modify(|value| *value = value.wrapping_add(1));
     }
+    fn snapshot_views(&self) -> &Arc<SnapshotViews> {
+        match &self.source {
+            ReadSource::Pinned(pinned) => pinned.views.get_or_init(Default::default),
+            ReadSource::Live(state) => &state.views,
+        }
+    }
+
     fn expire(&self) {
-        if let Ok(mut views) = self.0.views.lock() {
+        let views = match &self.source {
+            ReadSource::Pinned(pinned) => pinned.views.get(),
+            ReadSource::Live(state) => Some(&state.views),
+        };
+        if let Some(views) = views
+            && let Ok(mut views) = views.lock()
+        {
             views.retain(|_, v| v.until > Instant::now());
         }
     }
@@ -658,7 +723,7 @@ impl ReplicaWriter {
 
 impl ReplicaWriter {
     pub fn mark(&self, state: SyncState) {
-        if self.reader.0.status.send_if_modified(|status| {
+        if self.reader.live_state().status.send_if_modified(|status| {
             if status.state == state || (status.active_live && state == SyncState::Live) {
                 return false;
             }
@@ -738,7 +803,7 @@ impl ReplicaWriter {
             let checkpoint = self.reader.view()?.change_checkpoint();
             let _ = self
                 .reader
-                .0
+                .observations
                 .entity_changes
                 .0
                 .send(EntityChanges::Reset { checkpoint });
@@ -786,9 +851,9 @@ impl ReplicaWriter {
         };
         let changes = || batches.iter().flat_map(|batch| &batch.changes);
         let mut state = previous.state.clone();
-        let mut transitions = (!self.reader.0.status.borrow().active_live
+        let mut transitions = (!self.reader.live_state().status.borrow().active_live
             && self.activity_observation != ActivityObservation::ResetPending
-            && self.reader.0.entity_changes.0.receiver_count() > 0)
+            && self.reader.observations.entity_changes.0.receiver_count() > 0)
             .then(entity_changes::Changes::default);
         if let Some(transitions) = &mut transitions {
             for change in changes() {
@@ -899,7 +964,7 @@ impl ReplicaWriter {
             });
             let old = self
                 .reader
-                .0
+                .live_state()
                 .published
                 .write()
                 .map_err(storage::failure)?
@@ -977,7 +1042,12 @@ impl ReplicaWriter {
         }
         let updated_at = view.updated_at;
         let (old, projected) = {
-            let mut published = self.reader.0.published.write().map_err(storage::failure)?;
+            let mut published = self
+                .reader
+                .live_state()
+                .published
+                .write()
+                .map_err(storage::failure)?;
             (published.complete.replace(view), published.active.is_some())
         };
         let changes = changes.take();
@@ -993,7 +1063,7 @@ impl ReplicaWriter {
             active_live: false,
         };
         let mut availability_changed = false;
-        self.reader.0.status.send_if_modified(|old| {
+        self.reader.live_state().status.send_if_modified(|old| {
             availability_changed = old.ready != status.ready || old.state != status.state;
             if *old == status {
                 return false;
@@ -1012,7 +1082,7 @@ impl ReplicaWriter {
                 self.activity_observation = ActivityObservation::CatchingUp;
             }
             // A failed publication retains this exact batch. Successful retries emit once.
-            let _ = self.reader.0.entity_changes.0.send(changes);
+            let _ = self.reader.observations.entity_changes.0.send(changes);
         }
         // Readers must not wait on the retirement of the previous roots.
         drop(old);
@@ -1043,7 +1113,13 @@ pub use read_key::{ReadPosition, SnapshotId};
 
 impl ReplicaReader {
     pub fn status_updates(&self) -> watch::Receiver<SyncStatus> {
-        self.0.status.subscribe()
+        match &self.source {
+            ReadSource::Pinned(pinned) => pinned
+                .status_updates
+                .get_or_init(|| watch::channel(pinned.status.clone()).0)
+                .subscribe(),
+            ReadSource::Live(state) => state.status.subscribe(),
+        }
     }
 }
 

@@ -2,63 +2,35 @@
 use market_gifts_hub::AliasCatalog;
 use market_hub_protocol::wire as w;
 use market_replica::{MetadataRevision, ReplicaReader};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use tonic::Status;
-type Cell = Arc<OnceLock<Result<Arc<AliasCatalog>, Status>>>;
-#[derive(Default)]
-pub(crate) struct AliasCache(Mutex<Option<(MetadataRevision, Cell)>>);
+
+#[derive(Clone, Default)]
+pub(crate) struct AliasCache(pub Arc<market_gifts_hub::AliasCatalogCache<MetadataRevision>>);
 impl AliasCache {
     pub fn get(&self, reader: &ReplicaReader) -> Result<Arc<AliasCatalog>, Status> {
         let revision =
             reader.metadata_revision(&[w::EntityKind::ItemType, w::EntityKind::AttributeOption])?;
-        let cell = {
-            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.as_ref().is_none_or(|(old, _)| *old != revision) {
-                *cache = Some((revision, Default::default()));
-            }
-            cache.as_ref().unwrap().1.clone()
-        };
-        let result = cell
-            .get_or_init(|| {
-                let items =
-                    market_replica::catalog_read::entities(reader, w::EntityKind::ItemType, None)?
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            w::entity::Entity::ItemType(v) => Some(v),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                let options = market_replica::catalog_read::entities(
+        let result = self.0.get(revision, || {
+            AliasCatalog::from_entities(
+                market_replica::catalog_read::entities(reader, w::EntityKind::ItemType, None)?,
+                market_replica::catalog_read::entities(
                     reader,
                     w::EntityKind::AttributeOption,
                     None,
-                )?
-                .into_iter()
-                .filter_map(|v| match v {
-                    w::entity::Entity::AttributeOption(v) => Some(v),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-                AliasCatalog::new_checked(&items, &options, || {
+                )?,
+                || {
                     reader
                         .check_cancelled()
                         .map_err(|_| market_gifts::AliasError::Cancelled)
-                })
-                .map(Arc::new)
-                .map_err(alias_status)
-            })
-            .clone();
-        if result.is_err() {
-            let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if cache
-                .as_ref()
-                .is_some_and(|(_, current)| Arc::ptr_eq(current, &cell))
-            {
-                *cache = None;
-            }
-        }
+                },
+            )
+            .map_err(alias_status)
+        });
+        reader.check_cancelled()?;
         result
     }
+
     pub fn resolve(
         &self,
         reader: &ReplicaReader,
