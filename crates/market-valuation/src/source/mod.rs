@@ -20,7 +20,6 @@ type Result<T> = std::result::Result<T, Status>;
 #[derive(Clone)]
 pub struct ValuationSource {
     executor: ReadExecutor,
-    references: Arc<references::ReferenceCache>,
 }
 #[derive(Clone, Copy)]
 enum ReferenceTime {
@@ -42,16 +41,13 @@ pub struct ValuationSnapshot {
     policy: market_replica::SnapshotPolicy,
     observed_at: jiff::Timestamp,
     observed: tokio::time::Instant,
-    references: Arc<references::ReferenceCache>,
     reference: ReferenceTime,
     pub(crate) refresh_after: tokio::time::Instant,
     pub(crate) stale: bool,
-    rotated: Arc<
-        std::sync::OnceLock<
-            std::result::Result<market_replica::SnapshotRead, market_replica::SnapshotError>,
-        >,
-    >,
+    delayed: Arc<std::sync::OnceLock<(market_replica::SnapshotPolicy, DelayedRead)>>,
 }
+type DelayedRead = std::result::Result<market_replica::SnapshotRead, market_replica::SnapshotError>;
+
 impl ValuationSource {
     pub(crate) fn snapshot_updates(&self) -> tokio::sync::watch::Receiver<()> {
         self.executor.reader().snapshot_updates()
@@ -61,36 +57,25 @@ impl ValuationSource {
         self.executor.clone()
     }
     pub fn new(executor: ReadExecutor) -> Self {
-        Self {
-            executor,
-            references: Default::default(),
-        }
+        Self { executor }
     }
     pub fn snapshot(&self) -> Result<ValuationSnapshot> {
         Ok(ValuationSnapshot::new(
             self.executor.snapshot()?,
             self.executor.stop_token().child_token(),
-            self.references.clone(),
         ))
     }
     pub async fn prepare<T: Send + 'static>(
         &self,
         work: impl FnOnce(ValuationSnapshot) -> T + Send + 'static,
     ) -> Result<T> {
-        let references = self.references.clone();
         self.executor
-            .prepare(move |reader, cancelled| {
-                work(ValuationSnapshot::new(reader, cancelled, references))
-            })
+            .prepare(move |reader, cancelled| work(ValuationSnapshot::new(reader, cancelled)))
             .await
     }
 }
 impl ValuationSnapshot {
-    fn new(
-        reader: ReplicaReader,
-        cancelled: CancellationToken,
-        references: Arc<references::ReferenceCache>,
-    ) -> Self {
+    fn new(reader: ReplicaReader, cancelled: CancellationToken) -> Self {
         let reference = tokio::time::Instant::now();
         Self {
             reader,
@@ -99,11 +84,10 @@ impl ValuationSnapshot {
             policy: Default::default(),
             observed_at: jiff::Timestamp::now(),
             observed: reference,
-            references,
             reference: ReferenceTime::Current(reference),
             refresh_after: reference + crate::floors::REFRESH_INTERVAL,
             stale: false,
-            rotated: Default::default(),
+            delayed: Default::default(),
         }
     }
     /// The eligibility clock belongs to the selected observation, including expirations.
@@ -133,9 +117,6 @@ impl ValuationSnapshot {
     pub(crate) fn policy(&self) -> market_replica::SnapshotPolicy {
         self.policy
     }
-    pub(crate) fn rotates(&self) -> bool {
-        self.reader.rotates_snapshots()
-    }
     pub(crate) fn with_job_cancellation(mut self, job: &Self) -> Self {
         self.cancelled = job.cancelled.clone();
         self.reader = self.reader.with_cancellation(self.cancelled.clone());
@@ -146,12 +127,11 @@ impl ValuationSnapshot {
         strategies: &[&crate::strategy::Registration],
     ) -> Result<bool> {
         Ok(self.sync()?.state != market_gifts::SyncState::Live
-            || (self.rotates()
-                && strategies.iter().any(|entry| {
-                    let policy = entry.metadata().snapshot;
-                    policy != market_replica::SnapshotPolicy::Live
-                        && self.select(policy).is_ok_and(|selected| selected.stale)
-                })))
+            || strategies.iter().any(|entry| {
+                let policy = entry.metadata().snapshot;
+                policy != market_replica::SnapshotPolicy::Live
+                    && self.select(policy).is_ok_and(|selected| selected.stale)
+            }))
     }
     pub(crate) fn identity(&self) -> Result<market_replica::SnapshotIdentity> {
         self.reader.snapshot_identity()
@@ -160,15 +140,27 @@ impl ValuationSnapshot {
         &self,
         policy: market_replica::SnapshotPolicy,
     ) -> std::result::Result<Self, crate::ValuationError> {
-        // An event batch keeps its exact capture even if retention advances during evaluation.
-        if self.fixed_reference()
-            && self.policy == policy
-            && policy != market_replica::SnapshotPolicy::Live
-        {
-            self.check_cancelled()?;
+        self.check_cancelled()?;
+        // The selected observation stays pinned for the lifetime of a batch.
+        if policy == market_replica::SnapshotPolicy::Live || self.policy == policy {
             return Ok(self.clone());
         }
-        self.references.select(self, policy)
+        let reference = self.reference.at();
+        let read = match self.reference {
+            ReferenceTime::Event(_) => self.reader.snapshot_for_at(policy, reference),
+            ReferenceTime::Current(_) => {
+                let (cached_policy, read) = self
+                    .delayed
+                    .get_or_init(|| (policy, self.reader.snapshot_for_at(policy, reference)));
+                if *cached_policy == policy {
+                    read.clone()
+                } else {
+                    self.reader.snapshot_for_at(policy, reference)
+                }
+            }
+        }
+        .map_err(references::history_error)?;
+        references::selected(self, read, policy)
     }
 
     pub fn check_cancelled(&self) -> Result<()> {

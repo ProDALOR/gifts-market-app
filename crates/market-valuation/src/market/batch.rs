@@ -35,13 +35,16 @@ pub struct ValuationBatchReport {
     pub results: Vec<ValuationBatchItem>,
 }
 
-pub(crate) struct BatchInput {
-    pub target: Arc<ResolvedTarget>,
+pub(crate) struct BatchInput<T = ResolvedTarget> {
+    pub target: T,
     pub currency: CurrencyId,
-    pub strategies: Arc<[&'static crate::strategy::Registration]>,
-    pub period: Option<ExecutionPeriod>,
 }
-impl BatchInput {
+pub(crate) struct StrategyBatch {
+    pub resolved: Arc<ResolvedTarget>,
+    pub strategies: Vec<&'static crate::strategy::Registration>,
+    period: Option<ExecutionPeriod>,
+}
+impl BatchInput<StrategyBatch> {
     pub(crate) fn resolve(
         snapshot: &ValuationSnapshot,
         input: PreparedQuery,
@@ -55,10 +58,12 @@ impl BatchInput {
             }
         })?;
         Ok(Self {
-            target: Arc::new(target),
+            target: StrategyBatch {
+                resolved: Arc::new(target),
+                strategies: input.strategies,
+                period: input.period,
+            },
             currency: input.currency_id,
-            strategies: input.strategies.into(),
-            period: input.period,
         })
     }
 }
@@ -67,22 +72,22 @@ enum Scope {
     Collection(market_gifts::CollectionId),
     Catalog(usize),
 }
-/// Shared by finite API batches and inventory valuation. The projection keeps
-/// inventory totals from retaining thousands of full strategy reports.
+/// Evaluate the explicit strategies for a public API batch.
 pub(crate) fn evaluate_batch<T>(
     session: &mut super::context::ValuationSession<'_>,
-    inputs: Vec<Result<BatchInput, StrategyFailure>>,
-    mut project: impl FnMut(usize, &BatchInput, Vec<StrategyOutcome>) -> T,
+    inputs: Vec<Result<BatchInput<StrategyBatch>, StrategyFailure>>,
+    mut project: impl FnMut(usize, &BatchInput<StrategyBatch>, Vec<StrategyOutcome>) -> T,
     progress: impl FnMut(usize),
 ) -> Result<Vec<Result<T, StrategyFailure>>, ValuationError> {
     map_batch(
         session,
         inputs,
+        |target| &target.resolved,
         |index, input, session| {
             let outcomes = evaluate_strategies(
-                input.target.clone(),
-                &input.strategies,
-                input.period,
+                input.target.resolved.clone(),
+                &input.target.strategies,
+                input.target.period,
                 &input.currency,
                 session,
             )?;
@@ -92,12 +97,13 @@ pub(crate) fn evaluate_batch<T>(
     )
 }
 
-pub(crate) fn map_batch<T>(
+pub(crate) fn map_batch<I, T>(
     session: &mut super::context::ValuationSession<'_>,
-    inputs: Vec<Result<BatchInput, StrategyFailure>>,
+    inputs: Vec<Result<BatchInput<I>, StrategyFailure>>,
+    resolved: impl Fn(&I) -> &ResolvedTarget,
     mut evaluate: impl FnMut(
         usize,
-        &BatchInput,
+        &BatchInput<I>,
         &mut super::context::ValuationSession<'_>,
     ) -> Result<T, ValuationError>,
     mut progress: impl FnMut(usize),
@@ -111,8 +117,7 @@ pub(crate) fn map_batch<T>(
         snapshot.check_cancelled()?;
         match input {
             Ok(input) => {
-                let scope = input
-                    .target
+                let scope = resolved(&input.target)
                     .collection()
                     .cloned()
                     .map(Scope::Collection)

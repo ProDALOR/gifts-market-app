@@ -58,7 +58,7 @@ impl MarketRuntime {
         let reads = market_replica::ReadRuntime::new(market.reader, query_limit, stop.clone())?;
         let services = async {
             ensure!(!supervisor.is_stopping(), "Application is stopping");
-            if let Some(config) = market_valuation::required_snapshot_history() {
+            if let Some(config) = market_valuation::required_snapshot_history()? {
                 let history = reads.handle().reader().snapshot_history(config)?;
                 let history_stop = supervisor.token();
                 supervisor.spawn_critical(TaskKind::SnapshotHistory, async move {
@@ -331,7 +331,11 @@ mod tests {
             .reads
             .handle()
             .reader()
-            .snapshot_history(Default::default())
+            .snapshot_history(
+                market_valuation::required_snapshot_history()
+                    .unwrap()
+                    .unwrap(),
+            )
             .err()
             .expect("the delayed gift strategy starts exactly one history worker");
         assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);

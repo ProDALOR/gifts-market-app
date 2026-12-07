@@ -18,10 +18,7 @@ impl MarketDataService {
     ) -> Result<Self, Status> {
         let history = history::History::start(
             reader.clone(),
-            market_replica::SnapshotHistoryConfig {
-                rotation: None,
-                ..crate::required_snapshot_history().expect("delayed valuation configured")
-            },
+            crate::required_snapshot_history()?.expect("delayed valuation configured"),
         )
         .await;
         let reads = market_replica::ReadRuntime::new(

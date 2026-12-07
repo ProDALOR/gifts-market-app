@@ -286,9 +286,7 @@ impl Statistics {
         {
             floor.identities = HashSet::new();
         }
-        if preparation == Preparation::Traits
-            && (snapshot.policy() == crate::SnapshotPolicy::Live || !snapshot.rotates())
-        {
+        if preparation == Preparation::Traits && snapshot.policy() == crate::SnapshotPolicy::Live {
             stats.asks = Some(asks);
         }
         tracing::debug!(collection=%scope.collection,currency=%scope.currency,?preparation,rows=stats.collection.observations,models=stats.models.len(),backdrops=stats.backdrops.len(),patterns=stats.patterns.len(),elapsed_ms=started.elapsed().as_millis(),"prepared valuation floors");

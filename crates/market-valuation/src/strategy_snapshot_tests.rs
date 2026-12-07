@@ -14,7 +14,7 @@ impl Strategy for DelayedAskFloor {
     const DESCRIPTION: &'static str = AskFloor::DESCRIPTION;
     const DOCUMENTATION: &'static str = AskFloor::DOCUMENTATION;
     const DISPLAY: DisplayDefinition = AskFloor::DISPLAY;
-    const SNAPSHOT: SnapshotPolicy = SnapshotPolicy::Delayed { seconds: 1 };
+    const SNAPSHOT: SnapshotPolicy = SnapshotPolicy::Delayed { seconds: 60 };
     fn evaluate(
         &self,
         input: &Self::Input,
@@ -24,20 +24,11 @@ impl Strategy for DelayedAskFloor {
     }
 }
 
-async fn wait_capture(reader: &market_replica::ReplicaReader, generation: u64) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if reader
-                .snapshot_for(SnapshotPolicy::Delayed { seconds: 0 })
-                .is_ok_and(|read| read.reader.generation().unwrap() == generation)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .expect("capture worker made progress");
+async fn wait_capture(updates: &mut tokio::sync::watch::Receiver<()>) {
+    tokio::time::timeout(Duration::from_secs(3), updates.changed())
+        .await
+        .expect("capture worker made progress")
+        .unwrap();
 }
 fn floor(value: StrategyValuation) -> String {
     match value {
@@ -47,7 +38,7 @@ fn floor(value: StrategyValuation) -> String {
 }
 
 #[tokio::test]
-async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_selection() {
+async fn delayed_requests_follow_rotations_and_batches_keep_their_selection() {
     use super::context::ValuationSession;
     let (_dir, mut writer) = crate::gift_floor::tests::book();
     let reader = writer.reader();
@@ -63,13 +54,9 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
     let delayed = crate::strategy::Registration::for_test::<DelayedAskFloor>();
     let live = crate::strategy::registration(AskFloor::ID).unwrap();
     let stop = CancellationToken::new();
-    let worker = reader
-        .snapshot_history(market_replica::SnapshotHistoryConfig {
-            interval: Duration::from_millis(50),
-            ..Default::default()
-        })
-        .unwrap();
-    let job = tokio::spawn(worker.run(stop.clone()));
+    let config = crate::required_snapshot_history().unwrap().unwrap();
+    let worker = reader.snapshot_history(config).unwrap();
+    let mut updates = reader.snapshot_updates();
     let initial = source.snapshot().unwrap();
     let mut warming = ValuationSession::new(&initial, &books);
     let failure = warming
@@ -78,8 +65,8 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
     assert_eq!(failure.code(), ValuationErrorCode::NotEnoughData);
     let missing = warming.into_reads(&["gift".into()]).unwrap();
     assert!(missing.deadline <= tokio::time::Instant::now() + Duration::from_secs(5));
-    wait_capture(&reader, reader.generation().unwrap()).await;
-    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let job = tokio::spawn(worker.run(stop.clone()));
+    wait_capture(&mut updates).await;
     writer
         .apply(market_hub_protocol::wire::Batch {
             cursor: "cheaper".into(),
@@ -88,6 +75,8 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
             )],
         })
         .unwrap();
+    crate::test_support::history::advance(config.delay).await;
+    wait_capture(&mut updates).await;
     let current = source.snapshot().unwrap();
     let mut session = ValuationSession::new(&current, &books);
     assert_eq!(
@@ -107,7 +96,6 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
         "3"
     );
     let historical = current.select(DelayedAskFloor::SNAPSHOT).unwrap();
-    wait_capture(&reader, reader.generation().unwrap()).await;
     let newer = source.snapshot().unwrap();
     let mut next = ValuationSession::new(&newer, &books);
     assert_eq!(
@@ -116,7 +104,7 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
                 .unwrap()
         ),
         "3",
-        "new requests reuse the reference until its deadline"
+        "new requests select the same observation until the next promotion"
     );
     assert_eq!(
         books
@@ -125,7 +113,8 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
         2
     );
     let reads = next.into_reads(&["gift".into()]).unwrap();
-    crate::test_support::refresh_interval().await;
+    crate::test_support::history::advance(config.delay).await;
+    wait_capture(&mut updates).await;
     let refreshed = source.snapshot().unwrap();
     let mut next = ValuationSession::new(&refreshed, &books);
     assert_eq!(
@@ -176,7 +165,7 @@ async fn delayed_requests_share_one_minute_reference_and_batches_keep_their_sele
 }
 
 #[tokio::test]
-async fn expiry_is_sampled_at_the_shared_historical_refresh_even_without_new_publications() {
+async fn expiry_is_evaluated_at_the_capture_time_even_without_new_publications() {
     use super::context::ValuationSession;
     let (_dir, mut writer) = crate::gift_floor::tests::book();
     writer
@@ -196,18 +185,8 @@ async fn expiry_is_sampled_at_the_shared_historical_refresh_even_without_new_pub
     let runtime =
         market_replica::ReadRuntime::new(reader.clone(), 2, CancellationToken::new()).unwrap();
     let source = ValuationSource::new(runtime.handle());
-    let stop = CancellationToken::new();
-    let job = tokio::spawn(
-        reader
-            .snapshot_history(market_replica::SnapshotHistoryConfig {
-                interval: Duration::from_millis(50),
-                ..Default::default()
-            })
-            .unwrap()
-            .run(stop.clone()),
-    );
-    wait_capture(&reader, reader.generation().unwrap()).await;
-    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let config = crate::required_snapshot_history().unwrap().unwrap();
+    let history = crate::test_support::history::History::start(reader, config).await;
     let books = crate::floors::BookCache::default();
     let currency = "GRAM".into();
     let target = Arc::new(ResolvedTarget::Selection {
@@ -225,9 +204,12 @@ async fn expiry_is_sampled_at_the_shared_historical_refresh_even_without_new_pub
         ),
         "1"
     );
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let live = source.snapshot().unwrap();
+    let mut live_session = ValuationSession::new(&live, &books);
     assert_eq!(
         floor(
-            session
+            live_session
                 .evaluate(
                     crate::strategy::registration(AskFloor::ID).unwrap(),
                     target.clone(),
@@ -243,7 +225,6 @@ async fn expiry_is_sampled_at_the_shared_historical_refresh_even_without_new_pub
         .unwrap()
         .identity()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(650)).await;
     let newer = source.snapshot().unwrap();
     let mut session = ValuationSession::new(&newer, &books);
     assert_eq!(
@@ -291,8 +272,7 @@ async fn expiry_is_sampled_at_the_shared_historical_refresh_even_without_new_pub
         "3",
         "an older observation cannot replace newer cached statistics"
     );
-    stop.cancel();
-    job.await.unwrap().unwrap();
+    history.stop().await;
     runtime.shutdown().await;
 }
 

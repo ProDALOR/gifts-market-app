@@ -3,7 +3,6 @@ pub use crate::types::Key;
 use crate::types::{EntityKind, OrderMode};
 use im::OrdMap;
 use market_hub_protocol::wire as w;
-use prost::Message;
 use rust_decimal::Decimal;
 use std::{
     borrow::Cow,
@@ -59,45 +58,13 @@ pub fn decimal(value: &str) -> Result<Decimal, Status> {
 pub struct State {
     metadata: OrdMap<Key, Arc<w::Entity>>,
     books: BookIndex,
-    retention_watermark: u128,
-    ask_retention_watermark: u128,
 }
 impl State {
-    pub(crate) fn retention_watermark(&self) -> u128 {
-        self.retention_watermark
-    }
-    fn retain_change(&mut self, payload: usize, ask_payload: usize) {
-        self.retention_watermark = self
-            .retention_watermark
-            .saturating_add(crate::snapshot_history::allocation_charge(payload));
-        if ask_payload > 0 {
-            self.ask_retention_watermark = self
-                .ask_retention_watermark
-                .saturating_add(crate::snapshot_history::allocation_charge(ask_payload));
-        }
-    }
     pub(crate) fn ask_snapshot(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
             books: self.books.ask_snapshot(),
-            retention_watermark: self.ask_retention_watermark,
-            ask_retention_watermark: self.ask_retention_watermark,
         }
-    }
-    pub(crate) fn entity_weight(entity: &w::Entity) -> usize {
-        entity.encoded_len().saturating_mul(4).saturating_add(1024)
-    }
-    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
-        let metadata = crate::snapshot_history::retained_map_bytes(
-            &self.metadata,
-            &next.metadata,
-            |entity| Self::entity_weight(entity),
-            budget,
-        );
-        if metadata > budget {
-            return metadata;
-        }
-        metadata.saturating_add(self.books.retained_bytes(&next.books, budget - metadata))
     }
     pub fn apply<'a>(
         &mut self,
@@ -209,63 +176,26 @@ impl State {
         if previous.is_some_and(|old| old.as_ref() == entity.as_ref()) {
             return Ok(());
         }
-        let old_weight = previous.map_or(0, |old| Self::entity_weight(old));
-        let old_ask_weight = if previous.and_then(|old| order(old)).is_some_and(is_bid) {
-            0
-        } else {
-            old_weight
-        };
         let entity = Arc::new(entity.into_owned());
-        let weight = Self::entity_weight(&entity);
         if key.kind == EntityKind::Order {
-            self.books.upsert_order(key, &entity)?;
-            let ask_weight = if mode == Some(OrderMode::Bid) {
-                0
-            } else {
-                weight
-            };
-            self.retain_change(
-                old_weight.saturating_add(weight),
-                old_ask_weight.saturating_add(ask_weight),
-            );
-            return Ok(());
+            return self.books.upsert_order(key, &entity);
         }
         if let Some(w::entity::Entity::Feed(feed)) = &entity.entity {
             self.books.upsert_feed(&key, feed);
         }
         self.metadata.insert(key, entity);
-        let weight = old_weight.saturating_add(weight);
-        self.retain_change(weight, weight);
         Ok(())
     }
     pub fn remove(&mut self, key: &Key) -> Result<(), Status> {
-        let previous = self.entity(key);
-        let weight = previous.map_or(0, |entity| Self::entity_weight(entity));
         if key.kind == EntityKind::Order {
-            let ask_weight = if previous.and_then(|old| order(old)).is_some_and(is_bid) {
-                0
-            } else {
-                weight
-            };
-            self.books.remove(key)?;
-            if weight > 0 {
-                self.retain_change(weight, ask_weight);
-            }
-            return Ok(());
+            return self.books.remove(key);
         }
         if key.kind == EntityKind::Feed {
             self.books.remove_feed(key);
         }
         self.metadata.remove(key);
-        if weight > 0 {
-            self.retain_change(weight, weight);
-        }
         Ok(())
     }
-}
-
-fn is_bid(order: &w::Order) -> bool {
-    order.mode == w::OrderMode::Bid as i32
 }
 
 #[cfg(test)]

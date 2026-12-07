@@ -447,16 +447,15 @@ impl<'a> ValuationSession<'a> {
     }
     pub(crate) fn estimate(
         &mut self,
-        target: &Arc<super::ResolvedTarget>,
+        target: &super::ResolvedTarget,
         currency: &CurrencyId,
     ) -> Result<crate::ValuationMetric, ValuationError> {
-        use crate::{AskFloor, GiftFloor, Strategy, StrategyInput};
+        use crate::{AskFloor, GiftFloor, Strategy};
         let context = self.context(GiftFloor::SNAPSHOT, currency)?;
-        match target.as_ref() {
+        match target {
             super::ResolvedTarget::GiftAttributes(gift) => GiftFloor::estimate(gift, context),
             super::ResolvedTarget::Selection { .. } => {
-                let input = <AskFloor as Strategy>::Input::resolve(target.clone(), None)?;
-                AskFloor.evaluate(&input, context).map(|floor| floor.price)
+                AskFloor::for_target(target, context).map(|floor| floor.price)
             }
             _ => Err(ValuationError::unsupported_target(
                 "Unsupported estimate target",

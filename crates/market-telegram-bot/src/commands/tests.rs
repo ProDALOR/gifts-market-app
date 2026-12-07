@@ -519,8 +519,13 @@ async fn tabs_dual_floors_pagination_and_refresh_share_reports_and_keep_view_sta
     writer
         .install_snapshot(snapshot.finish("ready").unwrap())
         .unwrap();
-    let history_fixture =
-        snapshot_history::History::start(writer.reader(), Default::default()).await;
+    let history_fixture = snapshot_history::History::start(
+        writer.reader(),
+        market_valuation::required_snapshot_history()
+            .unwrap()
+            .unwrap(),
+    )
+    .await;
     let reads = market_replica::ReadRuntime::new(
         writer.reader(),
         4,

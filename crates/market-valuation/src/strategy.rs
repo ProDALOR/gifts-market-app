@@ -23,10 +23,8 @@ pub trait Strategy {
     const DISPLAY: crate::DisplayDefinition;
     const PURPOSE: StrategyPurpose = StrategyPurpose::Estimate;
     /// All observations used by this algorithm come from one selected view.
+    /// Delayed snapshots contain the catalog and active asks.
     const SNAPSHOT: market_replica::SnapshotPolicy = market_replica::SnapshotPolicy::Live;
-    /// Data a delayed strategy needs in its retained observations.
-    const SNAPSHOT_CONTENTS: market_replica::SnapshotContents =
-        market_replica::SnapshotContents::Full;
     fn evaluate(
         &self,
         input: &Self::Input,
@@ -75,14 +73,12 @@ type Evaluate = fn(
 ) -> Result<StrategyValuation, ValuationError>;
 pub(crate) struct Registration {
     metadata: StrategyMetadata,
-    contents: market_replica::SnapshotContents,
     evaluate: Evaluate,
 }
 macro_rules! register {
     ($strategy:ident => $output:ident) => {
         Registration {
             metadata: StrategyMetadata::of::<$strategy>(),
-            contents: <$strategy as Strategy>::SNAPSHOT_CONTENTS,
             evaluate: |target, period, context| {
                 let input = <$strategy as Strategy>::Input::resolve(target, period)?;
                 $strategy
@@ -108,34 +104,33 @@ pub fn strategy(id: &str) -> Option<&'static StrategyMetadata> {
     registration(id).map(Registration::metadata)
 }
 /// No capture worker or retained views are needed when every strategy reads live data.
-pub fn required_snapshot_history() -> Option<market_replica::SnapshotHistoryConfig> {
-    use market_replica::{SnapshotContents, SnapshotPolicy};
-    let mut config = None::<(u32, SnapshotContents)>;
-    for entry in REGISTRY {
-        let SnapshotPolicy::Delayed { seconds } = entry.metadata.snapshot else {
+pub fn required_snapshot_history()
+-> Result<Option<market_replica::SnapshotHistoryConfig>, tonic::Status> {
+    snapshot_history_for(strategies())
+}
+
+fn snapshot_history_for<'a>(
+    strategies: impl Iterator<Item = &'a StrategyMetadata>,
+) -> Result<Option<market_replica::SnapshotHistoryConfig>, tonic::Status> {
+    let mut delay = None;
+    for strategy in strategies {
+        let market_replica::SnapshotPolicy::Delayed { seconds } = strategy.snapshot else {
             continue;
         };
-        let (delay, contents) = config.get_or_insert((seconds, entry.contents));
-        *delay = (*delay).max(seconds);
-        if entry.contents == SnapshotContents::Full {
-            *contents = SnapshotContents::Full;
+        if seconds == 0
+            || delay.is_some_and(|delay| delay != seconds)
+            || strategy.input.requires_period()
+        {
+            return Err(tonic::Status::failed_precondition(format!(
+                "Strategy {} requests an incompatible delayed snapshot",
+                strategy.id
+            )));
         }
+        delay = Some(seconds);
     }
-    let (delay, contents) = config?;
-    let delay = (delay != 0).then(|| std::time::Duration::from_secs(delay.into()));
-    let rotation = delay.filter(|delay| {
-        contents == SnapshotContents::AsksAndCatalog
-            && REGISTRY.iter().all(|entry| match entry.metadata.snapshot {
-                SnapshotPolicy::Live => true,
-                SnapshotPolicy::Delayed { seconds } => u64::from(seconds) == delay.as_secs(),
-            })
-    });
-    Some(market_replica::SnapshotHistoryConfig {
-        contents,
-        protected_delay: if rotation.is_none() { delay } else { None },
-        rotation,
-        ..Default::default()
-    })
+    Ok(delay.map(|seconds| {
+        market_replica::SnapshotHistoryConfig::new(std::time::Duration::from_secs(seconds.into()))
+    }))
 }
 /// Discover compatible strategies without choosing an implicit service default.
 /// Execution strategies are included only when the caller supplies a period.
@@ -156,7 +151,6 @@ impl Registration {
     {
         Self {
             metadata: StrategyMetadata::of::<S>(),
-            contents: S::SNAPSHOT_CONTENTS,
             evaluate: |target, period, context| {
                 S::default()
                     .evaluate(&S::Input::resolve(target, period)?, context)
@@ -249,6 +243,35 @@ mod tests {
             (GiftFloor::ID, <GiftFloor as Strategy>::Input::CONTRACT),
         ] {
             assert_eq!(strategy(id).unwrap().input, contract);
+        }
+    }
+
+    #[test]
+    fn registry_only_starts_a_worker_for_one_shared_ask_delay() {
+        use market_replica::SnapshotPolicy;
+        let live = *strategy(AskFloor::ID).unwrap();
+        let delayed = *strategy(GiftFloor::ID).unwrap();
+        assert!(snapshot_history_for([&live].into_iter()).unwrap().is_none());
+        let config = snapshot_history_for([&live, &delayed, &delayed].into_iter())
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.delay, std::time::Duration::from_secs(60));
+
+        let other_delay = StrategyMetadata {
+            snapshot: SnapshotPolicy::Delayed { seconds: 30 },
+            ..live
+        };
+        let zero_delay = StrategyMetadata {
+            snapshot: SnapshotPolicy::Delayed { seconds: 0 },
+            ..live
+        };
+        let history = StrategyMetadata {
+            snapshot: delayed.snapshot,
+            ..*strategy(ExecutionMean::ID).unwrap()
+        };
+        for incompatible in [other_delay, zero_delay, history] {
+            let error = snapshot_history_for([&delayed, &incompatible].into_iter()).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         }
     }
 }

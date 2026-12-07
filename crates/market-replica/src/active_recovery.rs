@@ -1,6 +1,5 @@
 //! Serve verified catalog and books while the canonical execution archive is repaired.
 use super::*;
-use prost::Message;
 
 // The journal is authoritative. Bound the execution tail retained for partial reads.
 const HISTORY_TAIL_BYTES: u128 = 32 * 1024 * 1024;
@@ -77,13 +76,10 @@ impl ActiveRecovery {
                 };
                 state::order(entity).filter(|order| order.mode == w::OrderMode::Executed as i32)
             });
-            let remaining =
-                HISTORY_TAIL_BYTES.saturating_sub(history.pending.retention_watermark());
+            let remaining = HISTORY_TAIL_BYTES.saturating_sub(history.pending.tail_allocation());
             let mut bytes = 0;
             let within_budget = sales.clone().all(|order| {
-                bytes += snapshot_history::allocation_charge(
-                    order.encoded_len().saturating_mul(4).saturating_add(1024),
-                );
+                bytes += pending_history::tail_charge(order);
                 bytes <= remaining
             });
             if bytes == 0 {

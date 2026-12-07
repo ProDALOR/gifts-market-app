@@ -115,14 +115,14 @@ impl super::PreparedQuery {
         &self,
         snapshot: &ValuationSnapshot,
     ) -> Result<ResolvedTarget, ValuationError> {
-        snapshot.require_currency(&self.currency_id)?;
         if let Some(gift) = &self.external_gift {
+            snapshot.require_currency(&self.currency_id)?;
             Ok(ResolvedTarget::Gift {
                 gift: snapshot.telegram_gift(gift)?,
                 slug: Some(gift.slug.clone()),
             })
         } else {
-            self.target.resolve(snapshot)
+            self.target.resolve_in_currency(snapshot, &self.currency_id)
         }
     }
 }
@@ -156,6 +156,15 @@ impl ValuationTarget {
         }
         Ok(())
     }
+    pub(crate) fn resolve_in_currency(
+        &self,
+        snapshot: &ValuationSnapshot,
+        currency: &CurrencyId,
+    ) -> Result<ResolvedTarget, ValuationError> {
+        snapshot.require_currency(currency)?;
+        self.resolve(snapshot)
+    }
+
     pub(crate) fn resolve(
         &self,
         snapshot: &ValuationSnapshot,

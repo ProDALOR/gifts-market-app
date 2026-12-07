@@ -72,7 +72,7 @@ The activity budget counts order transitions and collection changes. Timestamp-o
 
 Gift Floor uses two rotating catalog and ranked-ask snapshots while active books are live, including during execution archive repair. One is serving and the other ages for 60 seconds. If a replacement is delayed, the eligible snapshot remains readable and the estimate is marked stale. Cold starts and dataset replacements establish a new observation epoch. Each capture shares immutable ask roots, so the memory footprint depends on the ask dataset and how much data changes between observations. Bounded readers and queued Feed jobs may finish on an already pinned observation after promotion.
 
-Sampled history remains available for strategies needing multiple delay lengths or complete execution history. The sampler charges estimated retained versions, skips shared subtrees, and applies byte, age and count limits to the sampled history.
+Delayed strategies share one configured delay over catalog and asks. Execution strategies read the live replica, including its execution archive. The capture worker keeps two roots and checks their timestamps directly.
 
 ## Local replay benchmark
 

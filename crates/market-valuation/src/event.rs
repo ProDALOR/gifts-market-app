@@ -1,7 +1,7 @@
 //! Finite valuation work over exact event-time captures.
 use crate::{
-    AskFloor, GiftFloor, Strategy, StrategyId, ValuationError, ValuationErrorCode,
-    ValuationIssueCode, ValuationMetric, ValuationQuery, ValuationSnapshot, ValuationTarget,
+    GiftFloor, Strategy, ValuationError, ValuationErrorCode, ValuationIssueCode, ValuationMetric,
+    ValuationSnapshot, ValuationTarget,
     floors::BookCache,
     market::{BatchInput, ValuationSession, map_batch},
 };
@@ -25,22 +25,22 @@ pub struct EventEstimate {
 }
 
 impl EventValuationQuery {
-    fn resolve(self, snapshot: &ValuationSnapshot) -> Result<BatchInput, ValuationErrorCode> {
-        let strategy = match self.target {
-            ValuationTarget::GiftAttributes(_) => GiftFloor::ID,
-            ValuationTarget::Selection { .. } => AskFloor::ID,
-            _ => return Err(ValuationErrorCode::UnsupportedTarget),
-        };
-        let query = ValuationQuery {
-            target: self.target,
-            currency_id: self.currency_id,
-            strategies: vec![StrategyId::new(strategy).expect("registered strategy ID")],
-            period: None,
-        };
-        query
-            .prepare()
-            .and_then(|prepared| BatchInput::resolve(snapshot, prepared, None))
-            .map_err(|error| error.code())
+    fn resolve(mut self, snapshot: &ValuationSnapshot) -> Result<BatchInput, ValuationErrorCode> {
+        if !matches!(
+            self.target,
+            ValuationTarget::GiftAttributes(_) | ValuationTarget::Selection { .. }
+        ) {
+            return Err(ValuationErrorCode::UnsupportedTarget);
+        }
+        self.target.normalize().map_err(|error| error.code())?;
+        let target = self
+            .target
+            .resolve_in_currency(snapshot, &self.currency_id)
+            .map_err(|error| error.code())?;
+        Ok(BatchInput {
+            target,
+            currency: self.currency_id,
+        })
     }
 }
 
@@ -119,6 +119,7 @@ pub(crate) fn evaluate(
         map_batch(
             &mut session,
             inputs,
+            |target| target,
             |index, input, session| {
                 let result = session
                     .estimate(&input.target, &input.currency)
@@ -167,9 +168,18 @@ pub(crate) mod tests {
         handle: &ValuationHandle,
         queries: Vec<EventValuationQuery>,
     ) -> Vec<Result<EventEstimate, ValuationErrorCode>> {
-        let mut results = vec![None; queries.len()];
-        let (send, receive) = std::sync::mpsc::channel();
+        let count = queries.len();
         let prepared = handle.prepare_events(queries).unwrap();
+        collect_prepared(handle, prepared, count).await
+    }
+
+    pub(crate) async fn collect_prepared(
+        handle: &ValuationHandle,
+        prepared: PreparedEventValuations,
+        count: usize,
+    ) -> Vec<Result<EventEstimate, ValuationErrorCode>> {
+        let mut results = vec![None; count];
+        let (send, receive) = std::sync::mpsc::channel();
         handle
             .evaluate_events(prepared, move |index, value| {
                 send.send((index, value)).unwrap()
@@ -186,7 +196,7 @@ pub(crate) mod tests {
     async fn queued_event_keeps_its_observation_after_rotation() {
         let (_dir, writer) = book();
         let reader = writer.reader();
-        let config = crate::required_snapshot_history().unwrap();
+        let config = crate::required_snapshot_history().unwrap().unwrap();
         let history = crate::test_support::history::History::start(reader.clone(), config).await;
         let stop = CancellationToken::new();
         let reads =
@@ -214,7 +224,7 @@ pub(crate) mod tests {
             }])
             .unwrap();
 
-        history.capture_after(config.rotation.unwrap()).await;
+        history.capture_after(config.delay).await;
         assert!(reader.snapshot_for_at(GiftFloor::SNAPSHOT, at).is_err());
         let (send, receive) = std::sync::mpsc::channel();
         handle
@@ -250,10 +260,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let identity = reader.snapshot_identity().unwrap();
-        let early = Instant::now();
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
-        crate::test_support::refresh_interval().await;
-        assert_eq!(reader.snapshot_identity().unwrap(), identity);
         let query = |at| EventValuationQuery {
             target: ValuationTarget::Selection {
                 collection_id: "gift".into(),
@@ -263,9 +269,14 @@ pub(crate) mod tests {
             identity,
             at,
         };
-        let results = collect(&handle, vec![query(Instant::now()), query(early)]).await;
-        let after = results[0].as_ref().unwrap();
-        let before = results[1].as_ref().unwrap();
+        let early = handle.prepare_events(vec![query(Instant::now())]).unwrap();
+        tokio::time::sleep(Duration::from_millis(1_600)).await;
+        crate::test_support::refresh_interval().await;
+        assert_eq!(reader.snapshot_identity().unwrap(), identity);
+        let current = collect(&handle, vec![query(Instant::now())]).await;
+        let historical = collect_prepared(&handle, early, 1).await;
+        let after = current[0].as_ref().unwrap();
+        let before = historical[0].as_ref().unwrap();
         assert_eq!(after.estimate.as_str(), "3");
         assert_eq!(before.estimate.as_str(), "1");
         assert!(before.observed_at.as_millisecond() < expires);

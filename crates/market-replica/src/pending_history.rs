@@ -14,6 +14,11 @@ use std::{
 };
 use tonic::Status;
 
+// Include the execution payload and the copied index paths in the repair budget.
+pub(crate) fn tail_charge(order: &w::Order) -> u128 {
+    order.encoded_len().saturating_mul(4).saturating_add(1024) as u128 + 32 * 1024
+}
+
 type Rank = (u8, String, String, Vec<u8>, Position);
 type Ranked = ([u8; 58], Position);
 #[derive(Clone, PartialEq)]
@@ -26,7 +31,7 @@ pub(super) struct Pending {
     orders: im::OrdMap<Position, Execution>,
     identities: im::OrdMap<(String, String), Position>,
     ranks: im::OrdMap<Rank, ()>,
-    retention_watermark: u128,
+    tail_allocation: u128,
 }
 impl Snapshot {
     pub(crate) fn stage<'a>(
@@ -115,11 +120,10 @@ impl Snapshot {
                 );
             }
             next.pending.identities.insert(identity, position.clone());
-            next.pending.retention_watermark = next.pending.retention_watermark.saturating_add(
-                crate::snapshot_history::allocation_charge(
-                    order.encoded_len().saturating_mul(4).saturating_add(1024),
-                ),
-            );
+            next.pending.tail_allocation = next
+                .pending
+                .tail_allocation
+                .saturating_add(tail_charge(order));
             next.pending.orders.insert(
                 position,
                 Execution {
@@ -135,15 +139,9 @@ impl Snapshot {
         let mut pending = self.pending.clone();
         for (position, entry) in &self.pending.orders {
             if entry.sequence <= sequence {
-                pending.retention_watermark = pending.retention_watermark.saturating_add(
-                    crate::snapshot_history::allocation_charge(
-                        entry
-                            .order
-                            .encoded_len()
-                            .saturating_mul(4)
-                            .saturating_add(1024),
-                    ),
-                );
+                pending.tail_allocation = pending
+                    .tail_allocation
+                    .saturating_add(tail_charge(&entry.order));
                 pending.orders.remove(position);
                 pending
                     .identities
@@ -168,22 +166,8 @@ impl Snapshot {
     }
 }
 impl Pending {
-    pub(crate) fn retained_bytes(&self, next: &Self, budget: usize) -> usize {
-        crate::snapshot_history::retained_map_bytes(
-            &self.orders,
-            &next.orders,
-            |execution| {
-                execution
-                    .order
-                    .encoded_len()
-                    .saturating_mul(4)
-                    .saturating_add(1024)
-            },
-            budget,
-        )
-    }
-    pub(crate) fn retention_watermark(&self) -> u128 {
-        self.retention_watermark
+    pub(crate) fn tail_allocation(&self) -> u128 {
+        self.tail_allocation
     }
     pub fn order(&self, position: &Position) -> Option<&Arc<w::Order>> {
         self.orders.get(position).map(|entry| &entry.order)

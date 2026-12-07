@@ -73,9 +73,6 @@ impl crate::ValuationHandle {
                         error: None,
                     })
                     .collect();
-                let strategies: Arc<[_]> =
-                    Arc::from([crate::strategy::registration(GiftFloor::ID)
-                        .expect("gift floor registered")]);
                 let mut inputs = Vec::with_capacity(gifts.len());
                 for (item, resolution) in items.iter_mut().zip(resolved) {
                     snapshot.check_cancelled()?;
@@ -89,12 +86,8 @@ impl crate::ValuationHandle {
                                 };
                                 item.resolved = Some(gift);
                                 crate::market::BatchInput {
-                                    target: Arc::new(crate::ResolvedTarget::GiftAttributes(
-                                        attributes,
-                                    )),
+                                    target: crate::ResolvedTarget::GiftAttributes(attributes),
                                     currency: currency.clone(),
-                                    strategies: strategies.clone(),
-                                    period: None,
                                 }
                             })
                             .map_err(|message| crate::StrategyFailure {
@@ -117,6 +110,7 @@ impl crate::ValuationHandle {
                 let estimates = crate::market::map_batch(
                     &mut session,
                     inputs,
+                    |target| target,
                     |_, input, session| {
                         Ok(session
                             .estimate(&input.target, &input.currency)
@@ -327,12 +321,8 @@ mod tests {
             GiftFloor::SNAPSHOT,
             crate::SnapshotPolicy::Delayed { seconds: 60 }
         );
-        let history = crate::required_snapshot_history().unwrap();
-        assert_eq!(history.rotation, Some(std::time::Duration::from_secs(60)));
-        assert_eq!(
-            history.contents,
-            market_replica::SnapshotContents::AsksAndCatalog
-        );
+        let history = crate::required_snapshot_history().unwrap().unwrap();
+        assert_eq!(history.delay, std::time::Duration::from_secs(60));
         for id in ["ask_floor", "catalog_floor", "best_bid"] {
             assert_eq!(
                 crate::strategy(id).unwrap().snapshot,
@@ -432,7 +422,6 @@ mod tests {
             .unwrap();
         let identity = writer.reader().snapshot_identity().unwrap();
         let at = tokio::time::Instant::now();
-        crate::test_support::refresh_interval().await;
         // Cold historical work must not seed the current reference or its floor cache.
         let floor = serde_json::from_value::<crate::ValuationQuery>(serde_json::json!({
             "target": {"kind":"selection","collection_id":"gift","criteria":{"models":["m"]}},
@@ -446,23 +435,27 @@ mod tests {
             at,
         };
         let gift_floor = request(&["gift_floor"]);
-        let latest = tokio::time::Instant::now();
-        let slightly_later = at + std::time::Duration::from_millis(1);
         let mut invalid = event(gift_floor.clone(), at);
         invalid.currency_id = "missing".into();
-        let mut values = crate::event::tests::collect(
-            &handle,
-            vec![
-                event(gift_floor.clone(), latest),
+        let historical = handle
+            .prepare_events(vec![
                 event(gift_floor.clone(), at),
                 invalid,
-                event(floor.clone(), slightly_later),
-                event(gift_floor.clone(), slightly_later),
-            ],
+                event(floor.clone(), at),
+                event(gift_floor.clone(), at),
+            ])
+            .unwrap();
+        crate::test_support::refresh_interval().await;
+        let mut current = crate::event::tests::collect(
+            &handle,
+            vec![event(gift_floor.clone(), tokio::time::Instant::now())],
         )
         .await
         .into_iter();
-        let new = values.next().unwrap().unwrap();
+        let new = current.next().unwrap().unwrap();
+        let mut values = crate::event::tests::collect_prepared(&handle, historical, 4)
+            .await
+            .into_iter();
         let original = values.next().unwrap().unwrap();
         assert_eq!(
             values.next().unwrap(),
@@ -511,7 +504,7 @@ mod tests {
         // Reserve real history, but no minute-old frame exists at startup.
         let history = writer
             .reader()
-            .snapshot_history(crate::required_snapshot_history().unwrap())
+            .snapshot_history(crate::required_snapshot_history().unwrap().unwrap())
             .unwrap();
         let reads = market_replica::ReadRuntime::new(
             writer.reader(),

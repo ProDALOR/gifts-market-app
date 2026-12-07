@@ -58,6 +58,7 @@ fn production_dependencies_follow_the_service_boundaries() {
             &[
                 "market-actors",
                 "market-api",
+                "market-feed",
                 "market-hub-client",
                 "market-miniapp",
                 "market-media",
@@ -74,12 +75,23 @@ fn production_dependencies_follow_the_service_boundaries() {
             "market-api",
             &[
                 "market-actors",
+                "market-feed",
                 "market-gifts",
                 "market-links",
                 "market-miniapp",
                 "market-media",
                 "market-valuation",
                 "market-portfolio",
+            ],
+        ),
+        (
+            "market-feed",
+            &[
+                "market-gifts",
+                "market-gifts-hub",
+                "market-hub-protocol",
+                "market-replica",
+                "market-valuation",
             ],
         ),
         (

@@ -203,20 +203,25 @@ impl BookCache {
                 read.refresh_after = snapshot.refresh_after;
                 return Ok(read);
             }
-            let due = Instant::now() >= entry.refresh_after;
-            let same_observation = snapshot.policy() == crate::SnapshotPolicy::Live
-                || (entry.identity == identity && entry.refresh_after == snapshot.refresh_after);
-            if (!due && same_observation) || entry.prepared().data_current(snapshot)? {
-                if due {
+            let now = Instant::now();
+            let live = snapshot.policy() == crate::SnapshotPolicy::Live;
+            let refresh_after = if live {
+                now + REFRESH_INTERVAL
+            } else {
+                snapshot.refresh_after
+            };
+            let reusable = if live {
+                now < entry.refresh_after
+            } else {
+                entry.observed_at == snapshot.observed()
+            };
+            if reusable || entry.prepared().data_current(snapshot)? {
+                if !reusable || (!live && entry.refresh_after != refresh_after) {
                     snapshot.check_cancelled()?;
-                    read.refresh_after = if snapshot.policy() == crate::SnapshotPolicy::Live {
-                        Instant::now() + REFRESH_INTERVAL
-                    } else {
-                        snapshot.refresh_after
-                    };
+                    read.refresh_after = refresh_after;
                     let mut index = self.lock()?;
                     let entry = index.books.get_mut(&key).expect("validated book");
-                    entry.refresh_after = read.refresh_after;
+                    entry.refresh_after = refresh_after;
                     entry.identity = identity;
                     entry.observed_at = snapshot.observed();
                 }

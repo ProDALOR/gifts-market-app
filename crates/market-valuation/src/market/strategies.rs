@@ -31,7 +31,14 @@ impl Strategy for AskFloor {
         input: &Self::Input,
         context: &ValuationContext<'_>,
     ) -> Result<Self::Output, ValuationError> {
-        let target = input.target();
+        Self::for_target(input.target(), context)
+    }
+}
+impl AskFloor {
+    pub(super) fn for_target(
+        target: &ResolvedTarget,
+        context: &ValuationContext<'_>,
+    ) -> Result<FloorValuation, ValuationError> {
         if target.simple_floor() {
             let collection = target.collection().expect("single selection");
             let selection = match (target.model(), target.backdrop()) {

@@ -111,10 +111,12 @@ impl ValuationHandle {
                         inputs,
                         |_, input, results| {
                             Arc::new(ValuationReport {
-                                target: input.target.as_ref().clone(),
+                                target: input.target.resolved.as_ref().clone(),
                                 currency_id: input.currency.clone(),
                                 evaluated_at,
-                                stale: snapshot.report_stale(&input.strategies).unwrap_or(true),
+                                stale: snapshot
+                                    .report_stale(&input.target.strategies)
+                                    .unwrap_or(true),
                                 results,
                             })
                         },

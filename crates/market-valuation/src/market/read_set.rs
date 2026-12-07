@@ -263,14 +263,12 @@ impl ReadSet {
             return Ok(None);
         }
         if Instant::now() < self.deadline {
-            if snapshot.rotates()
-                && self.frames.iter().any(|(policy, identity, at, _)| {
-                    snapshot.select(*policy).is_ok_and(|selected| {
-                        selected.observed() != *at
-                            || selected.identity().is_ok_and(|now| now != *identity)
-                    })
+            if self.frames.iter().any(|(policy, identity, at, _)| {
+                snapshot.select(*policy).is_ok_and(|selected| {
+                    selected.observed() != *at
+                        || selected.identity().is_ok_and(|now| now != *identity)
                 })
-            {
+            }) {
                 return Ok(None);
             }
             return Ok(Some(self.deadline));

@@ -65,12 +65,8 @@ async fn benchmark_delayed_gift_floor_under_mixed_churn() {
 
     let reader = writer.reader();
     let seed_generation = reader.snapshot_identity().unwrap().generation();
-    let config = crate::required_snapshot_history().unwrap();
-    let rotation = config.rotation.expect("rotating history");
-    assert_eq!(
-        config.contents,
-        market_replica::SnapshotContents::AsksAndCatalog
-    );
+    let config = crate::required_snapshot_history().unwrap().unwrap();
+    let rotation = config.delay;
     let history = test_support::history::History::start(reader.clone(), config).await;
     let runtime =
         market_replica::ReadRuntime::new(reader.clone(), 2, CancellationToken::new()).unwrap();
