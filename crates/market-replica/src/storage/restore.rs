@@ -126,7 +126,7 @@ impl Snapshot {
         let mut worker_blocks = Vec::new();
         if workers == 1 {
             build.scan(|key, entity, payload| {
-                hash_row(&mut manifest, &entity, payload.value());
+                hash_row(&mut manifest, &entity, payload.value())?;
                 state.insert_restored(key, entity)
             })?;
         } else {
@@ -162,15 +162,18 @@ impl Snapshot {
     }
 }
 
-fn hash_row(manifest: &mut Option<ManifestBuilder>, entity: &w::Entity, payload: &[u8]) {
+fn hash_row(
+    manifest: &mut Option<ManifestBuilder>,
+    entity: &w::Entity,
+    payload: &[u8],
+) -> Result<(), Status> {
     if let Some(builder) = manifest {
-        match BlockId::of_entity(entity) {
-            Ok(block) => builder.push(block, payload),
-            // Restore keeps supporting legacy executed rows in CURRENT. Leave
-            // unusual payloads to the ordinary manifest validation path.
-            Err(_) => *manifest = None,
-        }
+        builder.push(
+            BlockId::of_entity(entity).map_err(Status::data_loss)?,
+            payload,
+        );
     }
+    Ok(())
 }
 
 struct RestoreScan<'a, F> {
@@ -258,14 +261,11 @@ impl<F: Fn() -> Result<(), Status>> RestoreScan<'_, F> {
             let mut wait = Duration::ZERO;
             let result = self
                 .scan(|key, entity, payload| {
-                    if key.kind == EntityKind::Order
-                        && state::order(&entity)
-                            .is_some_and(|order| order.mode != w::OrderMode::Executed as i32)
-                    {
+                    if key.kind == EntityKind::Order {
                         let order = state.books_for_restore().reserve_restored(key, entity)?;
                         queues[order.worker(&hash, workers)].push((order, payload), &mut wait)
                     } else {
-                        hash_row(manifest, &entity, payload.value());
+                        hash_row(manifest, &entity, payload.value())?;
                         state.insert_restored(key, entity)
                     }
                 })

@@ -70,17 +70,39 @@ impl ReplicationWorker {
         })
         .catch_unwind()
         .await;
+        let stopping = Instant::now();
+        tracing::info!("draining replica storage jobs");
         jobs.drain().await;
+        tracing::info!(
+            elapsed_ms = stopping.elapsed().as_millis(),
+            "replica storage jobs drained"
+        );
         jobs.reopen();
         let flushed = self
             .mutate(&jobs, |writer| {
+                let started = Instant::now();
                 let flushed = writer.finish_persistence();
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    success = flushed.is_ok(),
+                    "replica persistence worker stopped"
+                );
+                let started = Instant::now();
                 writer.abort_active_recovery()?;
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "replica recovery cleanup finished"
+                );
                 writer.mark(SyncState::Stale);
                 flushed
             })
             .await;
         jobs.shutdown().await;
+        tracing::info!(
+            elapsed_ms = stopping.elapsed().as_millis(),
+            success = flushed.is_ok(),
+            "replica storage worker stopped"
+        );
         match result {
             Ok(result) => result.and(flushed),
             Err(panic) => std::panic::resume_unwind(panic),

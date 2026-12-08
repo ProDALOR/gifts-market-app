@@ -8,7 +8,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    stop_grace_period: 15s
+    stop_grace_period: 90s
     tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev"]
     volumes:
       - market-app-data:/data

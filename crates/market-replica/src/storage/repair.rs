@@ -152,7 +152,7 @@ impl Snapshot {
             }
             blocks.push(block);
         }
-        day_hashes::save(&self._store.0, computed);
+        day_hashes::save(&self._store, computed);
         Ok(blocks)
     }
 }
@@ -189,7 +189,7 @@ pub(crate) struct SnapshotRepair {
 
 impl Store {
     pub(crate) fn recover_repair(&self) -> Result<(), Status> {
-        rollback_repair(&self.0)
+        rollback_repair(&self.0, self.1).map(|_| ())
     }
 
     pub(crate) fn repair_snapshot(
@@ -238,7 +238,7 @@ impl Store {
         let result = (|| {
             self.repair_executions(&repair.previous, staged, replace, check)?;
             check()?;
-            let tx = self.0.begin_write().map_err(failure)?;
+            let tx = self.begin_write()?;
             checkpoint(&tx, cursor)?;
             day_hashes::install_verified(&tx, verified_days)?;
             tx.open_table(META)
@@ -257,13 +257,13 @@ impl Store {
         if result.is_err() {
             // A failed final commit may already have taken effect. The marker
             // atomically records whether an incomplete repair needs rollback.
-            rollback_repair(&self.0)?;
+            rollback_repair(&self.0, self.1)?;
         }
         result
     }
 
     fn begin_repair(&self) -> Result<u64, Status> {
-        let tx = self.0.begin_write().map_err(failure)?;
+        let tx = self.begin_write()?;
         let savepoint = tx.persistent_savepoint().map_err(failure)?;
         {
             let mut meta = tx.open_table(META).map_err(failure)?;
@@ -455,7 +455,7 @@ impl Store {
             }
             check()?;
             let len = batch.len();
-            let tx = self.0.begin_write().map_err(failure)?;
+            let tx = self.begin_write()?;
             apply(&tx, batch.drain(..))?;
             tx.commit().map_err(failure)?;
             written += len;
@@ -508,14 +508,14 @@ fn differing_executions<'a>(
     })
 }
 
-struct ExecutionTables<'tx> {
+pub(super) struct ExecutionTables<'tx> {
     executions: redb::Table<'tx, TimeKey<'static>, &'static [u8]>,
     identities: redb::Table<'tx, (&'static str, &'static str), i64>,
     index: redb::Table<'tx, IndexKey<'static>, ()>,
     ranked: redb::Table<'tx, RankedExecution<'static>, ()>,
 }
 impl<'tx> ExecutionTables<'tx> {
-    fn open(tx: &'tx WriteTransaction) -> Result<Self, Status> {
+    pub(super) fn open(tx: &'tx WriteTransaction) -> Result<Self, Status> {
         Ok(Self {
             executions: tx.open_table(EXECUTIONS).map_err(failure)?,
             identities: tx.open_table(IDENTITIES).map_err(failure)?,
@@ -523,7 +523,11 @@ impl<'tx> ExecutionTables<'tx> {
             ranked: tx.open_table(SORTED).map_err(failure)?,
         })
     }
-    fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
+    pub(super) fn contains(&self, order: &w::Order, venue: &str, id: &str) -> Result<bool, Status> {
+        contains_execution(&self.identities, &self.executions, order, venue, id)
+    }
+
+    pub(super) fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
         if self
             .identities
             .get((key.1, key.2))
@@ -553,14 +557,14 @@ impl<'tx> ExecutionTables<'tx> {
             .book
             .as_ref()
             .ok_or_else(|| Status::data_loss("execution book missing"))?;
-        for sort in HISTORY_SORTS {
-            let value = crate::ranking::ordered_decimal(sort.rank(&order, true)?);
+        for sort in DURABLE_HISTORY_RANKS {
+            let value = ExecutionRank::new(sort, sort.rank(&order, true)?);
             self.ranked
                 .remove((
                     sort.criterion(),
                     book.item_type_id.as_str(),
                     book.currency_id.as_str(),
-                    value.as_slice(),
+                    value.as_bytes(),
                     key,
                 ))
                 .map_err(failure)?;
@@ -578,11 +582,11 @@ impl<'tx> ExecutionTables<'tx> {
 
 /// Repair batches commit privately. Restore the old database before startup
 /// exposes a partially repaired file or reads its checkpoint.
-pub(super) fn rollback_repair(database: &Database) -> Result<(), Status> {
+pub(super) fn rollback_repair(database: &Database, commits: CommitMode) -> Result<bool, Status> {
     let read = database.begin_read().map_err(failure)?;
     let meta = read.open_table(META).map_err(failure)?;
     let Some(record) = meta.get(REPAIR_MARKER).map_err(failure)? else {
-        return Ok(());
+        return Ok(false);
     };
     let id = u64::from_be_bytes(
         record
@@ -593,7 +597,7 @@ pub(super) fn rollback_repair(database: &Database) -> Result<(), Status> {
     drop(record);
     drop(meta);
     drop(read);
-    let mut tx = database.begin_write().map_err(failure)?;
+    let mut tx = commits.begin(database)?;
     let savepoint = tx.get_persistent_savepoint(id).map_err(failure)?;
     tx.restore_savepoint(&savepoint).map_err(failure)?;
     if !tx.delete_persistent_savepoint(id).map_err(failure)? {
@@ -603,7 +607,7 @@ pub(super) fn rollback_repair(database: &Database) -> Result<(), Status> {
     }
     tx.commit().map_err(failure)?;
     tracing::info!("rolled back incomplete replica history repair");
-    Ok(())
+    Ok(true)
 }
 
 fn invalid_day() -> Status {

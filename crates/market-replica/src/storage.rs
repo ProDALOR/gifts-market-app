@@ -1,5 +1,6 @@
 use crate::{
     query::Filter,
+    ranking::ExecutionRank,
     state::{self, State},
     types::{IndexKind, IndexTerm, Key, Leaf, OrderMode, Sort},
 };
@@ -9,16 +10,21 @@ use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableDefinition, TableError, TableHandle, WriteTransaction,
 };
+use std::ops::Bound::{self, Excluded, Included};
 use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tonic::Status;
 
 mod day_hashes;
+#[cfg(test)]
+mod recovery_benchmark;
 mod repair;
 mod restore;
+mod schema;
 pub(crate) use repair::SnapshotRepair;
 #[cfg(test)]
 use restore::{RESTORE_SAMPLE_STRIDE, RestoreTimings};
+use schema::Schema;
 
 pub use crate::types::Position;
 type Identity<'a> = (i32, &'a str, &'a str);
@@ -33,10 +39,28 @@ const INDEX: TableDefinition<IndexKey<'static>, ()> = TableDefinition::new("inde
 pub(crate) type RankedHistoryPage = (Vec<w::Entity>, Option<(String, Position)>);
 type RankedExecution<'a> = (u8, &'a str, &'a str, &'a [u8], TimeKey<'a>);
 const SORTED: TableDefinition<RankedExecution<'static>, ()> =
-    TableDefinition::new("execution_ranks_v1");
-const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("bootstrap_journal");
+    TableDefinition::new(schema::RANKS_READY);
 #[derive(Clone)]
-pub struct Store(Arc<Database>, #[cfg(test)] Arc<std::sync::atomic::AtomicU8>);
+pub struct Store(
+    Arc<Database>,
+    CommitMode,
+    #[cfg(test)] Arc<std::sync::atomic::AtomicU8>,
+);
+
+#[derive(Clone, Copy, Debug, Default)]
+enum CommitMode {
+    #[cfg(test)]
+    Normal,
+    #[default]
+    QuickRepair,
+}
+impl CommitMode {
+    fn begin(self, database: &Database) -> Result<WriteTransaction, Status> {
+        let mut transaction = database.begin_write().map_err(failure)?;
+        transaction.set_quick_repair(matches!(self, Self::QuickRepair));
+        Ok(transaction)
+    }
+}
 #[derive(Clone)]
 pub struct Snapshot {
     pub read: Arc<ReadTransaction>,
@@ -94,68 +118,6 @@ fn value(
         .map(|v| v.value().to_vec())
         .unwrap_or_default())
 }
-// Validate one committed schema before exposing a Store. Only a truly empty
-// database can be initialized; saved checkpoints must not adopt missing data.
-fn initialized(database: &Database, source: &str) -> Result<bool, Status> {
-    let read = database.begin_read().map_err(failure)?;
-    let meta = match read.open_table(META) {
-        Ok(meta) => meta,
-        Err(TableError::TableDoesNotExist(_)) => {
-            if read.list_tables().map_err(failure)?.next().is_some() {
-                return Err(Status::data_loss(
-                    "replica database is missing its service identity",
-                ));
-            }
-            return Ok(false);
-        }
-        Err(error) => return Err(failure(error)),
-    };
-    let stored = meta.get("source").map_err(failure)?;
-    let stored = stored
-        .as_ref()
-        .map(|value| value.value())
-        .unwrap_or_default();
-    if stored.is_empty() {
-        return Err(Status::data_loss(
-            "replica database is missing its service identity",
-        ));
-    }
-    if stored != source.as_bytes() {
-        return Err(Status::failed_precondition(
-            "data directory belongs to another hub or service identity",
-        ));
-    }
-    macro_rules! exists {
-        ($table:expr) => {
-            match read.open_table($table) {
-                Ok(_) => true,
-                Err(TableError::TableDoesNotExist(_)) => false,
-                Err(error) => return Err(failure(error)),
-            }
-        };
-    }
-    for (present, name) in [
-        (exists!(CURRENT), CURRENT.name()),
-        (exists!(EXECUTIONS), EXECUTIONS.name()),
-        (exists!(IDENTITIES), IDENTITIES.name()),
-        (exists!(INDEX), INDEX.name()),
-    ] {
-        if !present {
-            return Err(Status::data_loss(format!(
-                "replica database is missing required table {name}"
-            )));
-        }
-    }
-    // Missing staging journals can be created; ranked history can be rebuilt.
-    // Validate every existing table's type even when the rebuild marker is absent.
-    let _legacy_journal = exists!(JOURNAL);
-    let ranked = exists!(SORTED);
-    let ready = meta
-        .get("execution_ranks_v1")
-        .map_err(failure)?
-        .is_some_and(|v| !v.value().is_empty());
-    Ok(ranked && ready)
-}
 #[derive(Clone, Copy)]
 enum IndexWrites {
     Sorted,
@@ -172,6 +134,14 @@ impl Store {
         source: &str,
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<Self, Status> {
+        Self::open_with_commits(path, source, CommitMode::default(), check)
+    }
+    fn open_with_commits(
+        path: &Path,
+        source: &str,
+        commits: CommitMode,
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<Self, Status> {
         check()?;
         if source.is_empty() {
             return Err(Status::invalid_argument("empty replica service identity"));
@@ -182,7 +152,11 @@ impl Store {
         )
         .map_err(failure)?;
         let started = Instant::now();
-        tracing::info!("opening replica database");
+        tracing::info!(
+            database_bytes = path.metadata().map_or(0, |metadata| metadata.len()),
+            quick_repair = matches!(commits, CommitMode::QuickRepair),
+            "opening replica database"
+        );
         let database = Database::builder()
             .set_repair_callback(move |repair| {
                 tracing::info!(
@@ -198,97 +172,31 @@ impl Store {
             "replica database opened"
         );
         check()?;
-        if initialized(&database, source)? {
-            repair::rollback_repair(&database)?;
-            tracing::info!(
-                elapsed_ms = started.elapsed().as_millis(),
-                "replica storage validated"
-            );
-            return Ok(Self(
-                Arc::new(database),
-                #[cfg(test)]
-                Arc::default(),
-            ));
+        let schema = schema::inspect(&database, source)?;
+        let schema = if schema != Schema::Empty && repair::rollback_repair(&database, commits)? {
+            schema::inspect(&database, source)?
+        } else {
+            schema
+        };
+        if schema != Schema::Current {
+            schema::upgrade(&database, source, schema, commits, check)?;
         }
-        check()?;
-        let tx = database.begin_write().map_err(failure)?;
-        // No database handle is shared until open returns, so the read-only
-        // identity/schema inspection cannot race another application writer.
-        tx.open_table(META)
-            .map_err(failure)?
-            .insert("source", source.as_bytes())
-            .map_err(failure)?;
-        tx.open_table(CURRENT).map_err(failure)?;
-        tx.open_table(EXECUTIONS).map_err(failure)?;
-        tx.open_table(IDENTITIES).map_err(failure)?;
-        tx.open_table(INDEX).map_err(failure)?;
-        {
-            let mut meta = tx.open_table(META).map_err(failure)?;
-            let ranks_present = tx
-                .list_tables()
-                .map_err(failure)?
-                .any(|table| table.name() == SORTED.name());
-            if !ranks_present || value(&meta, "execution_ranks_v1")?.is_empty() {
-                // Replace the entire derived index in this transaction. A failed
-                // rebuild restores the old table and marker together on rollback.
-                tx.delete_table(SORTED).map_err(failure)?;
-                let mut ranked = tx.open_table(SORTED).map_err(failure)?;
-                let executions = tx.open_table(EXECUTIONS).map_err(failure)?;
-                let rows = executions.len().map_err(failure)?;
-                let indexing = Instant::now();
-                let mut progress = Instant::now();
-                tracing::info!(rows, "building missing execution ranks");
-                for (index, row) in executions.iter().map_err(failure)?.enumerate() {
-                    check()?;
-                    let (stored, raw) = row.map_err(failure)?;
-                    let order = w::Order::decode(raw.value()).map_err(failure)?;
-                    let identity = order
-                        .book
-                        .as_ref()
-                        .zip(order.executed_at_ms)
-                        .map(|(book, time)| (time, book.venue_id.as_str(), order.id.as_str()));
-                    if order.mode != w::OrderMode::Executed as i32
-                        || identity != Some(stored.value())
-                    {
-                        return Err(Status::data_loss(
-                            "stored execution identity does not match payload",
-                        ));
-                    }
-                    insert_ranks(&mut ranked, &order)?;
-                    let indexed = index + 1;
-                    if indexed.is_multiple_of(10_000)
-                        && progress.elapsed() >= Duration::from_secs(5)
-                    {
-                        tracing::info!(
-                            indexed,
-                            rows,
-                            elapsed_ms = indexing.elapsed().as_millis(),
-                            "execution rank rebuild progress"
-                        );
-                        progress = Instant::now();
-                    }
-                }
-                tracing::info!(
-                    rows,
-                    elapsed_ms = indexing.elapsed().as_millis(),
-                    "execution ranks prepared"
-                );
-                meta.insert("execution_ranks_v1", b"1".as_slice())
-                    .map_err(failure)?;
-            }
-        }
-        check()?;
-        tx.commit().map_err(failure)?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
-            "replica storage initialized"
+            "replica storage validated"
         );
         Ok(Self(
             Arc::new(database),
+            commits,
             #[cfg(test)]
             Arc::default(),
         ))
     }
+
+    fn begin_write(&self) -> Result<WriteTransaction, Status> {
+        self.1.begin(&self.0)
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot, Status> {
         Ok(Snapshot {
             read: Arc::new(self.0.begin_read().map_err(failure)?),
@@ -298,10 +206,14 @@ impl Store {
     }
     #[cfg(test)]
     pub fn fail_commit_once(&self, committed: bool) {
-        self.1.store(
+        self.2.store(
             if committed { 2 } else { 1 },
             std::sync::atomic::Ordering::SeqCst,
         );
+    }
+    #[cfg(test)]
+    pub(crate) fn use_full_repair_for_test(&mut self) {
+        self.1 = CommitMode::Normal;
     }
     pub fn cursor(&self) -> Result<String, Status> {
         Ok(self.snapshot()?.checkpoint()?.cursor)
@@ -344,7 +256,11 @@ impl Store {
         indexes: IndexWrites,
     ) -> Result<Applied, ApplyError> {
         let waiting = Instant::now();
-        let mut tx = self.0.begin_write().map_err(failure)?;
+        let mut tx = if cursor.is_some() {
+            self.begin_write()?
+        } else {
+            self.0.begin_write().map_err(failure)?
+        };
         let wait = waiting.elapsed();
         let writing = Instant::now();
         tx.set_durability(if cursor.is_some() {
@@ -405,20 +321,7 @@ impl Store {
                                 .ok_or_else(|| Status::data_loss("missing execution time"))?;
                             applied.data_changed |=
                                 current.remove(key.stored()).map_err(failure)?.is_some();
-                            if let Some(old) = identities.get((venue, id)).map_err(failure)? {
-                                let payload = executions
-                                    .get((old.value(), venue, id))
-                                    .map_err(failure)?
-                                    .ok_or_else(|| failure("missing execution identity"))?;
-                                let mut stored =
-                                    w::Order::decode(payload.value()).map_err(failure)?;
-                                stored.observed_at_ms = order.observed_at_ms;
-                                if stored != *order {
-                                    return Err(Status::data_loss(
-                                        "executed identity changed contents",
-                                    )
-                                    .into());
-                                }
+                            if contains_execution(&identities, &executions, order, venue, id)? {
                                 applied.timings.history_payload += payload_started.elapsed();
                                 continue;
                             }
@@ -487,7 +390,7 @@ impl Store {
             applied.updated_at = Some(checkpoint(&tx, cursor)?);
         }
         #[cfg(test)]
-        let fault = self.1.swap(0, std::sync::atomic::Ordering::SeqCst);
+        let fault = self.2.swap(0, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         if fault == 1 {
             return Err(ApplyError {
@@ -517,12 +420,10 @@ impl Store {
     }
     pub(crate) fn finish(&self, cursor: &str) -> Result<WriteTimings, Status> {
         let waiting = Instant::now();
-        let mut tx = self.0.begin_write().map_err(failure)?;
+        let tx = self.begin_write()?;
         let wait = waiting.elapsed();
-        tx.set_durability(Durability::Immediate).map_err(failure)?;
         let started = Instant::now();
         checkpoint(&tx, cursor)?;
-        tx.delete_table(JOURNAL).map_err(failure)?;
         let write = started.elapsed();
         let committing = Instant::now();
         tx.commit().map_err(failure)?;
@@ -533,6 +434,55 @@ impl Store {
             ..Default::default()
         })
     }
+}
+fn history_position((time, venue, id): TimeKey<'_>) -> Position {
+    Position {
+        executed_at_ms: time,
+        venue_id: venue.into(),
+        order_id: id.into(),
+    }
+}
+
+pub(super) fn history_bounds<K>(
+    sort: Sort,
+    after: Option<K>,
+    end: Option<K>,
+    first: K,
+    last: K,
+) -> (Bound<K>, Bound<K>) {
+    if sort.descending() {
+        (
+            Included(end.unwrap_or(first)),
+            after.map_or(Included(last), Excluded),
+        )
+    } else {
+        (
+            after.map_or(Included(first), Excluded),
+            Included(end.unwrap_or(last)),
+        )
+    }
+}
+
+fn contains_execution(
+    identities: &impl ReadableTable<(&'static str, &'static str), i64>,
+    executions: &impl ReadableTable<TimeKey<'static>, &'static [u8]>,
+    order: &w::Order,
+    venue: &str,
+    id: &str,
+) -> Result<bool, Status> {
+    let Some(time) = identities.get((venue, id)).map_err(failure)? else {
+        return Ok(false);
+    };
+    let payload = executions
+        .get((time.value(), venue, id))
+        .map_err(failure)?
+        .ok_or_else(|| Status::data_loss("missing indexed execution"))?;
+    let mut existing = w::Order::decode(payload.value()).map_err(failure)?;
+    existing.observed_at_ms = order.observed_at_ms;
+    if existing != *order {
+        return Err(Status::data_loss("executed identity changed contents"));
+    }
+    Ok(true)
 }
 fn checkpoint(tx: &WriteTransaction, cursor: &str) -> Result<i64, Status> {
     if cursor.is_empty() {
@@ -545,8 +495,9 @@ fn checkpoint(tx: &WriteTransaction, cursor: &str) -> Result<i64, Status> {
         .map_err(failure)?;
     Ok(updated_at)
 }
-const HISTORY_SORTS: [Sort; 3] = [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc];
-type OwnedRank<'a> = (u8, &'a str, &'a str, Vec<u8>, TimeKey<'a>);
+pub(super) const HISTORY_SORTS: [Sort; 3] = [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc];
+const DURABLE_HISTORY_RANKS: [Sort; 2] = [Sort::PriceAsc, Sort::NumberAsc];
+type OwnedRank<'a> = (Sort, &'a str, &'a str, ExecutionRank, TimeKey<'a>);
 type OwnedFilter<'a> = (u8, Vec<u8>, Vec<u8>, TimeKey<'a>);
 #[derive(Default)]
 struct HistoryIndexes<'a> {
@@ -564,11 +515,11 @@ impl<'a> HistoryIndexes<'a> {
             .executed_at_ms
             .ok_or_else(|| Status::data_loss("missing execution time"))?;
         let key = (time, book.venue_id.as_str(), order.id.as_str());
-        for sort in HISTORY_SORTS {
-            let rank = crate::ranking::ordered_decimal(sort.rank(order, true)?);
-            self.bytes += std::mem::size_of::<OwnedRank<'a>>() + rank.len();
+        for sort in DURABLE_HISTORY_RANKS {
+            let rank = ExecutionRank::new(sort, sort.rank(order, true)?);
+            self.bytes += std::mem::size_of::<OwnedRank<'a>>();
             self.ranks.push((
-                sort.criterion(),
+                sort,
                 book.item_type_id.as_str(),
                 book.currency_id.as_str(),
                 rank,
@@ -588,12 +539,17 @@ impl<'a> HistoryIndexes<'a> {
     ) -> Result<(), Status> {
         // Staging is private: reorder derived writes within the same transaction,
         // while payload/identity validation remains in original delivery order.
-        self.ranks.sort_unstable();
+        self.ranks.sort_unstable_by(|a, b| {
+            (a.0.criterion(), a.1, a.2, &a.3, a.4).cmp(&(b.0.criterion(), b.1, b.2, &b.3, b.4))
+        });
         self.filters.sort_unstable();
         self.filters.dedup();
-        for (kind, item_type, currency, rank, key) in self.ranks.drain(..) {
+        for (sort, item_type, currency, rank, key) in self.ranks.drain(..) {
             ranked
-                .insert((kind, item_type, currency, rank.as_slice(), key), ())
+                .insert(
+                    (sort.criterion(), item_type, currency, rank.as_bytes(), key),
+                    (),
+                )
                 .map_err(failure)?;
         }
         for (kind, path, value, key) in self.filters.drain(..) {
@@ -616,15 +572,15 @@ fn insert_ranks(
     let time = order
         .executed_at_ms
         .ok_or_else(|| Status::data_loss("missing execution time"))?;
-    for sort in HISTORY_SORTS {
-        let rank = crate::ranking::ordered_decimal(sort.rank(order, true)?);
+    for sort in DURABLE_HISTORY_RANKS {
+        let rank = ExecutionRank::new(sort, sort.rank(order, true)?);
         table
             .insert(
                 (
                     sort.criterion(),
                     book.item_type_id.as_str(),
                     book.currency_id.as_str(),
-                    rank.as_slice(),
+                    rank.as_bytes(),
                     (time, book.venue_id.as_str(), order.id.as_str()),
                 ),
                 (),
@@ -829,7 +785,6 @@ impl Snapshot {
         {
             return self.ranked_history_collections(filter, after, end, limit, include, scanned);
         }
-        use std::ops::Bound::{Excluded, Included};
         let scope = filter
             .scope
             .as_ref()
@@ -842,135 +797,118 @@ impl Snapshot {
             .currency_id
             .as_deref()
             .ok_or_else(|| Status::invalid_argument("missing currency"))?;
-        let table = self.read.open_table(SORTED).map_err(failure)?;
         let executions = self.read.open_table(EXECUTIONS).map_err(failure)?;
-        let criterion = filter.sort.criterion();
-        let minimum = [0u8; 58];
-        let maximum = [255u8; 58];
-        let encoded = after
+        let sort = filter.sort;
+        let after_rank = after
             .as_ref()
-            .map(|(value, _)| state::decimal(value).map(crate::ranking::ordered_decimal))
+            .map(|(value, _)| state::decimal(value))
             .transpose()?;
-        let previous = encoded
+        let end_rank = end
             .as_ref()
-            .zip(after.as_ref())
-            .map(|(encoded, (_, position))| {
-                (
-                    criterion,
-                    item,
-                    currency,
-                    encoded.as_slice(),
-                    position.stored(),
-                )
-            });
-        let end_encoded = end
-            .as_ref()
-            .map(|(value, _)| state::decimal(value).map(crate::ranking::ordered_decimal))
+            .map(|(value, _)| state::decimal(value))
             .transpose()?;
-        let end_key = end_encoded
-            .as_ref()
-            .zip(end.as_ref())
-            .map(|(encoded, (_, position))| {
+        let start_position = (i64::MIN, "", "");
+        let end_position = (i64::MAX, "\u{10ffff}", "\u{10ffff}");
+        let rows: Box<dyn Iterator<Item = Result<_, Status>>> = if sort.is_time() {
+            // The existing book filter index is already ordered by execution time.
+            let table = self.read.open_table(INDEX).map_err(failure)?;
+            let key = |position| {
                 (
-                    criterion,
-                    item,
-                    currency,
-                    encoded.as_slice(),
-                    position.stored(),
+                    IndexKind::Book as u8,
+                    item.as_bytes(),
+                    currency.as_bytes(),
+                    position,
                 )
+            };
+            let bounds = history_bounds(
+                sort,
+                after.as_ref().map(|(_, position)| key(position.stored())),
+                end.as_ref().map(|(_, position)| key(position.stored())),
+                key(start_position),
+                key(end_position),
+            );
+            let range = table.range(bounds).map_err(failure)?;
+            let rows = range.map(|row| {
+                let (key, _) = row.map_err(failure)?;
+                Ok((ExecutionRank::MIN, history_position(key.value().3)))
             });
-        let lower = if filter.sort.descending() {
-            end_key.map(Included)
-        } else {
-            None
-        }
-        .or_else(|| {
-            if !filter.sort.descending() {
-                previous.map(Excluded)
+            if sort.descending() {
+                Box::new(rows.rev())
             } else {
-                None
+                Box::new(rows)
             }
-        })
-        .unwrap_or(Included((
-            criterion,
-            item,
-            currency,
-            minimum.as_slice(),
-            (i64::MIN, "", ""),
-        )));
-        let upper = if !filter.sort.descending() {
-            end_key.map(Included)
         } else {
-            None
-        }
-        .or_else(|| {
-            if filter.sort.descending() {
-                previous.map(Excluded)
+            let table = self.read.open_table(SORTED).map_err(failure)?;
+            let key = |rank, position| (sort.criterion(), item, currency, rank, position);
+            let after_key = after_rank.map(|rank| ExecutionRank::new(sort, rank));
+            let end_key = end_rank.map(|rank| ExecutionRank::new(sort, rank));
+            let bounds = history_bounds(
+                sort,
+                after_key
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .map(|(rank, (_, position))| key(rank.as_bytes(), position.stored())),
+                end_key
+                    .as_ref()
+                    .zip(end.as_ref())
+                    .map(|(rank, (_, position))| key(rank.as_bytes(), position.stored())),
+                key(ExecutionRank::MIN.as_bytes(), start_position),
+                key(ExecutionRank::MAX.as_bytes(), end_position),
+            );
+            let range = table.range(bounds).map_err(failure)?;
+            let rows = range.map(|row| {
+                let (key, _) = row.map_err(failure)?;
+                let (_, _, _, rank, position) = key.value();
+                Ok((ExecutionRank::from_bytes(rank)?, history_position(position)))
+            });
+            if sort.descending() {
+                Box::new(rows.rev())
             } else {
-                None
+                Box::new(rows)
             }
-        })
-        .unwrap_or(Included((
-            criterion,
-            item,
-            currency,
-            maximum.as_slice(),
-            (i64::MAX, "\u{10ffff}", "\u{10ffff}"),
-        )));
-        let range = table.range((lower, upper)).map_err(failure)?;
-        let rows: Box<dyn Iterator<Item = _>> = if filter.sort.descending() {
-            Box::new(range.rev())
-        } else {
-            Box::new(range)
         };
-        let rows = rows.map(|row| {
-            let (key, _) = row.map_err(failure)?;
-            let (_, _, _, rank, (time, venue, id)) = key.value();
-            Ok((
-                <[u8; 58]>::try_from(rank).map_err(failure)?,
-                Position {
-                    executed_at_ms: time,
-                    venue_id: venue.into(),
-                    order_id: id.into(),
-                },
-            ))
-        });
         let pending = self.pending.ranked(filter, after.as_ref(), end.as_ref())?;
-        let rows = super::pending_history::merge(rows, pending, filter.sort.descending());
+        let mut rows = super::pending_history::merge(rows, pending, filter.sort.descending());
         let mut data = Vec::new();
         let mut bytes = 0;
-        let mut position = after;
-        for row in rows {
+        let mut position = after_rank.zip(after.map(|(_, position)| position));
+        loop {
+            let Some(row) = rows.next() else {
+                return Ok((data, None));
+            };
             if *scanned >= crate::READ_LIMITS.max_scan_candidates {
-                return Ok((data, position));
+                break;
             }
             *scanned += 1;
             let (_, row) = row?;
             let order = self
                 .order_from(&executions, &row)?
                 .ok_or_else(|| failure("missing indexed execution"))?;
-            let rank = filter.sort.rank(&order, true)?.to_string();
+            let rank = sort.rank(&order, true)?;
             let matches = filter.matches_order(&order)?;
             let entity = w::Entity {
                 entity: Some(w::entity::Entity::Order(order)),
             };
             if matches && include(&entity)? {
                 if data.len() == limit {
-                    return Ok((data, position));
+                    break;
                 }
                 let size = entity.encoded_len() + 8;
                 if bytes + size > crate::READ_LIMITS.max_read_bytes {
                     if data.is_empty() {
                         return Err(Status::resource_exhausted("order exceeds page budget"));
                     }
-                    return Ok((data, position));
+                    break;
                 }
                 bytes += size;
                 data.push(entity);
             }
             position = Some((rank, row));
         }
-        Ok((data, None))
+        Ok((
+            data,
+            position.map(|(rank, position)| (rank.to_string(), position)),
+        ))
     }
     /// Merge one bounded head per collection; do not allocate a full page for every book.
     fn ranked_history_collections(
@@ -1383,7 +1321,7 @@ mod tests {
                     snapshot.read.open_table(SORTED).unwrap().len().unwrap(),
                 );
                 assert_eq!(counts.0, 120_000);
-                assert_eq!(counts.2, 360_000);
+                assert_eq!(counts.2, 240_000);
                 assert_eq!(*expected.get_or_insert(counts), counts);
                 println!(
                     "history mode={mode}; indexes={indexes:?}; payload={payload:?}; counts={counts:?}"
@@ -1498,7 +1436,7 @@ mod tests {
                         (),
                     )
                     .unwrap();
-                tx.open_table(JOURNAL).unwrap();
+                tx.open_table(schema::OBSOLETE_JOURNAL).unwrap();
             }
             tx.commit().unwrap();
         }

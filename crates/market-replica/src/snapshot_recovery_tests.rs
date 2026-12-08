@@ -289,6 +289,7 @@ fn crash_child() {
     install(&mut writer, "old");
     if phase == "unclean-close" {
         // Finish a normal redb commit, then skip the clean database close.
+        writer.store.use_full_repair_for_test();
         writer.store.apply(&[], Some("old-cursor")).unwrap();
         std::process::exit(86);
     }

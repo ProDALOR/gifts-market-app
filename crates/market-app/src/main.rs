@@ -162,10 +162,18 @@ async fn serve(args: Cli, stop: tokio_util::sync::CancellationToken) -> anyhow::
         Ok::<_, anyhow::Error>(())
     }
     .await;
+    let stopping = std::time::Instant::now();
+    tracing::info!("stopping market app services");
     let shutdown = runtime.shutdown().await;
     if let Some(media) = media_cache {
         media.shutdown().await;
     }
+    drop(runtime);
+    tracing::info!(
+        elapsed_ms = stopping.elapsed().as_millis(),
+        success = shutdown.is_ok(),
+        "market app shutdown finished"
+    );
     shutdown?;
     if stop.is_cancelled() { Ok(()) } else { result }
 }

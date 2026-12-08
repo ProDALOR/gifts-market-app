@@ -1,10 +1,10 @@
 //! Immutable execution tail: reads never wait for the durable writer.
 use crate::{
     query::Filter,
-    ranking::ordered_decimal,
+    ranking::ExecutionRank,
     state,
-    storage::{Snapshot, failure},
-    types::{Position, Sort},
+    storage::{HISTORY_SORTS, Snapshot, failure, history_bounds},
+    types::Position,
 };
 use market_hub_protocol::wire as w;
 use prost::Message;
@@ -19,8 +19,8 @@ pub(crate) fn tail_charge(order: &w::Order) -> u128 {
     order.encoded_len().saturating_mul(4).saturating_add(1024) as u128 + 32 * 1024
 }
 
-type Rank = (u8, String, String, Vec<u8>, Position);
-type Ranked = ([u8; 58], Position);
+type Rank = (u8, String, String, ExecutionRank, Position);
+type Ranked = (ExecutionRank, Position);
 #[derive(Clone, PartialEq)]
 struct Execution {
     sequence: u64,
@@ -107,13 +107,13 @@ impl Snapshot {
                 }
                 continue;
             }
-            for sort in [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc] {
+            for sort in HISTORY_SORTS {
                 next.pending.ranks.insert(
                     (
                         sort.criterion(),
                         book.item_type_id.clone(),
                         book.currency_id.clone(),
-                        ordered_decimal(sort.rank(order, true)?),
+                        ExecutionRank::new(sort, sort.rank(order, true)?),
                         position.clone(),
                     ),
                     (),
@@ -141,18 +141,18 @@ impl Snapshot {
             if entry.sequence <= sequence {
                 pending.tail_allocation = pending
                     .tail_allocation
-                    .saturating_add(tail_charge(&entry.order));
+                    .saturating_sub(tail_charge(&entry.order));
                 pending.orders.remove(position);
                 pending
                     .identities
                     .remove(&(position.venue_id.clone(), position.order_id.clone()));
                 let book = entry.order.book.as_ref().expect("validated book");
-                for sort in [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc] {
+                for sort in HISTORY_SORTS {
                     pending.ranks.remove(&(
                         sort.criterion(),
                         book.item_type_id.clone(),
                         book.currency_id.clone(),
-                        ordered_decimal(sort.rank(&entry.order, true)?),
+                        ExecutionRank::new(sort, sort.rank(&entry.order, true)?),
                         position.clone(),
                     ));
                 }
@@ -217,7 +217,7 @@ impl Pending {
             .currency_id
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing currency"))?;
-        let key = |rank: Vec<u8>, position| {
+        let key = |rank, position| {
             (
                 filter.sort.criterion(),
                 item.clone(),
@@ -228,14 +228,14 @@ impl Pending {
         };
         let boundary = |value: &(String, Position)| {
             Ok::<_, Status>(key(
-                ordered_decimal(state::decimal(&value.0)?),
+                ExecutionRank::new(filter.sort, state::decimal(&value.0)?),
                 value.1.clone(),
             ))
         };
         let after = after.map(boundary).transpose()?;
         let end = end.map(boundary).transpose()?;
         let minimum = key(
-            vec![0; 58],
+            ExecutionRank::MIN,
             Position {
                 executed_at_ms: i64::MIN,
                 venue_id: String::new(),
@@ -243,24 +243,14 @@ impl Pending {
             },
         );
         let maximum = key(
-            vec![255; 58],
+            ExecutionRank::MAX,
             Position {
                 executed_at_ms: i64::MAX,
                 venue_id: "\u{10ffff}".into(),
                 order_id: "\u{10ffff}".into(),
             },
         );
-        let (lower, upper) = if filter.sort.descending() {
-            (
-                end.map(Included).unwrap_or(Included(minimum)),
-                after.map(Excluded).unwrap_or(Included(maximum)),
-            )
-        } else {
-            (
-                after.map(Excluded).unwrap_or(Included(minimum)),
-                end.map(Included).unwrap_or(Included(maximum)),
-            )
-        };
+        let (lower, upper) = history_bounds(filter.sort, after, end, minimum, maximum);
         let rows = self.ranks.range((lower, upper));
         let rows: Box<dyn Iterator<Item = _>> = if filter.sort.descending() {
             Box::new(rows.rev())
@@ -268,10 +258,7 @@ impl Pending {
             Box::new(rows)
         };
         Ok(Box::new(rows.map(|((_, _, _, rank, position), _)| {
-            Ok((
-                <[u8; 58]>::try_from(rank.as_slice()).map_err(failure)?,
-                position.clone(),
-            ))
+            Ok((*rank, position.clone()))
         })))
     }
 }
@@ -299,4 +286,39 @@ pub(super) fn merge<T: Ord>(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        storage::Store,
+        test_support::{entity, order, upsert},
+    };
+
+    #[test]
+    fn completing_persistence_releases_only_committed_execution_tail_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(&directory.path().join("replica.redb"), "tail-test").unwrap();
+        let first = order("first", "2", Some(100));
+        let second = order("second", "3", Some(200));
+        let base = store.snapshot().unwrap();
+        let (view, _) = base.stage_orders(1, [&first].into_iter()).unwrap();
+        let (view, _) = view.stage_orders(2, [&second].into_iter()).unwrap();
+        assert_eq!(
+            view.pending.tail_allocation(),
+            tail_charge(&first) + tail_charge(&second)
+        );
+
+        store
+            .apply(
+                &[upsert(entity(w::entity::Entity::Order(first)))],
+                Some("first"),
+            )
+            .unwrap();
+        let persisted = view.persisted(&store.snapshot().unwrap(), 1).unwrap();
+        assert_eq!(persisted.pending.tail_allocation(), tail_charge(&second));
+        assert_eq!(persisted.pending.orders.len(), 1);
+        assert_eq!(view.pending.orders.len(), 2);
+    }
 }

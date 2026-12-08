@@ -147,13 +147,6 @@ impl State {
     }
     /// Restore unique, checked storage identities into a fresh state without replacement lookups.
     pub(crate) fn insert_restored(&mut self, key: Key, entity: w::Entity) -> Result<(), Status> {
-        if order(&entity)
-            .map(|value| OrderMode::try_from(value.mode))
-            .transpose()?
-            == Some(OrderMode::Executed)
-        {
-            return Ok(());
-        }
         let entity = Arc::new(entity);
         if key.kind == EntityKind::Order {
             return self.books.insert_restored(key, &entity);

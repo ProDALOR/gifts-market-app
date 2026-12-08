@@ -33,24 +33,32 @@ impl Persistence {
         let worker = std::thread::Builder::new()
             .name("replica-persistence".into())
             .spawn(move || {
-                while let Ok(first) = receiver.recv() {
-                    let mut sequence = first.sequence;
-                    let mut writes = vec![first.batches];
-                    let mut permits = first.permits;
+                while let Ok(mut write) = receiver.recv() {
                     while let Ok(next) = receiver.try_recv() {
-                        sequence = next.sequence;
-                        writes.push(next.batches);
-                        permits.extend(next.permits);
+                        write.sequence = next.sequence;
+                        write.batches.extend(next.batches);
+                        write.permits.extend(next.permits);
                     }
-                    let last = writes
-                        .last()
-                        .and_then(|batches| batches.last())
-                        .expect("nonempty write");
+                    let last = write.batches.last().expect("nonempty write");
                     let snapshot = store
                         .apply(
-                            writes.iter().flatten().flat_map(|batch| &batch.changes),
+                            write.batches.iter().flat_map(|batch| &batch.changes),
                             Some(&last.cursor),
                         )
+                        .inspect(|applied| {
+                            let elapsed = applied.timings.wait
+                                + applied.timings.write
+                                + applied.timings.commit;
+                            if elapsed >= std::time::Duration::from_secs(1) {
+                                tracing::info!(
+                                    deliveries = write.batches.len(),
+                                    wait_ms = applied.timings.wait.as_millis(),
+                                    write_ms = applied.timings.write.as_millis(),
+                                    commit_ms = applied.timings.commit.as_millis(),
+                                    "replica persistence batch completed"
+                                );
+                            }
+                        })
                         .map_err(|error| {
                             tracing::error!(
                                 commit_attempted = error.commit_attempted,
@@ -62,9 +70,9 @@ impl Persistence {
                     let failed = snapshot.is_err();
                     if complete
                         .send(Completed {
-                            sequence,
+                            sequence: write.sequence,
                             snapshot,
-                            _permits: permits,
+                            _permits: write.permits,
                         })
                         .is_err()
                         || failed

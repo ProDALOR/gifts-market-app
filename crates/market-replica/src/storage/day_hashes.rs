@@ -1,13 +1,12 @@
 //! Derived execution-day hashes. Data writes change the generation in their own transaction.
 use market_hub_protocol::sync_blocks::DayCacheRow;
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, TableError,
-    WriteTransaction,
+    ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction,
 };
 use std::collections::BTreeSet;
 use tonic::Status;
 
-use super::failure;
+use super::{Store, failure};
 
 const DAY_HASHES: TableDefinition<i64, DayCacheRow> =
     TableDefinition::new("execution_day_hashes_v1");
@@ -61,17 +60,17 @@ pub(super) fn install_verified(
     Ok(())
 }
 
-pub(super) fn save(database: &Database, computed: Vec<(i64, DayCacheRow)>) {
+pub(super) fn save(store: &Store, computed: Vec<(i64, DayCacheRow)>) {
     if computed.is_empty() {
         return;
     }
-    if let Err(error) = save_checked(database, computed) {
+    if let Err(error) = save_checked(store, computed) {
         tracing::warn!(%error, "execution-day hashes could not be cached");
     }
 }
 
-fn save_checked(database: &Database, computed: Vec<(i64, DayCacheRow)>) -> Result<(), Status> {
-    let transaction = database.begin_write().map_err(failure)?;
+fn save_checked(store: &Store, computed: Vec<(i64, DayCacheRow)>) -> Result<(), Status> {
+    let transaction = store.begin_write()?;
     let mut changed = false;
     {
         let mut table = transaction.open_table(DAY_HASHES).map_err(failure)?;

@@ -1,5 +1,10 @@
 //! Storage startup/upgrade regression tests, always against temporary databases.
+use super::schema::{OBSOLETE_JOURNAL, OLD_RANKS, RANKS_READY};
 use super::*;
+
+fn initialized(database: &Database, source: &str) -> Result<bool, Status> {
+    schema::inspect(database, source).map(|schema| schema == Schema::Current)
+}
 use crate::test_support::{entity, order, upsert};
 use w::entity::Entity as E;
 
@@ -55,10 +60,7 @@ fn missing_history_table_or_marker_rebuilds_ranks_without_losing_checkpoint() {
         if missing_table {
             tx.delete_table(SORTED).unwrap();
         } else {
-            tx.open_table(META)
-                .unwrap()
-                .remove("execution_ranks_v1")
-                .unwrap();
+            tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
         }
         tx.commit().unwrap();
         assert!(!initialized(&store.0, "source").unwrap());
@@ -70,45 +72,105 @@ fn missing_history_table_or_marker_rebuilds_ranks_without_losing_checkpoint() {
             snapshot.read.open_table(EXECUTIONS).unwrap().len().unwrap(),
             1
         );
-        assert_eq!(snapshot.read.open_table(SORTED).unwrap().len().unwrap(), 3);
+        assert_eq!(snapshot.read.open_table(SORTED).unwrap().len().unwrap(), 2);
         assert!(initialized(&reopened.0, "source").unwrap());
     }
 }
 
 #[test]
-fn clean_reopen_does_not_decode_history_and_preserves_journal() {
+fn obsolete_journal_is_removed_on_upgrade() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("replica.redb");
     let store = Store::open(&path, "source").unwrap();
+    store.apply(&[], Some("saved")).unwrap();
     let tx = store.0.begin_write().unwrap();
-    // Decoding this sentinel would fail; initialized ranks must be reused.
-    tx.open_table(EXECUTIONS)
+    tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
+    tx.open_table(OBSOLETE_JOURNAL)
         .unwrap()
-        .insert((100, "venue", "sentinel"), b"invalid protobuf".as_slice())
-        .unwrap();
-    tx.open_table(JOURNAL)
-        .unwrap()
-        .insert(1, b"pending".as_slice())
+        .insert(1, b"obsolete".as_slice())
         .unwrap();
     tx.commit().unwrap();
     drop(store);
     let reopened = Store::open(&path, "source").unwrap();
-    let snapshot = reopened.snapshot().unwrap();
-    assert_eq!(
-        snapshot
+    assert_eq!(reopened.cursor().unwrap(), "saved");
+    assert!(matches!(
+        reopened
+            .snapshot()
+            .unwrap()
             .read
-            .open_table(JOURNAL)
-            .unwrap()
-            .get(1)
-            .unwrap()
-            .unwrap()
-            .value(),
-        b"pending"
-    );
-    assert_eq!(
-        snapshot.read.open_table(EXECUTIONS).unwrap().len().unwrap(),
-        1
-    );
+            .open_table(OBSOLETE_JOURNAL),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+}
+
+#[test]
+fn ready_legacy_ranks_reuse_the_chronological_book_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("replica.redb");
+    let store = Store::open(&path, "source").unwrap();
+    let sales = [
+        order("a", "1.02", Some(100)),
+        order("b", "1.0002", Some(100)),
+        order("c", "1", Some(200)),
+    ];
+    let changes: Vec<_> = sales
+        .iter()
+        .cloned()
+        .map(|sale| upsert(entity(E::Order(sale))))
+        .collect();
+    store.apply(&changes, Some("saved")).unwrap();
+    let tx = store.0.begin_write().unwrap();
+    tx.delete_table(SORTED).unwrap();
+    {
+        let mut meta = tx.open_table(META).unwrap();
+        meta.remove(RANKS_READY).unwrap();
+        meta.insert(OLD_RANKS.name(), b"1".as_slice()).unwrap();
+        let mut ranked = tx.open_table(OLD_RANKS).unwrap();
+        for order in &sales {
+            for sort in HISTORY_SORTS {
+                let rank = crate::ranking::ordered_decimal(sort.rank(order, true).unwrap());
+                ranked
+                    .insert(
+                        (
+                            sort.criterion(),
+                            "gift",
+                            "GRAM",
+                            rank.as_slice(),
+                            (order.executed_at_ms.unwrap(), "venue", order.id.as_str()),
+                        ),
+                        (),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    tx.commit().unwrap();
+    drop(store);
+    let reopened = Store::open(&path, "source").unwrap();
+    assert_eq!(reopened.cursor().unwrap(), "saved");
+    let snapshot = reopened.snapshot().unwrap();
+    assert!(matches!(
+        snapshot.read.open_table(OLD_RANKS),
+        Err(TableError::TableDoesNotExist(_))
+    ));
+    let ranked = snapshot.read.open_table(SORTED).unwrap();
+    assert_eq!(ranked.len().unwrap(), 6);
+    for row in ranked.iter().unwrap() {
+        let (key, _) = row.unwrap();
+        assert_ne!(key.value().0, Sort::TimeAsc.criterion());
+        assert_eq!(key.value().3.len(), 58);
+    }
+    let index = snapshot.read.open_table(INDEX).unwrap();
+    let time_ids: Vec<_> = index
+        .iter()
+        .unwrap()
+        .filter_map(|row| {
+            let (key, _) = row.unwrap();
+            let (kind, _, _, (_, _, id)) = key.value();
+            (kind == IndexKind::Book as u8).then(|| id.to_owned())
+        })
+        .collect();
+    assert_eq!(time_ids, ["a", "b", "c"]);
 }
 
 #[test]
@@ -182,18 +244,72 @@ fn restore_rejects_identity_mismatch_and_invalid_active_order() {
 }
 
 #[test]
-fn legacy_executed_rows_do_not_become_active_orders_on_restore() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(&directory.path().join("replica.redb"), "source").unwrap();
-    let value = entity(E::Order(order("sale", "2", Some(100))));
-    let key = state::entity_key(&value).unwrap();
-    let tx = store.0.begin_write().unwrap();
-    tx.open_table(CURRENT)
-        .unwrap()
-        .insert(key.stored(), value.encode_to_vec().as_slice())
-        .unwrap();
-    tx.commit().unwrap();
-    assert_eq!(store.state().unwrap().range(None, None).count(), 0);
+fn legacy_executions_are_moved_from_current_without_overwriting_history() {
+    for conflict in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("replica.redb");
+        let store = Store::open(&path, "source").unwrap();
+        let original = order("existing", "2", Some(100));
+        store
+            .apply(&[upsert(entity(E::Order(original.clone())))], Some("saved"))
+            .unwrap();
+        let mut duplicate = original.clone();
+        duplicate.observed_at_ms += 1;
+        if conflict {
+            duplicate.price = "3".into();
+        }
+        let tx = store.0.begin_write().unwrap();
+        tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
+        let mut current = tx.open_table(CURRENT).unwrap();
+        for old in [order("only-current", "4", Some(200)), duplicate] {
+            let value = entity(E::Order(old));
+            current
+                .insert(
+                    state::entity_key(&value).unwrap().stored(),
+                    value.encode_to_vec().as_slice(),
+                )
+                .unwrap();
+        }
+        drop(current);
+        tx.commit().unwrap();
+        drop(store);
+        if conflict {
+            assert_eq!(
+                Store::open(&path, "source").err().unwrap().code(),
+                tonic::Code::DataLoss
+            );
+            let db = Database::create(&path).unwrap();
+            let read = db.begin_read().unwrap();
+            assert_eq!(read.open_table(CURRENT).unwrap().len().unwrap(), 2);
+            assert_eq!(read.open_table(EXECUTIONS).unwrap().len().unwrap(), 1);
+            continue;
+        }
+        let upgraded = Store::open(&path, "source").unwrap();
+        assert_eq!(upgraded.cursor().unwrap(), "saved");
+        let snapshot = upgraded.snapshot().unwrap();
+        assert_eq!(snapshot.read.open_table(CURRENT).unwrap().len().unwrap(), 0);
+        let executions = snapshot.read.open_table(EXECUTIONS).unwrap();
+        assert_eq!(executions.len().unwrap(), 2);
+        assert_eq!(
+            w::Order::decode(
+                executions
+                    .get((100, "venue", "existing"))
+                    .unwrap()
+                    .unwrap()
+                    .value()
+            )
+            .unwrap(),
+            original
+        );
+        assert_eq!(snapshot.read.open_table(SORTED).unwrap().len().unwrap(), 4);
+        assert!(
+            snapshot
+                .restore_with_manifest(&|| Ok(()))
+                .unwrap()
+                .current_blocks
+                .is_some()
+        );
+    }
 }
 
 #[test]
@@ -308,10 +424,7 @@ fn rank_rebuild_replaces_stale_entries_and_rolls_back_on_invalid_history() {
             )
             .unwrap();
         let tx = store.0.begin_write().unwrap();
-        tx.open_table(META)
-            .unwrap()
-            .remove("execution_ranks_v1")
-            .unwrap();
+        tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
         let stale_rank = crate::ranking::ordered_decimal(rust_decimal::Decimal::ONE);
         tx.open_table(SORTED)
             .unwrap()
@@ -340,13 +453,13 @@ fn rank_rebuild_replaces_stale_entries_and_rolls_back_on_invalid_history() {
             let read = db.begin_read().unwrap();
             assert_eq!(
                 read.open_table(SORTED).unwrap().len().unwrap(),
-                4,
+                3,
                 "repair failure must roll back removal and rebuild"
             );
             assert!(
                 read.open_table(META)
                     .unwrap()
-                    .get("execution_ranks_v1")
+                    .get(RANKS_READY)
                     .unwrap()
                     .is_none()
             );
@@ -362,7 +475,7 @@ fn rank_rebuild_replaces_stale_entries_and_rolls_back_on_invalid_history() {
         } else {
             let reopened = Store::open(&path, "source").unwrap();
             let snapshot = reopened.snapshot().unwrap();
-            assert_eq!(snapshot.read.open_table(SORTED).unwrap().len().unwrap(), 3);
+            assert_eq!(snapshot.read.open_table(SORTED).unwrap().len().unwrap(), 2);
             assert_eq!(reopened.cursor().unwrap(), "checkpoint");
         }
     }
@@ -383,10 +496,7 @@ fn rank_rebuild_rejects_mismatched_execution_identity() {
             _ => unreachable!(),
         }
         let tx = store.0.begin_write().unwrap();
-        tx.open_table(META)
-            .unwrap()
-            .remove("execution_ranks_v1")
-            .unwrap();
+        tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
         tx.open_table(EXECUTIONS)
             .unwrap()
             .insert((100, "venue", "actual"), payload.encode_to_vec().as_slice())
@@ -458,7 +568,7 @@ fn obsolete_journal_is_not_required_or_recreated_on_clean_startup() {
     let store = Store::open(&path, "source").unwrap();
     store.apply(&[], Some("checkpoint")).unwrap();
     let tx = store.0.begin_write().unwrap();
-    tx.delete_table(JOURNAL).unwrap();
+    tx.delete_table(OBSOLETE_JOURNAL).unwrap();
     // Any attempt to rebuild ready history would fail on this sentinel.
     tx.open_table(EXECUTIONS)
         .unwrap()
@@ -469,7 +579,11 @@ fn obsolete_journal_is_not_required_or_recreated_on_clean_startup() {
     let reopened = Store::open(&path, "source").unwrap();
     assert_eq!(reopened.cursor().unwrap(), "checkpoint");
     assert!(matches!(
-        reopened.snapshot().unwrap().read.open_table(JOURNAL),
+        reopened
+            .snapshot()
+            .unwrap()
+            .read
+            .open_table(OBSOLETE_JOURNAL),
         Err(redb::TableError::TableDoesNotExist(_))
     ));
     assert!(initialized(&reopened.0, "source").unwrap());
@@ -482,10 +596,7 @@ fn rank_repair_does_not_delete_an_incompatible_table() {
     let store = Store::open(&path, "source").unwrap();
     let incompatible = TableDefinition::<u64, u64>::new(SORTED.name());
     let tx = store.0.begin_write().unwrap();
-    tx.open_table(META)
-        .unwrap()
-        .remove("execution_ranks_v1")
-        .unwrap();
+    tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
     tx.delete_table(SORTED).unwrap();
     tx.open_table(incompatible).unwrap().insert(1, 2).unwrap();
     tx.commit().unwrap();
@@ -531,10 +642,7 @@ fn cancelled_rank_rebuild_rolls_back_and_can_be_retried() {
         )
         .unwrap();
     let tx = store.0.begin_write().unwrap();
-    tx.open_table(META)
-        .unwrap()
-        .remove("execution_ranks_v1")
-        .unwrap();
+    tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
     tx.commit().unwrap();
     drop(store);
     let calls = std::cell::Cell::new(0);
@@ -552,11 +660,11 @@ fn cancelled_rank_rebuild_rolls_back_and_can_be_retried() {
     assert_eq!(error.code(), tonic::Code::Cancelled);
     let db = Database::create(&path).unwrap();
     let read = db.begin_read().unwrap();
-    assert_eq!(read.open_table(SORTED).unwrap().len().unwrap(), 6);
+    assert_eq!(read.open_table(SORTED).unwrap().len().unwrap(), 4);
     assert!(
         read.open_table(META)
             .unwrap()
-            .get("execution_ranks_v1")
+            .get(RANKS_READY)
             .unwrap()
             .is_none()
     );
