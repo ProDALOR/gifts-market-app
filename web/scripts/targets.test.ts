@@ -51,6 +51,21 @@ test("gift website links preserve an installation path and omit the default curr
     "https://app.example/base/gift/MythMask-52692",
   );
 });
+test("old Market gift links decode to a gift and only emit its standalone links", () => {
+  const target = { type: "gift", slug: "Gift-123", currency_id: "XTR" } as const;
+  assert.deepEqual(
+    decodeTarget("market-bids__ci-unrelated__currency-XTR__gift-Gift-123"),
+    target,
+  );
+  assert.deepEqual(
+    targetFromParams(
+      new URLSearchParams("t=market&gift=Gift-123&f=c%3Dunrelated&currency=XTR"),
+    ),
+    target,
+  );
+  assert.equal(encodeTarget(target), "gift-Gift-123__currency-XTR");
+  assert.equal(decodeTarget("market-asks__gift-Gift-1__gift-Gift-2"), null);
+});
 test("retired launch formats are rejected", () => {
   for (const launch of [
     "t_dD1naWZ0JmdpZnQ9R2lmdC0x",

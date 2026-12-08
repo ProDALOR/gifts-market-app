@@ -7,9 +7,8 @@ import {
   useSharedCurrency,
 } from "../app/navigation";
 import { BrandMark } from "../brand/brand-mark";
-import { CatalogResource } from "../catalog/resource";
-import { collectionCatalog, collectionOptionsById } from "../market";
-import type { CatalogOption, Collection, ValuationResponse } from "../market";
+import { useCollectionCatalog } from "../catalog/use-catalog";
+import type { ValuationResponse } from "../market";
 import { marketScopeSelection } from "../orderbook/attribute-market";
 import { resolvedGiftSubject } from "../order-target";
 import type { TelegramContext } from "../telegram";
@@ -22,7 +21,6 @@ import { GiftDetailsView } from "./gift-details";
 import "./gift-page.css";
 
 const currencies = ["GRAM", "XTR"];
-const emptyOptions: ReadonlyMap<string, CatalogOption> = new Map();
 
 export function GiftPage({
   context,
@@ -51,7 +49,6 @@ export function GiftPage({
     </main>
   );
 }
-
 function GiftLinkForm({ invalid }: { invalid?: boolean }) {
   const navigation = useNavigation();
   const [currency] = useSharedCurrency();
@@ -124,7 +121,12 @@ function GiftBySlug({
   }, [resolved]);
   const subject = resolvedGiftSubject(resolved ?? known, currency);
   const collectionId = subject?.book.collection_id ?? "";
-  const { collection, options, error, retry } = useGiftCatalog(collectionId);
+  const {
+    item: collection,
+    options,
+    optionsError,
+    retryOptions,
+  } = useCollectionCatalog(collectionId);
   const fallbackName = slug.slice(0, slug.lastIndexOf("-"));
   const names = useMemo(
     () =>
@@ -186,10 +188,10 @@ function GiftBySlug({
           collectionPreview={collection?.preview ?? undefined}
           slug={slug}
           notice={
-            error && (
+            optionsError && (
               <div className="notice" role="status">
                 Gift artwork and traits are unavailable.
-                <button onClick={retry}>Retry</button>
+                <button onClick={retryOptions}>Retry</button>
               </div>
             )
           }
@@ -203,47 +205,4 @@ function GiftBySlug({
       </FloorsProvider>
     </>
   );
-}
-
-/** Scope catalog work to the resolved gift without starting the market directory. */
-function useGiftCatalog(id: string) {
-  const [catalog, setCatalog] = useState<{
-    id: string;
-    value?: {
-      collection: Collection;
-      options: ReadonlyMap<string, CatalogOption>;
-    };
-    error: string;
-    retry: () => void;
-  }>();
-  useEffect(() => {
-    if (!id) return;
-    const resource = new CatalogResource(
-      async (signal) => {
-        const page = await collectionCatalog(id, signal);
-        return {
-          collection: page.collection,
-          options: collectionOptionsById(page),
-        };
-      },
-      () =>
-        setCatalog({
-          id,
-          value: resource.value,
-          error: resource.error,
-          retry: () => resource.reload(),
-        }),
-      () => {},
-      Math.random,
-    );
-    resource.activate(true);
-    return () => resource.dispose();
-  }, [id]);
-  const current = catalog?.id === id ? catalog : undefined;
-  return {
-    collection: current?.value?.collection,
-    options: current?.value?.options ?? emptyOptions,
-    error: current?.error,
-    retry: current?.retry,
-  };
 }

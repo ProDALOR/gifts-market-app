@@ -1,9 +1,5 @@
 import { allCollections, preferredSelector } from "./aliases.ts";
-import {
-  catalog,
-  collectionCatalog,
-  collectionOptionsById,
-} from "../market.ts";
+import { catalog, collectionCatalog } from "../market.ts";
 import type {
   Catalog,
   CatalogOption,
@@ -35,7 +31,10 @@ export type CatalogState = {
   optionsLoading: boolean;
 };
 type Options = ReadonlyMap<string, CatalogOption>;
-type Entry = { resource: CatalogResource<Options>; used: number };
+type CollectionDetails = { collection: Collection; options: Options };
+type Entry = { resource: CatalogResource<CollectionDetails>; used: number };
+export type CatalogMode = "directory" | "collection";
+const COLLECTION_REFRESH_MS = 60_000;
 export type CatalogDependencies = {
   catalog: typeof catalog;
   collection: typeof collectionCatalog;
@@ -59,7 +58,7 @@ export class CatalogController {
   private fallback = false;
   private fallbackTimer?: ReturnType<typeof setTimeout>;
 
-  private started = false;
+  private mode?: CatalogMode;
   private closed = false;
   private liveError = "";
 
@@ -97,21 +96,27 @@ export class CatalogController {
   }
   getSnapshot = () => this.state;
   peekOptions = (id: string) =>
-    id ? this.collections.get(id)?.resource.value : this.sharedOptions;
+    id
+      ? this.collections.get(id)?.resource.value?.options
+      : this.sharedOptions;
+  peekCollection = (id: string) =>
+    this.collections.get(id)?.resource.value?.collection;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   };
-  start() {
-    if (this.started || this.closed) return;
-    this.started = true;
-    // HTTP remains usable when a proxy or older deployment cannot establish a catalog watch.
-    this.fallbackTimer = setTimeout(() => {
-      this.useFallback();
-    }, 1000);
-    this.updateWatch();
+  start(mode: CatalogMode = "directory") {
+    if (this.mode || this.closed) return;
+    this.mode = mode;
+    if (mode === "directory") {
+      // HTTP remains usable when the catalog watch cannot connect.
+      this.fallbackTimer = setTimeout(() => this.useFallback(), 1000);
+      this.updateWatch();
+    } else {
+      this.revalidateFocusedCollection();
+    }
     this.reconcile();
   }
   select(id: string) {
@@ -134,6 +139,7 @@ export class CatalogController {
       this.selectedId = id;
       const entry = this.collections.get(id);
       if (entry) entry.used = ++this.sequence;
+      if (this.mode === "collection") this.revalidateFocusedCollection();
     }
     if (previewsChanged) {
       this.previewIds = next;
@@ -155,11 +161,12 @@ export class CatalogController {
     if (this.liveError)
       for (const id of this.watches.keys()) this.deps.socket.retry(id);
     this.collections.get(this.selectedId)?.resource.reload();
-    if (this.directory.error) this.directory.reload();
+    if (this.mode === "directory" && this.directory.error)
+      this.directory.reload();
   };
   suspend() {
-    if (!this.started || this.closed) return;
-    this.started = false;
+    if (!this.mode || this.closed) return;
+    this.mode = undefined;
     clearTimeout(this.fallbackTimer);
     const watches = [...this.watches.values()];
     this.watches.clear();
@@ -181,6 +188,8 @@ export class CatalogController {
     this.listeners.clear();
   }
   private wanted() {
+    if (this.mode === "collection")
+      return this.selectedId ? [this.selectedId] : [];
     return [
       ...new Set([this.selectedId, ...this.previewIds].filter(Boolean)),
     ].slice(0, 32);
@@ -189,10 +198,12 @@ export class CatalogController {
     return Math.max(8, this.wanted().length);
   }
   private watchError() {
-    return [...this.watches.values()].find((watch) => watch.error)?.error || "";
+    return (
+      [...this.watches.values()].find((watch) => watch.error)?.error || ""
+    );
   }
   private useFallback() {
-    if (!this.started || this.closed || this.fallback) return;
+    if (this.mode !== "directory" || this.closed || this.fallback) return;
     this.fallback = true;
     // A resumed cache must also validate over HTTP when no live revision arrives.
     if (!this.manifest) {
@@ -205,7 +216,7 @@ export class CatalogController {
     this.reconcile();
   }
   private updateWatch() {
-    if (!this.started || this.closed) return;
+    if (this.mode !== "directory" || this.closed) return;
     const retained = [...this.collections]
       .filter(([, entry]) => entry.resource.value !== undefined)
       .sort((a, b) => b[1].used - a[1].used)
@@ -276,12 +287,34 @@ export class CatalogController {
       );
     }
   }
+  private revalidateFocusedCollection() {
+    const resource = this.collections.get(this.selectedId)?.resource;
+    if (!resource) return;
+    if (resource.target === null) {
+      resource.reload();
+      resource.setTarget(undefined);
+    } else if (
+      resource.loadedAt !== undefined &&
+      Date.now() - resource.loadedAt >= COLLECTION_REFRESH_MS
+    ) {
+      resource.reload();
+    }
+  }
   private entry(id: string) {
     let entry = this.collections.get(id);
     if (entry) return entry;
-    const resource = new CatalogResource<Options>(
-      async (signal, received) =>
-        collectionOptionsById(await this.deps.collection(id, signal, received)),
+    const resource = new CatalogResource<CollectionDetails>(
+      async (signal, received) => {
+        const page = await this.deps.collection(id, signal, received);
+        const options = new Map<string, CatalogOption>();
+        for (const model of page.models)
+          options.set(model.id, { ...model, kind: "model" });
+        for (const backdrop of page.backdrops)
+          options.set(backdrop.id, { ...backdrop, kind: "backdrop" });
+        for (const pattern of page.patterns)
+          options.set(pattern.id, { ...pattern, kind: "pattern" });
+        return { collection: page.collection, options };
+      },
       () => this.reconcile(),
       () => this.admit(id),
       this.deps.random,
@@ -302,9 +335,11 @@ export class CatalogController {
     }
   }
   private prune() {
+    const wanted = new Set(this.wanted());
+    const capacity = Math.max(8, wanted.size);
     for (const [id, entry] of this.collections)
       if (
-        !this.wanted().includes(id) &&
+        !wanted.has(id) &&
         !entry.resource.loading &&
         entry.resource.value === undefined
       ) {
@@ -315,25 +350,26 @@ export class CatalogController {
       .filter(([, e]) => e.resource.value !== undefined)
       .sort((a, b) => a[1].used - b[1].used);
     for (const [id, entry] of retained)
-      if (!this.wanted().includes(id) && entry.resource.value!.size > 10000) {
+      if (!wanted.has(id) && entry.resource.value!.options.size > 10000) {
         entry.resource.dispose();
         this.collections.delete(id);
       }
     const bounded = retained.filter(
-      ([id, e]) => this.collections.has(id) && e.resource.value!.size <= 10000,
+      ([id, e]) =>
+        this.collections.has(id) && e.resource.value!.options.size <= 10000,
     );
     let size = bounded.reduce(
-      (total, [, e]) => total + e.resource.value!.size,
+      (total, [, e]) => total + e.resource.value!.options.size,
       0,
     );
     while (
-      bounded.length > this.capacity() ||
-      size > (this.capacity() > 8 ? 16000 : 10000)
+      bounded.length > capacity ||
+      size > (capacity > 8 ? 16000 : 10000)
     ) {
-      const index = bounded.findIndex(([id]) => !this.wanted().includes(id));
+      const index = bounded.findIndex(([id]) => !wanted.has(id));
       if (index < 0) break;
       const [id, entry] = bounded.splice(index, 1)[0];
-      size -= entry.resource.value!.size;
+      size -= entry.resource.value!.options.size;
       entry.resource.dispose();
       this.collections.delete(id);
     }
@@ -349,7 +385,8 @@ export class CatalogController {
         this.types = directory.collections
           .map((row) => {
             const previous = old.get(row.id);
-            return previous && JSON.stringify(previous) === JSON.stringify(row)
+            return previous &&
+              JSON.stringify(previous) === JSON.stringify(row)
               ? previous
               : row;
           })
@@ -371,18 +408,23 @@ export class CatalogController {
         );
         this.materialized = directory;
       }
-      const allowed = this.started && (!!this.manifest || this.fallback);
+      const focused = this.mode === "collection";
+      const allowed =
+        this.mode === "directory" && (!!this.manifest || this.fallback);
       this.directory.activate(allowed);
       const wanted = this.wanted();
       for (const [id, entry] of this.collections)
         if (
           !wanted.includes(id) ||
-          !allowed ||
-          !this.types.some((row) => row.id === id)
+          (!focused && (!allowed || !this.types.some((row) => row.id === id)))
         )
           entry.resource.activate(false);
       for (const id of wanted) {
-        if (!directory || !this.types.some((row) => row.id === id)) continue;
+        if (
+          !focused &&
+          (!allowed || !this.types.some((row) => row.id === id))
+        )
+          continue;
         const entry = this.entry(id);
         const known = this.manifest?.collections;
         if (known && Object.hasOwn(known, id))
@@ -392,9 +434,12 @@ export class CatalogController {
         ).length;
         // The selected picker may replace abandoned work; previews wait their turn.
         entry.resource.activate(
-          allowed &&
-            (id === this.selectedId || entry.resource.loading || running < 2) &&
-            ((!!known && Object.hasOwn(known, id)) || this.fallback),
+          focused ||
+            (allowed &&
+              (id === this.selectedId ||
+                entry.resource.loading ||
+                running < 2) &&
+              ((!!known && Object.hasOwn(known, id)) || this.fallback)),
         );
       }
       this.prune();
@@ -407,19 +452,22 @@ export class CatalogController {
   private publish() {
     if (this.closed) return;
     const directory = this.directory.value ?? emptyCatalog;
-    const item = this.selectedId
-      ? this.types.find((row) => row.id === this.selectedId)
-      : allCollections;
-    const resource = item?.id
-      ? this.collections.get(this.selectedId)?.resource
-      : undefined;
+    const focused = this.mode === "collection";
+    const resource = this.collections.get(this.selectedId)?.resource;
+    const item = focused
+      ? resource?.value?.collection
+      : this.selectedId
+        ? this.types.find((row) => row.id === this.selectedId)
+        : allCollections;
     const options = this.selectedId
-      ? (resource?.value ?? emptyOptions)
+      ? (resource?.value?.options ?? emptyOptions)
       : this.sharedOptions;
     const previous = this.state;
-    const maps = [...this.collections.values()].flatMap((e) =>
-      e.resource.value ? [e.resource.value] : [],
-    );
+    const maps = focused
+      ? this.previewMaps
+      : [...this.collections.values()].flatMap((e) =>
+          e.resource.value ? [e.resource.value.options] : [],
+        );
     const sameMaps =
       maps.length === this.previewMaps.length &&
       maps.every((map, i) => map === this.previewMaps[i]);
@@ -453,7 +501,7 @@ export class CatalogController {
       startupError: this.directory.error || this.liveError,
       optionsError: resource?.error ?? "",
       optionsLoading:
-        !!item?.id &&
+        !!(focused ? this.selectedId : item?.id) &&
         (!!resource?.loading ||
           (resource?.value === undefined && !resource?.error)),
     };

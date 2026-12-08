@@ -85,21 +85,11 @@ impl Strategy for BestBid {
     fn evaluate(
         &self,
         input: &SelectionInput,
-        context: &ValuationContext<'_>,
+        reads: StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
+        let context = reads.primary;
         let target = input.target();
         let orders = context.bid_orders(target.collection().expect("single selection"))?;
-        let now = context.snapshot().observed_at();
-        let find = |accept: &dyn Fn(&GiftTarget) -> bool| -> Result<BidQuote, ValuationError> {
-            for order in orders.iter() {
-                context.snapshot().check_cancelled()?;
-                if order.expires_at.is_none_or(|at| at > now) && accept(&order.target) {
-                    return Ok(BidQuote::from_order(Some(order)));
-                }
-            }
-            Ok(BidQuote::from_order(None))
-        };
-        let best = find(&|bid| matches_target(bid, target))?;
         let selected = GiftTraits {
             model: target.model().cloned(),
             backdrop: target.backdrop().cloned(),
@@ -110,59 +100,69 @@ impl Strategy for BestBid {
             ResolvedTarget::GiftAttributes(gift) => &gift.traits,
             _ => &selected,
         };
-        let references = {
-            let reference = |criteria: GiftCriteria| {
-                find(
-                    &|bid| matches!(bid, GiftTarget::Criteria { criteria: accepted } if accepted.covers(&criteria)),
-                )
-            };
-            BidReferences {
-                collection: reference(GiftCriteria::default())?,
-                model: traits
-                    .model
-                    .as_ref()
-                    .map(|id| {
-                        reference(GiftCriteria {
-                            models: vec![id.clone()],
-                            ..Default::default()
-                        })
-                    })
-                    .transpose()?,
-                backdrop: traits
-                    .backdrop
-                    .as_ref()
-                    .map(|id| {
-                        reference(GiftCriteria {
-                            backdrops: vec![id.clone()],
-                            ..Default::default()
-                        })
-                    })
-                    .transpose()?,
-                model_backdrop: traits
-                    .model
-                    .as_ref()
-                    .zip(traits.backdrop.as_ref())
-                    .map(|(m, b)| {
-                        reference(GiftCriteria {
-                            models: vec![m.clone()],
-                            backdrops: vec![b.clone()],
-                            ..Default::default()
-                        })
-                    })
-                    .transpose()?,
-                pattern: traits
-                    .pattern
-                    .as_ref()
-                    .map(|id| {
-                        reference(GiftCriteria {
-                            patterns: vec![id.clone()],
-                            ..Default::default()
-                        })
-                    })
-                    .transpose()?,
+        let scopes = [
+            Some(GiftCriteria::default()),
+            traits.model.as_ref().map(|id| GiftCriteria {
+                models: vec![id.clone()],
+                ..Default::default()
+            }),
+            traits.backdrop.as_ref().map(|id| GiftCriteria {
+                backdrops: vec![id.clone()],
+                ..Default::default()
+            }),
+            traits
+                .model
+                .as_ref()
+                .zip(traits.backdrop.as_ref())
+                .map(|(m, b)| GiftCriteria {
+                    models: vec![m.clone()],
+                    backdrops: vec![b.clone()],
+                    ..Default::default()
+                }),
+            traits.pattern.as_ref().map(|id| GiftCriteria {
+                patterns: vec![id.clone()],
+                ..Default::default()
+            }),
+        ];
+        let mut best = None;
+        let mut references = [None; 5];
+        let mut remaining = scopes.iter().flatten().count();
+        // Bids are price-ranked. Each scope takes its first compatible order.
+        for order in orders.iter() {
+            context.snapshot().check_cancelled()?;
+            if best.is_none() && matches_target(&order.target, target) {
+                best = Some(order);
             }
-        };
-        Ok(BestBidValuation { best, references })
+            if remaining > 0
+                && let GiftTarget::Criteria { criteria } = &order.target
+            {
+                for (scope, quote) in scopes.iter().zip(&mut references) {
+                    if quote.is_none() && scope.as_ref().is_some_and(|scope| criteria.covers(scope))
+                    {
+                        *quote = Some(order);
+                        remaining -= 1;
+                    }
+                }
+            }
+            if best.is_some() && remaining == 0 {
+                break;
+            }
+        }
+        let [collection, model, backdrop, model_backdrop, pattern] = std::array::from_fn(|index| {
+            scopes[index]
+                .as_ref()
+                .map(|_| BidQuote::from_order(references[index]))
+        });
+        Ok(BestBidValuation {
+            best: BidQuote::from_order(best),
+            references: BidReferences {
+                collection: collection.expect("collection scope always exists"),
+                model,
+                backdrop,
+                model_backdrop,
+                pattern,
+            },
+        })
     }
 }
 fn matches_target(bid: &GiftTarget, target: &ResolvedTarget) -> bool {

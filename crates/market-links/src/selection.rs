@@ -16,8 +16,6 @@ pub struct MarketSelection {
     pub sort: Option<GiftSort>,
     #[serde(default)]
     pub period: Option<Period>,
-    #[serde(default)]
-    pub gift: Option<GiftSlug>,
 }
 fn exact() -> BidMatch {
     BidMatch::All
@@ -30,7 +28,6 @@ impl MarketSelection {
             bid_match: exact(),
             sort: None,
             period: None,
-            gift: None,
         }
     }
     pub fn validate(&self) -> Result<()> {

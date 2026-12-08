@@ -18,6 +18,8 @@ const record = (value: unknown): value is Record<string, unknown> =>
 const text = (value: unknown): value is string => typeof value === "string";
 const count = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const pointerPath = (path: unknown): path is string =>
+  text(path) && path.startsWith("/") && !/~(?![01])/.test(path);
 /** Validate cached discovery before it controls rendering; no executable templates. */
 export function validateDefinitions(rows: ValuationStrategy[]) {
   if (
@@ -54,6 +56,25 @@ export function validateDefinitions(rows: ValuationStrategy[]) {
       new Set(display.fields.map((f) => f?.id)).size !== display.fields.length
     )
       throw new Error("Invalid valuation presentation definition");
+    const rules = row.result_display;
+    if (
+      rules !== undefined &&
+      (!record(rules) ||
+        !pointerPath(rules.path) ||
+        typeof rules.hide_errors !== "boolean" ||
+        typeof rules.compact !== "boolean" ||
+        !Array.isArray(rules.variants) ||
+        rules.variants.length > 32 ||
+        !rules.variants.every(
+          (variant) =>
+            record(variant) &&
+            text(variant.value) &&
+            (variant.title === undefined || text(variant.title)),
+        ) ||
+        new Set(rules.variants.map((variant) => variant.value)).size !==
+          rules.variants.length)
+    )
+      throw new Error("Invalid valuation result display rules");
     for (const field of display.fields) {
       if (
         !record(field) ||
@@ -61,10 +82,7 @@ export function validateDefinitions(rows: ValuationStrategy[]) {
         !/^[a-z][a-z0-9_]*$/.test(field.id) ||
         !text(field.label) ||
         typeof field.primary !== "boolean" ||
-        (field.path != null &&
-          (!text(field.path) ||
-            (field.path !== "" && !field.path.startsWith("/")) ||
-            /~(?![01])/.test(field.path))) ||
+        (field.path != null && field.path !== "" && !pointerPath(field.path)) ||
         !record(field.format) ||
         !["currency", "number"].includes(field.format.kind) ||
         (field.format.kind === "number" && !text(field.format.suffix)) ||
@@ -74,13 +92,7 @@ export function validateDefinitions(rows: ValuationStrategy[]) {
         throw new Error("Invalid valuation field definition");
     }
     for (const field of display.evidence) {
-      if (
-        !record(field) ||
-        !text(field.path) ||
-        !field.path.startsWith("/") ||
-        /~(?![01])/.test(field.path) ||
-        !text(field.label)
-      )
+      if (!record(field) || !pointerPath(field.path) || !text(field.label))
         throw new Error("Invalid valuation evidence definition");
     }
   }
@@ -138,6 +150,10 @@ export function presentResult(
     throw new Error("Valuation strategy definition changed");
   const error = "error" in result ? result.error : undefined;
   const data: unknown = "data" in result ? result.data : undefined;
+  const rules = strategy.result_display;
+  const variant = rules?.variants.find(
+    (variant) => variant.value === pointer(data, rules.path),
+  );
   const definitions = error
     ? [
         strategy.display.fields.find((f) => f.primary) ?? {
@@ -181,5 +197,11 @@ export function presentResult(
         const value = pointer(data, field.path);
         return count(value) || text(value) ? [`${value} ${field.label}`] : [];
       });
-  return { fields, evidence };
+  return {
+    fields,
+    evidence,
+    title: variant?.title ?? strategy.name,
+    visible:
+      !(error && rules?.hide_errors) && (!variant || variant.title != null),
+  };
 }

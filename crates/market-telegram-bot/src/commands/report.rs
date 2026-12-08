@@ -97,43 +97,25 @@ impl Report {
         let mut summaries = Vec::new();
         let mut refresh = refresh;
         for result in &self.value.results {
-            if result.strategy() == SalesMark::ID {
-                if let StrategyOutcome::Value(StrategyValuation::SalesMark(mark)) = result
-                    && mark.basis != SalesMarkBasis::FloorOnly
-                    && let Some(value) = mark.price.value()
-                {
-                    let label = if mark.basis == SalesMarkBasis::SalesOnly {
-                        "Comparable sales"
-                    } else {
-                        "Sales-informed mark"
-                    };
-                    let price = amount(value);
-                    html.push_str(&format!(
-                        "<p>{label} · <b>{}</b> {}</p>",
-                        escape(&price),
-                        self.icons.currency_html(self.value.currency_id.as_str()),
-                    ));
-                    lines.push(format!("{label} · {price} {}", self.value.currency_id));
-                }
+            let Some(summary) = result.summary_display(&self.value.currency_id) else {
                 continue;
-            }
-            let strategy_name =
-                strategy(result.strategy()).map_or(result.strategy(), |meta| meta.name);
-            let view = result.display(&self.value.currency_id);
-            let primary = view
-                .fields
-                .iter()
-                .filter(|field| field.primary)
-                .collect::<Vec<_>>();
-            for field in &primary {
-                let label = if primary.len() > 1 {
-                    format!("{strategy_name} · {}", field.label)
-                } else if result.strategy() == GiftFloor::ID || self.value.results.len() == 1 {
-                    "Estimate".to_owned()
+            };
+            for field in &summary.fields {
+                let label = if summary.fields.len() > 1 {
+                    format!("{} · {}", summary.title, field.label)
+                } else if !summary.compact
+                    && (result.strategy() == GiftFloor::ID || self.value.results.len() == 1)
+                {
+                    "Estimate".into()
                 } else {
-                    strategy_name.to_owned()
+                    summary.title.into()
                 };
                 let (value, value_html) = display(&field.value, &self.icons);
+                if summary.compact {
+                    html.push_str(&format!("<p>{} · <b>{value_html}</b></p>", escape(&label)));
+                    summaries.push(format!("{label} · {value}"));
+                    continue;
+                }
                 html.push_str(&format!(
                     "<p>{} <b>{}</b> {}</p>",
                     self.icons.html(ReportIcon::Estimate),

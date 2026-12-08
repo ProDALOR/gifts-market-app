@@ -87,7 +87,6 @@ const marker = "market.telegram.context";
 const sdk = "https://telegram.org/js/telegram-web-app.js";
 const keys = [
   "f",
-  "gift",
   "collection",
   "currency",
   "venue",
@@ -221,6 +220,8 @@ export function selectionTarget(selection: URLSearchParams) {
       : cleanSelection(selection);
   if (selection.get("page") === "portfolio")
     p.set("user", selection.get("user") || "");
+  else
+    for (const gift of selection.getAll("gift")) p.append("gift", gift);
   p.set("t", selection.get("page") === "portfolio" ? "portfolio" : "market");
   p.delete("page");
   return targetFromParams(p);

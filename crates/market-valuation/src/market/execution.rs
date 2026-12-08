@@ -34,47 +34,38 @@ impl ExecutionStatistics {
             Some(input.period().as_period()),
         );
         query.sort = Some(GiftSort::TimeDesc);
-        let mut token = String::new();
         let mut scanned = 0;
-        let mut budget = market_replica::catalog_read::ScanBudget::default();
-        loop {
-            budget.page()?;
-            let page = context.orders(&query, token)?;
-            scanned += page.data.len();
+        context.scan_orders(&query, None, |order| {
+            scanned += 1;
             if scanned > MAX_OBSERVATIONS {
                 return Err(ValuationError::capacity(
                     "execution observation budget exceeded; shorten the period",
                 ));
             }
-            for order in page.data {
-                context.snapshot().check_cancelled()?;
-                if !eligible(&order, target) {
-                    continue;
-                }
-                result.prices.push(order.price.clone());
-                if let GiftTarget::Gift { gift } = &order.target {
-                    gifts.insert(gift.id.clone());
-                }
-                venues.insert(order.book.venue_id.clone());
-                let time = order.executed_at.expect("checked execution time");
-                result.evidence.first_execution = Some(
-                    result
-                        .evidence
-                        .first_execution
-                        .map_or(time, |old| old.min(time)),
-                );
-                result.evidence.last_execution = Some(
-                    result
-                        .evidence
-                        .last_execution
-                        .map_or(time, |old| old.max(time)),
-                );
+            if !eligible(&order, target) {
+                return Ok(());
             }
-            if page.next_page_token.is_empty() {
-                break;
+            let order = order.into_data();
+            result.prices.push(order.price);
+            if let GiftTarget::Gift { gift } = order.target {
+                gifts.insert(gift.id);
             }
-            token = page.next_page_token;
-        }
+            venues.insert(order.book.venue_id);
+            let time = order.executed_at.expect("checked execution time");
+            result.evidence.first_execution = Some(
+                result
+                    .evidence
+                    .first_execution
+                    .map_or(time, |old| old.min(time)),
+            );
+            result.evidence.last_execution = Some(
+                result
+                    .evidence
+                    .last_execution
+                    .map_or(time, |old| old.max(time)),
+            );
+            Ok(())
+        })?;
         result.prices.sort_unstable_by_key(Amount::decimal);
         result.evidence.executions = result.prices.len() as u32;
         result.evidence.gifts = gifts.len() as u32;

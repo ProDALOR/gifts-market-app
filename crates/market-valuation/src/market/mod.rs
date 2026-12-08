@@ -175,7 +175,7 @@ impl StrategyValuation {
         }
     }
 }
-/// Public computation failures; storage retries and actor identities stay internal.
+/// Public computation failures with an optional retry delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
@@ -208,6 +208,9 @@ impl From<ValuationErrorCode> for StrategyFailureCode {
 impl From<ValuationError> for StrategyFailure {
     fn from(error: ValuationError) -> Self {
         let code = StrategyFailureCode::from(error.code());
+        let retry_after_ms = error
+            .retry_after()
+            .map(|delay| u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1));
         let message = if code == StrategyFailureCode::Unavailable {
             tracing::debug!(
                 reason = error.message(),
@@ -217,7 +220,11 @@ impl From<ValuationError> for StrategyFailure {
         } else {
             error.message().to_owned()
         };
-        Self { code, message }
+        Self {
+            code,
+            message,
+            retry_after_ms,
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +232,21 @@ impl From<ValuationError> for StrategyFailure {
 pub struct StrategyFailure {
     pub code: StrategyFailureCode,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u32>,
+}
+impl StrategyFailure {
+    pub(super) fn retry_delay(&self) -> Option<std::time::Duration> {
+        self.retry_after_ms
+            .map(|ms| std::time::Duration::from_millis(ms.into()))
+            .or_else(|| {
+                matches!(
+                    self.code,
+                    StrategyFailureCode::Unavailable | StrategyFailureCode::TimedOut
+                )
+                .then_some(std::time::Duration::from_secs(5))
+            })
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -261,14 +283,29 @@ impl StrategyOutcome {
         };
         let display =
             crate::strategy(self.strategy()).map_or(FALLBACK, |metadata| metadata.display);
+        let (data, error) = self.display_input();
+        display.render(&data, error, currency, false)
+    }
+    pub fn summary_display(&self, currency: &CurrencyId) -> Option<crate::ValuationSummary> {
+        let metadata = crate::strategy(self.strategy())?;
+        let (data, error) = self.display_input();
+        let title = match metadata.result_display {
+            Some(rules) => rules.title(metadata.name, &data, error.is_some())?,
+            None => metadata.name,
+        };
+        Some(crate::ValuationSummary {
+            title,
+            fields: metadata.display.render(&data, error, currency, true).fields,
+            compact: metadata.result_display.is_some_and(|rules| rules.compact),
+        })
+    }
+    fn display_input(&self) -> (serde_json::Value, Option<&str>) {
         match self {
             Self::Value(value) => {
-                let value = serde_json::to_value(value).expect("typed valuation serializes");
-                display.render(&value["data"], None, currency)
+                let mut value = serde_json::to_value(value).expect("typed valuation serializes");
+                (value["data"].take(), None)
             }
-            Self::Error { error, .. } => {
-                display.render(&serde_json::Value::Null, Some(&error.message), currency)
-            }
+            Self::Error { error, .. } => (serde_json::Value::Null, Some(&error.message)),
         }
     }
 }

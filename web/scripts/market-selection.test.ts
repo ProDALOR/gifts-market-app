@@ -30,7 +30,7 @@ test("Rust and TypeScript share the readable grammar, escaping and legacy fixtur
     assert.deepEqual(selectionFromParams(selectionParams(s)), s, f.name);
     const choice = selectionChoice(s);
     assert.deepEqual(
-      choiceSelection(choice, s.gift ?? undefined).filters,
+      choiceSelection(choice).filters,
       s.filters,
     );
   }

@@ -505,7 +505,7 @@ async fn strategy_display_preserves_typed_values_precision_and_structured_unavai
     output.model_floor.price = ValuationMetric::Value {
         value: Amount::new("10000000000000000.000000001").unwrap(),
     };
-    output.backdrop_multiplier = ValuationMetric::Unavailable {
+    output.backdrop_floor.price = ValuationMetric::Unavailable {
         error: ValuationIssue {
             code: ValuationIssueCode::NotEnoughData,
             message: "More observations are needed".into(),
@@ -523,6 +523,9 @@ async fn strategy_display_preserves_typed_values_precision_and_structured_unavai
         .map(|field| field.id)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(ids.len(), display.fields.len());
+    assert!(!ids.contains("model_multiplier"));
+    assert!(!ids.contains("backdrop_multiplier"));
+    assert!(output.backdrop_multiplier.value().is_some());
     assert_eq!(
         display.fields.iter().filter(|field| field.primary).count(),
         1
@@ -541,7 +544,7 @@ async fn strategy_display_preserves_typed_values_precision_and_structured_unavai
         label,
         message,
         detail,
-    } = &field("backdrop_multiplier").value
+    } = &field("backdrop_floor").value
     else {
         panic!("error");
     };

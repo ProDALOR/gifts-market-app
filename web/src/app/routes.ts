@@ -4,7 +4,7 @@ import {
   selectionFromParams,
   selectionHref,
 } from "../market-selection.ts";
-import { mergeTargetParams } from "../targets.ts";
+import { mergeTargetParams, normalizeLinkCurrency } from "../targets.ts";
 import { cleanSelection, launchTarget } from "../telegram.ts";
 import type { TelegramContext } from "../telegram.ts";
 import {
@@ -87,7 +87,6 @@ export function lastViewHref(url: URL): string | undefined {
     } else if (route.page === "portfolio") {
       portfolioFiltersFromParams(params);
     } else {
-      params.delete("gift");
       selectionFromParams(params);
     }
     return selectionHref(path, params);
@@ -134,20 +133,12 @@ export function initialLocation(
   if (launch?.type === "portfolio")
     route = { page: "portfolio", user: launch.target.user_id };
   if (launch?.type === "feed") route = { page: "feed" };
-  const directGift = direct.get("gift");
-  const unscopedGift =
-    route.page === "market" &&
-    !direct.get("f") &&
-    !direct.has("collection") &&
-    !direct.has("filters") &&
-    directGift
-      ? giftSlugFromInput(directGift)
-      : undefined;
-  if (launch?.type === "gift" || unscopedGift)
-    route = {
-      page: "gift",
-      slug: launch?.type === "gift" ? launch.slug : unscopedGift,
-    };
+  if (launch?.type === "gift") route = { page: "gift", slug: launch.slug };
+  if (route.page === "market" && direct.has("gift")) {
+    const gifts = direct.getAll("gift");
+    const slug = gifts.length === 1 && giftSlugFromInput(gifts[0]);
+    route = slug ? { page: "gift", slug } : { page: "gift", invalidGift: true };
+  }
   const saved = savedView(url, last);
   const resume =
     saved &&
@@ -167,7 +158,12 @@ export function initialLocation(
   }
   const restored = launch ? mergeTargetParams(direct, launch) : direct;
   const params = pageParams(route.page, restored);
-  const currency = direct.get("currency") || params.get("currency") || "GRAM";
+  const selectedCurrency =
+    direct.get("currency") || params.get("currency") || "GRAM";
+  const currency =
+    route.page === "gift"
+      ? normalizeLinkCurrency(selectedCurrency)
+      : selectedCurrency;
   if (route.page !== "market") params.set("currency", currency);
   const href = selectionHref(
     pagePath(route.page, route.user, route.slug),

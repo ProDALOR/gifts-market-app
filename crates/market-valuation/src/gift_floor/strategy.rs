@@ -13,8 +13,9 @@ impl Strategy for GiftFloor {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
+        let context = reads.primary;
         let (stats, pair) = Self::floors(input, context)?;
         let mut report = stats.report(&input.traits, pair);
         report.observed_at = Some(context.snapshot().observed_at());

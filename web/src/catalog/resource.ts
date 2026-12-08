@@ -7,6 +7,7 @@ export type Query<T> = (
 export class CatalogResource<T> {
   value?: T;
   revision?: string;
+  loadedAt?: number;
   error = "";
   loading = false;
   active = false;
@@ -35,10 +36,11 @@ export class CatalogResource<T> {
         (this.checkedTarget && this.checked === this.target))
     );
   }
-  setTarget(value: string | null) {
-    if (this.hasTarget && this.target === value) return;
+  setTarget(value: string | null | undefined) {
+    if (this.target === value && this.hasTarget === (value !== undefined))
+      return;
     this.target = value;
-    this.hasTarget = true;
+    this.hasTarget = value !== undefined;
     this.blocked = false;
     this.failures = 0;
     this.error = "";
@@ -105,6 +107,7 @@ export class CatalogResource<T> {
         if (moved && revision !== this.target) return;
         this.value = value;
         this.revision = revision;
+        this.loadedAt = Date.now();
         this.checked = this.target;
         this.checkedTarget = this.hasTarget;
         this.error = "";

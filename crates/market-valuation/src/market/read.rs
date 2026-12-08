@@ -29,7 +29,7 @@ impl ValuationRead {
             previous.filter(|previous| previous.external_gift == input.external_gift)
         {
             let due = tokio::time::Instant::now() >= previous.deadline();
-            let deadline = if due && transient(&previous.report.results) {
+            let deadline = if due && retry_delay(&previous.report.results).is_some() {
                 None
             } else {
                 previous.reads.current(snapshot)?
@@ -106,17 +106,18 @@ fn retry_deadline(
     results: &[StrategyOutcome],
     deadline: tokio::time::Instant,
 ) -> tokio::time::Instant {
-    if transient(results) {
-        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-    } else {
-        deadline
-    }
-}
-fn transient(results: &[StrategyOutcome]) -> bool {
-    results.iter().any(|result| {
-        matches!(result, StrategyOutcome::Error {error,..}
-        if matches!(error.code, StrategyFailureCode::Unavailable | StrategyFailureCode::TimedOut))
+    retry_delay(results).map_or(deadline, |delay| {
+        deadline.min(tokio::time::Instant::now() + delay)
     })
+}
+fn retry_delay(results: &[StrategyOutcome]) -> Option<std::time::Duration> {
+    results
+        .iter()
+        .filter_map(|result| match result {
+            StrategyOutcome::Error { error, .. } => error.retry_delay(),
+            StrategyOutcome::Value(_) => None,
+        })
+        .min()
 }
 
 #[cfg(test)]
@@ -135,6 +136,7 @@ mod tests {
                 error: StrategyFailure {
                     code,
                     message: "Try later".into(),
+                    retry_after_ms: None,
                 },
             }];
             assert_eq!(
@@ -155,9 +157,20 @@ mod tests {
                 error: StrategyFailure {
                     code,
                     message: "Unavailable calculation".into(),
+                    retry_after_ms: None,
                 },
             }];
             assert_eq!(retry_deadline(&outcomes, normal), normal);
         }
+        let delay = std::time::Duration::from_millis(2500);
+        let error = StrategyFailure::from(
+            ValuationError::not_enough_data("Delayed snapshot is warming up").retry_in(delay),
+        );
+        assert_eq!(error.retry_after_ms, Some(2500));
+        let outcomes = [StrategyOutcome::Error {
+            strategy: StrategyId::new("gift_floor").unwrap(),
+            error,
+        }];
+        assert_eq!(retry_deadline(&outcomes, normal), now + delay);
     }
 }

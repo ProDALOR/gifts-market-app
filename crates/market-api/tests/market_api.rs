@@ -1800,7 +1800,11 @@ async fn gift_queries_share_rest_and_websocket_reports_without_repeated_context(
     assert_eq!(reference["purpose"], "reference");
     assert_eq!(reference["snapshot"], serde_json::json!({"type":"live"}));
     assert_eq!(reference["display"]["fields"][0]["path"], "");
-    assert_eq!(metadata["display"]["fields"].as_array().unwrap().len(), 10);
+    let fields = metadata["display"]["fields"].as_array().unwrap();
+    for ratio in ["model_multiplier", "backdrop_multiplier"] {
+        assert!(fields.iter().all(|field| field["id"] != ratio));
+        assert!(result["data"][ratio]["value"].is_string());
+    }
     assert_eq!(metadata["display"]["fields"][0]["id"], "final_mark");
     assert_eq!(metadata["display"]["fields"][0]["format"]["decimals"], 2);
     for key in ["revision", "sync", "data", "strategy"] {

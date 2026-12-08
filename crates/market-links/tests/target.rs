@@ -43,6 +43,24 @@ fn standalone_gift_links_round_trip_with_optional_currency() {
     );
 }
 #[test]
+fn legacy_market_gift_links_normalize_before_building_a_selection() {
+    let target = Target::parse_text("Gift-123 XTR", 7).unwrap();
+    let legacy = "market-bids__ci-unrelated__currency-XTR__gift-Gift-123";
+    assert_eq!(Target::from_launch(legacy).unwrap(), target);
+    let old =
+        url::Url::parse("https://app.example/?gift=Gift-123&f=c%3Dunrelated&currency=XTR").unwrap();
+    assert_eq!(Target::from_url(&old).unwrap(), target);
+    assert_eq!(
+        Target::parse_text("market f=c=unrelated gift=Gift-123 currency=XTR", 7).unwrap(),
+        target
+    );
+    assert_eq!(
+        target.launch(512).unwrap().as_deref(),
+        Some("gift-Gift-123__currency-XTR")
+    );
+    assert!(Target::from_launch("market-asks__gift-Gift-1__gift-Gift-2").is_err());
+}
+#[test]
 fn retired_launches_are_rejected() {
     for payload in [
         "t_dD1naWZ0JmdpZnQ9R2lmdC0x",

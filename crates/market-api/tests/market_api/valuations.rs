@@ -34,6 +34,7 @@ async fn gift_floor_warms_up_without_live_fallback_and_rest_ws_keep_quotes_live(
     )
     .await;
     assert_eq!(rest["results"][0]["error"]["code"], "not_enough_data");
+    assert_eq!(rest["results"][0]["error"]["retry_after_ms"], 5000);
     assert!(rest["results"][1]["data"]["value"].is_string());
     assert_eq!(rest["results"][2]["data"]["best"]["value"], "1");
     let web_dir = peer._directory.path().join("web");
@@ -65,6 +66,7 @@ async fn gift_floor_warms_up_without_live_fallback_and_rest_ws_keep_quotes_live(
     )
     .await;
     assert_eq!(rest["results"][0]["data"]["final_mark"]["value"], "6");
+    assert!(rest["results"][0].get("error").is_none());
     bid_filters::send(
         &mut socket,
         serde_json::json!({"type":"request","id":"warm","method":"valuation.query","params":query}),

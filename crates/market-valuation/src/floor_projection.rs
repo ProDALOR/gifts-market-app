@@ -58,8 +58,9 @@ impl Strategy for CatalogFloor {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
+        let context = reads.primary;
         let request = input.selection();
         let mut collections = Vec::with_capacity(request.collection_ids.len());
         for collection in &request.collection_ids {
@@ -81,7 +82,7 @@ impl Strategy for CatalogFloor {
                         floor: if book.known_models.contains(&pair.model_id)
                             && book.known_backdrops.contains(&pair.backdrop_id)
                         {
-                            book.pair_floor(context.snapshot(), &pair.model_id, &pair.backdrop_id)?
+                            context.pair_floor(collection, &pair.model_id, &pair.backdrop_id)?
                         } else {
                             FloorValuation {
                                 price: market::unavailable(

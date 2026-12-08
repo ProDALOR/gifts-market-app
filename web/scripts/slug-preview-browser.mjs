@@ -7,28 +7,10 @@ import { createServer } from "vite";
 import { chromium } from "playwright";
 import { floorReport } from "./valuation-fixture.mjs";
 const cacheDir = await mkdtemp(join(tmpdir(), "slug-preview-"));
-const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/src/style.css"></head><body><div id="fixture"></div><script type="module">
-import React,{useState} from 'react';import{createRoot}from'react-dom/client';
-import{SlugDetails}from'/src/orderbook/slug-details.tsx';import{FloorsProvider}from'/src/valuation/floors.tsx';
-const options=new Map([['m',{id:'m',kind:'model',name:'ExtraordinarilyLongModelNameWithoutBreaks',rarity:{kind:'percentage',permille:5},media:null}],['b',{id:'b',kind:'backdrop',name:'Backdrop',rarity:{kind:'percentage',permille:20},palette:{center:'#70a0bb',edge:'#527e9c',pattern:'#345678'}}]]);const names=new Map([['c','Gift']]);
-function App(){const[slug,setSlug]=useState('Gift-1'),[subject,onGift]=useState();window.choose=setSlug;return React.createElement(FloorsProvider,{currency:'GRAM',collection:'c',collections:['c'],order:subject},slug&&React.createElement(SlugDetails,{slug,collection:'c',currency:'GRAM',options,names,onGift,close:()=>setSlug('')}));}
-createRoot(document.getElementById('fixture')).render(React.createElement(App));</script></body></html>`;
 const server = await createServer({
   root: fileURLToPath(new URL("..", import.meta.url)),
   cacheDir,
   server: { host: "127.0.0.1", port: 0 },
-  plugins: [
-    {
-      name: "slug-preview",
-      configureServer(server) {
-        server.middlewares.use(async (req, res, next) => {
-          if (req.url !== "/__slug") return next();
-          res.setHeader("Content-Type", "text/html");
-          res.end(await server.transformIndexHtml(req.url, html));
-        });
-      },
-    },
-  ],
 });
 let browser;
 try {
@@ -96,27 +78,84 @@ try {
     }),
   );
   await page.route("**/telegram", (route) => route.fulfill({ json: {} }));
-  await page.route("**/catalog", (route) =>
-    route.fulfill({ json: { collections: [], venues: [], currencies: [], books: [] } }),
-  );
-  await page.route((url) => url.pathname.startsWith("/collections/"), (route) => {
-    collectionReads.push(new URL(route.request().url()).pathname);
+  const collection = {
+    id: "c",
+    name: "Catalog gift",
+    slug: "Gift",
+    preview: null,
+  };
+  let directoryReads = 0;
+  await page.route("**/catalog", (route) => {
+    directoryReads++;
     return route.fulfill({
+      headers: { etag: '"d1"' },
       json: {
-        collection: { id: "c", name: "Catalog gift", slug: "Gift", preview: null },
-        models: [{ id: "m", name: "Catalog model", media: null }],
-        backdrops: [{ id: "b", name: "Catalog backdrop" }],
-        patterns: [],
+        collections: [collection],
+        venues: [{ id: "getgems", name: "Getgems" }],
+        currencies: [{ id: "GRAM", name: "GRAM" }],
+        books: [
+          { collection_id: "c", currency_id: "GRAM", venue_id: "getgems" },
+        ],
       },
     });
   });
+  await page.route(
+    (url) => url.pathname.startsWith("/collections/"),
+    (route) => {
+      collectionReads.push(new URL(route.request().url()).pathname);
+      return route.fulfill({
+        headers: { etag: '"c1"' },
+        json: {
+          collection,
+          models: [
+            {
+              id: "m",
+              name: "ExtraordinarilyLongModelNameWithoutBreaks",
+              media: null,
+              rarity: { kind: "percentage", permille: 5 },
+            },
+          ],
+          backdrops: [
+            {
+              id: "b",
+              name: "Backdrop",
+              rarity: { kind: "percentage", permille: 20 },
+              palette: {
+                center: "#70a0bb",
+                edge: "#527e9c",
+                pattern: "#345678",
+              },
+            },
+          ],
+          patterns: [],
+        },
+      });
+    },
+  );
   await page.routeWebSocket("**/ws", (socket) => {
-    socket.send(JSON.stringify({ type: "market.status", status: "available" }));
+    socket.send(
+      JSON.stringify({ type: "market.status", status: "available" }),
+    );
     socket.onMessage((message) => {
       const command = JSON.parse(String(message));
       if (command.type.endsWith(".watch")) watched.push(command.type);
       if (command.type === "cancel") {
         cancelled.push(command.id);
+        return;
+      }
+      if (command.type === "catalog.watch") {
+        socket.send(
+          JSON.stringify({
+            type: "catalog.versions",
+            id: command.id,
+            versions: {
+              directory: "d1",
+              collections: Object.fromEntries(
+                command.collection_ids.map((id) => [id, "c1"]),
+              ),
+            },
+          }),
+        );
         return;
       }
       if (command.type === "valuation.watch") {
@@ -252,16 +291,27 @@ try {
       else send();
     });
   });
-  await page.goto(
-    `http://127.0.0.1:${server.httpServer.address().port}/__slug`,
-  );
-  await page.waitForFunction(() =>
-    document.querySelector('[role="dialog"],dialog'),
-  );
+  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  const input = page.getByRole("textbox", { name: "Telegram gift link" });
+  const openGift = page.getByRole("button", {
+    name: "Open gift",
+    exact: true,
+  });
+  const anotherGift = page.getByRole("link", {
+    name: "Another gift",
+    exact: true,
+  });
+  const choose = async (slug) => {
+    await anotherGift.click();
+    await input.fill(slug);
+    await openGift.click();
+  };
+  await page.goto(`${origin}/gift/Gift-1`);
+  await anotherGift.waitFor();
   for (let n = 0; n < 100 && !held; n++) await page.waitForTimeout(10);
   assert.ok(held);
-  await page.evaluate(() => window.choose("Gift-2"));
-  await page.getByText("#2", { exact: true }).waitFor();
+  await choose("Gift-2");
+  await page.getByRole("heading", { name: "Catalog gift #2" }).waitFor();
   assert.ok(
     cancelled.includes(held.id),
     "switching gift cancels the old request",
@@ -277,13 +327,8 @@ try {
   ]) {
     await page.setViewportSize(viewport);
     await page.waitForTimeout(200);
-    const dialog = page.locator("dialog");
-    assert.ok(await dialog.isVisible());
-    assert.ok(
-      await page
-        .getByRole("button", { name: "Close details", exact: true })
-        .isVisible(),
-    );
+    const details = page.locator(".gift-page-details");
+    assert.ok(await details.isVisible());
     assert.equal(
       await page.getByText("Ask price", { exact: true }).count(),
       0,
@@ -291,7 +336,7 @@ try {
     );
     assert.equal(await page.locator(".valuation-primary-result").count(), 1);
     assert.equal(
-      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      await details.evaluate((el) => el.scrollWidth <= el.clientWidth),
       true,
       "Details fit the viewport",
     );
@@ -322,7 +367,9 @@ try {
         .count(),
       0,
     );
-    await page.screenshot({ path: `/tmp/slug-preview-${viewport.width}.png` });
+    await page.screenshot({
+      path: `/tmp/slug-preview-${viewport.width}.png`,
+    });
   }
   assert.equal(
     queries.length,
@@ -375,12 +422,13 @@ try {
       ),
     );
   }
-  await page.evaluate(() => window.choose("Gift-3"));
+  await choose("Gift-3");
   await page.getByText("#3", { exact: true }).waitFor();
   await summary.click();
-  for (let n = 0; n < 100 && !pendingSales; n++) await page.waitForTimeout(10);
+  for (let n = 0; n < 100 && !pendingSales; n++)
+    await page.waitForTimeout(10);
   assert.ok(pendingSales);
-  await page.evaluate(() => window.choose("Gift-4"));
+  await choose("Gift-4");
   await page.getByText("#4", { exact: true }).waitFor();
   assert.ok(
     cancelled.includes(pendingSales.id),
@@ -390,43 +438,44 @@ try {
   await summary.click();
   await sales.getByText("#4", { exact: true }).waitFor();
   assert.equal(await sales.getByText("#3", { exact: true }).count(), 0);
-  await page
-    .getByRole("button", { name: "Close details", exact: true })
-    .click();
-  await page.waitForTimeout(200);
-  assert.equal(await page.locator("dialog").count(), 0);
-  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   const mark = queries.length;
   const startSales = salesQueries.length;
-  const startWatches = watched.length;
-  let directoryReads = 0;
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/catalog") directoryReads++;
-  });
-  await page.goto(`${origin}/gift`);
-  const input = page.getByRole("textbox", { name: "Telegram gift link" });
+  await anotherGift.click();
   await input.fill("https://not-telegram.test/nft/Gift-42");
-  await page.getByRole("button", { name: "Open gift", exact: true }).click();
-  await page.getByRole("alert").filter({ hasText: "Enter a Telegram gift link" }).waitFor();
+  await openGift.click();
+  await page
+    .getByRole("alert")
+    .filter({ hasText: "Enter a Telegram gift link" })
+    .waitFor();
   assert.equal(queries.length, mark, "invalid input sends no request");
   await input.fill("https://t.me/nft/Gift-00042?source=chat");
-  await page.getByRole("button", { name: "Open gift", exact: true }).click();
+  await openGift.click();
   await page.getByRole("heading", { name: "Catalog gift #42" }).waitFor();
   assert.equal(new URL(page.url()).pathname, "/gift/Gift-42");
   assert.equal(queries[mark].params.target.gift, "Gift-42");
   assert.deepEqual(collectionReads, ["/collections/c"]);
   assert.equal(directoryReads, 0, "a gift does not load the market catalog");
-  assert.equal(await page.locator("dialog, .market-shell, .app-navigation").count(), 0);
-  assert.ok(!watched.slice(startWatches).some((type) => ["orders.watch", "catalog.watch"].includes(type)));
+  assert.equal(
+    await page.locator("dialog, .market-shell, .app-navigation").count(),
+    0,
+  );
+  assert.ok(
+    !watched.some((type) => ["orders.watch", "catalog.watch"].includes(type)),
+  );
   assert.equal(salesQueries.length, startSales, "history waits until opened");
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 844 });
-    assert.ok(await page.locator(".gift-page").evaluate(
-      (el) => el.scrollWidth <= el.clientWidth,
-    ));
+    assert.ok(
+      await page
+        .locator(".gift-page")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth),
+    );
   }
   await page.locator(".detail-sales summary").click();
-  await page.locator(".detail-sales").getByText("#42", { exact: true }).waitFor();
+  await page
+    .locator(".detail-sales")
+    .getByText("#42", { exact: true })
+    .waitFor();
   assert.equal(salesQueries.length, startSales + 1);
   const market = page.getByRole("link", { name: "Open Market", exact: true });
   assert.equal(
@@ -434,17 +483,42 @@ try {
     "c=c",
   );
   await market.click();
-  await page.waitForURL(`${origin}/?*`);
+  await page.locator(".market-results").waitFor();
+  assert.deepEqual(
+    collectionReads,
+    ["/collections/c"],
+    "Market reuses the existing catalog",
+  );
   await page.goBack();
   await page.getByRole("heading", { name: "Catalog gift #42" }).waitFor();
-  await page.goto(`${origin}/?tgWebAppStartParam=gift-Gift-43__currency-XTR`);
+  assert.deepEqual(
+    collectionReads,
+    ["/collections/c"],
+    "Back reuses the same entry",
+  );
+  const directories = directoryReads;
+  await page.goto(
+    `${origin}/?tgWebAppStartParam=market-bids__ci-wrong__gift-Gift-43__currency-XTR`,
+  );
   await page.getByRole("heading", { name: "Catalog gift #43" }).waitFor();
   assert.equal(new URL(page.url()).pathname, "/gift/Gift-43");
   assert.equal(new URL(page.url()).search, "?currency=XTR");
   assert.equal(queries.at(-1).params.currency_id, "XTR");
+  await page.goto(`${origin}/?gift=Gift-44&collection=wrong`);
+  await page.getByRole("heading", { name: "Catalog gift #44" }).waitFor();
+  assert.equal(new URL(page.url()).pathname, "/gift/Gift-44");
+  assert.equal(directoryReads, directories, "old links never mount Market");
+  await page.evaluate(() => {
+    history.replaceState(history.state, "", "/?gift=Gift-45&f=c%3Dwrong");
+    history.pushState(history.state, "", "/gift/Gift-44");
+    history.back();
+  });
+  await page.getByRole("heading", { name: "Catalog gift #45" }).waitFor();
+  assert.equal(new URL(page.url()).pathname, "/gift/Gift-45");
+  assert.equal(directoryReads, directories, "Back also normalizes old links");
   assert.deepEqual(errors, []);
   console.log(
-    "Slug previews: modal and standalone layouts, Telegram links, scoped requests, sales, cache, USD and cancellation passed",
+    "Slug previews: link migration, one catalog across views, sales, USD and cancellation passed",
   );
 } finally {
   await browser?.close();

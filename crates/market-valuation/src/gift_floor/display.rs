@@ -9,8 +9,6 @@ pub(super) const DISPLAY: DisplayDefinition = DisplayDefinition {
         F::currency("model_premium", "Model premium", None),
         F::currency("backdrop_premium", "Backdrop premium", None),
         F::currency("additive_estimate", "Additive estimate", None),
-        F::number("model_multiplier", "Model multiplier", "×", Some(2)),
-        F::number("backdrop_multiplier", "Backdrop multiplier", "×", Some(2)),
     ],
     evidence: &[E {
         path: "/collection_floor/count",

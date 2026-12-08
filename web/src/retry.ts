@@ -12,6 +12,15 @@ export function retryableCode(code: string) {
     "timed_out",
   ].includes(code);
 }
+export function strategyRetryDelay(error: {
+  code: string;
+  retry_after_ms?: number | null;
+}) {
+  if (error.retry_after_ms != null) return error.retry_after_ms;
+  return error.code === "unavailable" || error.code === "timed_out"
+    ? 0
+    : undefined;
+}
 /** Bounded exponential retry with jitter; never used for successful catalog reads. */
 export function retryDelay(attempt: number, random = Math.random) {
   return Math.min(

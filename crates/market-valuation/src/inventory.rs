@@ -95,6 +95,7 @@ impl crate::ValuationHandle {
                             .map_err(|message| crate::StrategyFailure {
                                 code: crate::StrategyFailureCode::NotFound,
                                 message,
+                                retry_after_ms: None,
                             }),
                     );
                 }

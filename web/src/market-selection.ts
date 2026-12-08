@@ -144,7 +144,6 @@ export function selectionFromParams(params: URLSearchParams): MarketSelection {
     "max",
     "from",
     "until",
-    "gift",
   ];
   for (const key of keys)
     if (params.getAll(key).length > 1)
@@ -192,7 +191,6 @@ export function selectionFromParams(params: URLSearchParams): MarketSelection {
     bid_match: match,
     sort: (sort as MarketSelection["sort"]) ?? null,
     period: null,
-    gift: get("gift") ?? null,
   };
   if (!params.has("f") && get("filters")) {
     const old = JSON.parse(get("filters")!) as Record<string, unknown>;
@@ -248,12 +246,6 @@ export function selectionFromParams(params: URLSearchParams): MarketSelection {
     4096
   )
     return fail("Market selection is too large");
-  if (selection.gift) {
-    const m = /^([A-Za-z0-9]{1,128})-([0-9]+)$/.exec(selection.gift);
-    if (!m || Number(m[2]) < 1 || Number(m[2]) > 4294967295)
-      return fail("Invalid gift slug");
-    selection.gift = `${m[1]}-${Number(m[2])}`;
-  }
   return selection;
 }
 export function selectionParams(selection: MarketSelection): URLSearchParams {
@@ -279,7 +271,6 @@ export function selectionParams(selection: MarketSelection): URLSearchParams {
     p.set("max", selection.filters.price.max);
   if (selection.period?.from) p.set("from", selection.period.from);
   if (selection.period?.until) p.set("until", selection.period.until);
-  if (selection.gift) p.set("gift", selection.gift);
   if (encoder.encode(p.toString()).length > MAX_SELECTION_BYTES)
     return fail("Market selection is too large");
   return p;
@@ -330,10 +321,7 @@ export function selectionChoice(selection: MarketSelection): MarketChoice {
     number: f.number,
   };
 }
-export function choiceSelection(
-  choice: MarketChoice,
-  gift?: string,
-): MarketSelection {
+export function choiceSelection(choice: MarketChoice): MarketSelection {
   return {
     filters: {
       collection_id: choice.collection || undefined,
@@ -360,7 +348,6 @@ export function choiceSelection(
       choice.from || choice.until
         ? { from: choice.from || null, until: choice.until || null }
         : null,
-    gift: gift ?? null,
   };
 }
 

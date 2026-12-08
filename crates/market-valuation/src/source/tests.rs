@@ -8,52 +8,38 @@ use market_hub_protocol::wire as w;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 #[tokio::test]
-async fn dependency_checks_use_revisions_then_a_bounded_worker_and_memoize_success() {
+async fn pinned_dependency_checks_distinguish_relevant_metadata() {
     let (_dir, mut writer) = fixture();
-    let data = MarketDataService::start(writer.reader(), 1, 1)
+    let runtime =
+        market_replica::ReadRuntime::new(writer.reader(), 1, CancellationToken::new()).unwrap();
+    let source = ValuationSource::new(runtime.handle());
+    let deps = source
+        .prepare(|snapshot| snapshot.dependencies([], &CurrencyId::from("GRAM"), &[]))
         .await
-        .unwrap();
-    let deps = data
-        .reader
-        .snapshot()
         .unwrap()
-        .dependencies([], &CurrencyId::from("GRAM"), &[GiftTraitKind::Model], &[])
         .unwrap();
-    let held = data.reader.executor.budget().wait().await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), data.reader.is_current(&deps))
-            .await
-            .unwrap()
-    );
-    writer
-        .apply(w::Batch {
-            cursor: "metadata".into(),
-            changes: vec![entity(w::entity::Entity::Currency(w::Currency {
-                id: "XTR".into(),
-                name: "Stars".into(),
-                decimals: 0,
-            }))],
-        })
-        .unwrap();
-    let mut validation = Box::pin(data.reader.is_current(&deps));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut validation)
-            .await
-            .is_err()
-    );
-    assert!(data.handle.status().await.unwrap().ready);
-    drop(held);
-    assert!(validation.await);
-    let held = data.reader.executor.budget().wait().await.unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), data.reader.is_current(&deps))
-            .await
-            .unwrap()
-    );
-    drop(held);
-    let stop = CancellationToken::new();
-    stop.cancel();
-    data.task.run(stop).await.unwrap();
+    for (id, expected) in [("XTR", true), ("GRAM", false)] {
+        writer
+            .apply(w::Batch {
+                cursor: format!("metadata-{id}"),
+                changes: vec![entity(w::entity::Entity::Currency(w::Currency {
+                    id: id.into(),
+                    name: format!("{id} updated"),
+                    decimals: 0,
+                }))],
+            })
+            .unwrap();
+        let deps = deps.clone();
+        assert_eq!(
+            source
+                .prepare(move |snapshot| snapshot.dependencies_data_current(&deps))
+                .await
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+    }
+    runtime.shutdown().await;
 }
 #[tokio::test]
 async fn ask_traversal_continues_after_an_empty_eligible_page_and_stays_pinned() {

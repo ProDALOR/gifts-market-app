@@ -2,7 +2,7 @@
 mod display;
 pub use display::{
     DisplayDefinition, DisplayField, DisplayValue, EvidenceDefinition, FieldDefinition,
-    FieldFormat, ValuationDisplay,
+    FieldFormat, ResultDisplay, ResultDisplayVariant, ValuationDisplay, ValuationSummary,
 };
 pub mod gift_floor;
 pub use gift_floor::{GiftFloor, GiftFloorBasis, GiftFloorValuation};
@@ -15,8 +15,8 @@ mod strategy;
 pub use best_bid::{BestBid, BestBidValuation, BidOrder, BidQuote, BidReferences};
 pub use market_replica::SnapshotPolicy;
 pub use strategy::{
-    Strategy, StrategyMetadata, StrategyPurpose, required_snapshot_history, strategies,
-    strategies_for, strategy,
+    Strategy, StrategyMetadata, StrategyPurpose, StrategyReads, required_snapshot_history,
+    strategies, strategies_for, strategy,
 };
 mod client;
 mod comparison;

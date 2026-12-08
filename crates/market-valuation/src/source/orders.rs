@@ -93,6 +93,22 @@ fn read_options(query: &ResolvedGiftOrderQuery) -> market_replica::ReadOptions {
         ..Default::default()
     }
 }
+/// A compiled read reused across pages of a pinned valuation scan.
+pub(crate) struct OrderRead {
+    pub request: w::ReadRequest,
+    options: market_replica::ReadOptions,
+    pub source: OrderSource,
+}
+impl OrderRead {
+    pub fn new(query: &ResolvedGiftOrderQuery) -> Result<Self> {
+        Ok(Self {
+            request: market_gifts_hub::query::compile(query)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?,
+            options: read_options(query),
+            source: query.source,
+        })
+    }
+}
 impl ValuationSnapshot {
     pub(crate) fn ask_book(&self, scope: &BookScope) -> Result<AskBookSnapshot> {
         self.check_cancelled()?;
@@ -107,23 +123,22 @@ impl ValuationSnapshot {
     /// Bounded, domain-projected observations for target estimators. The snapshot stays pinned.
     pub(crate) fn valuation_orders(
         &self,
-        query: &ResolvedGiftOrderQuery,
+        read: &OrderRead,
         continuation: String,
     ) -> Result<Page<GiftOrder>> {
         self.check_cancelled()?;
-        let mut request = market_gifts_hub::query::compile(query)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut request = read.request.clone();
         request.page_token = continuation;
         let page = self
             .reader
             .read_checked_with_options(
                 request,
-                read_options(query),
+                read.options,
                 |_, _| Ok(()),
                 |entity| {
                     self.check_cancelled()?;
                     if let Some(w::entity::Entity::Order(order)) = &entity.entity
-                        && query.source != OrderSource::History
+                        && read.source != OrderSource::History
                     {
                         return market_gifts_hub::is_exhausted(order)
                             .map(|v| !v)

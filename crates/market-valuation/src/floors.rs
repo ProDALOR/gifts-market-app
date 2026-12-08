@@ -138,12 +138,7 @@ impl Statistics {
             patterns: BTreeMap::new(),
             asks: None,
             preparation: Preparation::Collection,
-            dependencies: snapshot.dependencies(
-                [self.scope.clone()],
-                &self.scope.currency,
-                &[],
-                &[],
-            )?,
+            dependencies: snapshot.dependencies([self.scope.clone()], &self.scope.currency, &[])?,
             expires_at_ms: self.expires_at_ms,
         })
     }
@@ -200,7 +195,6 @@ impl Statistics {
                 } else {
                     &[]
                 },
-                &[],
             )?,
             expires_at_ms: i64::MAX,
         };

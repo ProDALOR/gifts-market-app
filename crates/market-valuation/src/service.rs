@@ -208,7 +208,8 @@ impl ValuationHandle {
         let observations = request
             .strategies
             .iter()
-            .any(|strategy| strategy.metadata().snapshot != SnapshotPolicy::Live)
+            .flat_map(|strategy| strategy.metadata().snapshot_policies())
+            .any(|policy| policy != SnapshotPolicy::Live)
             .then(|| self.source.snapshot_updates());
         let current = self.read(request.clone(), None).await?;
         Ok(ValuationWatch {

@@ -13,7 +13,7 @@ import {
 } from "./activity/selection.ts";
 import type { ActivityChoice } from "./activity/selection.ts";
 import { readableLaunch, readableLaunchParams } from "./launch-codec.ts";
-import { giftPagePath } from "./valuation/slug.ts";
+import { giftPagePath, giftSlugFromInput } from "./valuation/slug.ts";
 export type PortfolioLink = {
   user_id: number;
   currency_id: string;
@@ -31,8 +31,17 @@ export type Target =
   | { type: "market"; selection: MarketSelection }
   | { type: "feed"; choice: ActivityChoice; currency_id: string }
   | { type: "portfolio"; target: PortfolioLink };
-const currency = (value: string) =>
-  ({ TON: "GRAM", STARS: "XTR" })[value.toUpperCase()] ?? value.toUpperCase();
+export function normalizeLinkCurrency(value: string) {
+  const id = value.toUpperCase();
+  if (
+    !id ||
+    id.trim() !== id ||
+    /[\u0000-\u001f\u007f-\u009f]/.test(id) ||
+    new TextEncoder().encode(id).length > 256
+  )
+    throw Error("Invalid currency");
+  return ({ TON: "GRAM", STARS: "XTR" })[id] ?? id;
+}
 function user(value: unknown): number {
   if (
     !/^[1-9][0-9]*$/.test(String(value)) ||
@@ -46,7 +55,7 @@ function portfolioSelection(p: PortfolioLink): MarketSelection {
   return {
     filters: {
       collection_id: f?.collection_id,
-      currency_id: currency(p.currency_id),
+      currency_id: normalizeLinkCurrency(p.currency_id),
       venue_id: null,
       models: f?.models ?? [],
       backdrops: f?.backdrops ?? [],
@@ -65,7 +74,7 @@ export function targetParams(target: Target): URLSearchParams {
     ))
       p.append(k, v);
   } else if (target.type === "feed") {
-    const selectedCurrency = currency(target.currency_id);
+    const selectedCurrency = normalizeLinkCurrency(target.currency_id);
     const params = activityParams(target.choice, selectedCurrency);
     const checked = readActivityChoice(params);
     if (target.choice.error || checked.error)
@@ -73,16 +82,12 @@ export function targetParams(target: Target): URLSearchParams {
     p = new URLSearchParams({ t: "feed" });
     for (const [key, value] of params) p.append(key, value);
   } else if (target.type === "gift") {
-    const checked = selectionFromParams(
-      new URLSearchParams({
-        gift: target.slug,
-        currency: currency(target.currency_id),
-      }),
-    );
+    const slug = giftSlugFromInput(target.slug);
+    if (!slug) throw Error("Invalid gift slug");
     p = new URLSearchParams({
       t: "gift",
-      gift: checked.gift!,
-      currency: checked.filters.currency_id,
+      gift: slug,
+      currency: normalizeLinkCurrency(target.currency_id),
     });
   } else {
     const selected = selectionFromParams(
@@ -111,24 +116,11 @@ export function targetFromParams(input: URLSearchParams): Target {
       p.get("t") ??
       (p.has("user")
         ? "portfolio"
-        : p.has("gift") &&
-            !p.get("f") &&
-            ![
-              "collection",
-              "filters",
-              "mode",
-              "bid_match",
-              "sort",
-              "venue",
-              "min",
-              "max",
-              "from",
-              "until",
-            ].some((k) => p.has(k))
+        : p.has("gift")
           ? "gift"
           : "market");
   p.delete("t");
-  p.set("currency", currency(p.get("currency") || "GRAM"));
+  p.set("currency", normalizeLinkCurrency(p.get("currency") || "GRAM"));
   if (type === "feed") {
     if ([...p.keys()].some((key) => !activitySelectionKeys.has(key)))
       throw Error("Invalid feed target");
@@ -158,10 +150,11 @@ export function targetFromParams(input: URLSearchParams): Target {
     )
   )
     throw Error("Invalid target");
-  if (type === "gift") {
-    const s = selectionFromParams(p);
-    if (!s.gift) throw Error("Missing gift slug");
-    return { type, slug: s.gift, currency_id: s.filters.currency_id };
+  // Legacy Market launches may carry an explicit gift and unrelated filters.
+  if (type === "gift" || (type === "market" && p.has("gift"))) {
+    const slug = giftSlugFromInput(p.get("gift") ?? "");
+    if (!slug) throw Error("Invalid gift slug");
+    return { type: "gift", slug, currency_id: p.get("currency")! };
   }
   if (type === "market") return { type, selection: selectionFromParams(p) };
   if (

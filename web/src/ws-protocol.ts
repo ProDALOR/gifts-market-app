@@ -138,6 +138,10 @@ function valuationReport(d: unknown) {
           (record(row.error) &&
             text(row.error.code) &&
             text(row.error.message) &&
+            (row.error.retry_after_ms === undefined ||
+              (typeof row.error.retry_after_ms === "number" &&
+                integer(row.error.retry_after_ms) &&
+                row.error.retry_after_ms <= 0xffff_ffff)) &&
             !Object.hasOwn(row, "data"))),
     ) &&
     new Set(d.results.map((row) => record(row) && row.strategy)).size ===

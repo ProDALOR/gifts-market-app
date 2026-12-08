@@ -63,10 +63,26 @@ impl Strategy for SalesMark {
     type Input = GiftAttributes;
     type Output = SalesMarkValuation;
     const ID: &'static str = "sales_mark";
+    const REFERENCE: Option<crate::SnapshotPolicy> = Some(crate::GiftFloor::SNAPSHOT);
     const NAME: &'static str = "Sales-informed mark";
     const DESCRIPTION: &'static str =
         "Blends recent comparable sales with the delayed Gift Floor when both are available.";
     const DOCUMENTATION: &'static str = include_str!("sales_mark.md");
+    const RESULT_DISPLAY: Option<crate::ResultDisplay> = Some(crate::ResultDisplay {
+        path: "/basis",
+        variants: &[
+            crate::ResultDisplayVariant {
+                value: "floor_only",
+                title: None,
+            },
+            crate::ResultDisplayVariant {
+                value: "sales_only",
+                title: Some("Comparable sales"),
+            },
+        ],
+        hide_errors: true,
+        compact: true,
+    });
     const DISPLAY: DisplayDefinition = DisplayDefinition {
         fields: &[FieldDefinition::currency("price", "Value", Some(2)).primary()],
         evidence: &[
@@ -85,15 +101,19 @@ impl Strategy for SalesMark {
     fn evaluate(
         &self,
         gift: &GiftAttributes,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
+        let context = reads.primary;
         let observed_at = context.snapshot().observed_at();
         // The rolling window and weights change even without a new execution.
         context.require_periodic_refresh();
         let cutoff = Timestamp::from_millisecond(observed_at.as_millisecond() - 60_000)
             .map_err(|_| ValuationError::invalid("invalid sales cutoff"))?;
         let comps = comparable_sales(gift, context, cutoff);
-        let floor = context.delayed_gift_floor(gift);
+        let floor = reads
+            .reference
+            .expect("Sales Mark declares a reference")
+            .and_then(|reference| crate::GiftFloor::estimate(gift, reference));
         match (comps, floor) {
             (Ok(sales), Ok(floor)) => combine(floor.value().cloned(), sales, cutoff),
             (Ok(Some(sales)), Err(_)) => combine(None, Some(sales), cutoff),
@@ -141,39 +161,32 @@ fn sample(
     until: Timestamp,
     scope: ComparableScope,
 ) -> Result<Option<ComparableSales>, ValuationError> {
-    let mut token = String::new();
     let mut seen = BTreeSet::new();
     let mut prices = Vec::new();
     let mut latest_sale_at = None;
-    for _ in 0..PAGES {
-        let page = context.orders(query, token)?;
-        for order in page.data {
-            context.snapshot().check_cancelled()?;
-            let (GiftTarget::Gift { gift }, Some(at)) = (&order.target, order.executed_at) else {
-                continue;
-            };
-            if order.kind != GiftOrderKind::Executed
-                || order.price.decimal() <= Decimal::ZERO
-                || at >= until
-                || order.observed_at >= until
-                || gift.traits.model.as_ref() != query.filters.models.first()
-                || gift.traits.backdrop.as_ref() != query.filters.backdrops.first()
-                || (scope == ComparableScope::ModelBackdropSymbol
-                    && gift.traits.pattern.as_ref() != query.filters.patterns.first())
-                || !seen.insert(gift.id.clone())
-            {
-                continue;
-            }
-            let days = (until.as_millisecond() - at.as_millisecond()) / DAY_MS;
-            let weight = 1 << ((30 - days).clamp(0, 30) / 7);
-            prices.push((order.price.decimal(), weight));
-            latest_sale_at = Some(latest_sale_at.map_or(at, |latest: Timestamp| latest.max(at)));
+    context.scan_orders(query, Some(PAGES), |order| {
+        let order = order.into_data();
+        let (GiftTarget::Gift { gift }, Some(at)) = (order.target, order.executed_at) else {
+            return Ok(());
+        };
+        if order.kind != GiftOrderKind::Executed
+            || order.price.decimal() <= Decimal::ZERO
+            || at >= until
+            || order.observed_at >= until
+            || gift.traits.model.as_ref() != query.filters.models.first()
+            || gift.traits.backdrop.as_ref() != query.filters.backdrops.first()
+            || (scope == ComparableScope::ModelBackdropSymbol
+                && gift.traits.pattern.as_ref() != query.filters.patterns.first())
+            || !seen.insert(gift.id)
+        {
+            return Ok(());
         }
-        if page.next_page_token.is_empty() {
-            break;
-        }
-        token = page.next_page_token;
-    }
+        let days = (until.as_millisecond() - at.as_millisecond()) / DAY_MS;
+        let weight = 1 << ((30 - days).clamp(0, 30) / 7);
+        prices.push((order.price.decimal(), weight));
+        latest_sale_at = Some(latest_sale_at.map_or(at, |latest: Timestamp| latest.max(at)));
+        Ok(())
+    })?;
     let count = prices.len() as u32;
     if count < MIN_GIFTS {
         return Ok(None);
@@ -278,6 +291,38 @@ mod tests {
             combine(Some("80".into()), None, now).unwrap().basis,
             SalesMarkBasis::FloorOnly
         );
+    }
+
+    #[test]
+    fn display_hides_redundant_floor_and_labels_sales_only() {
+        use crate::{StrategyId, StrategyOutcome, StrategyValuation};
+        let now = Timestamp::UNIX_EPOCH;
+        let sales = ComparableSales {
+            scope: ComparableScope::ModelBackdrop,
+            median: "120".into(),
+            count: 3,
+            latest_sale_at: now,
+        };
+        let currency = "GRAM".into();
+        let summary = |floor, sales| {
+            let valuation = combine(floor, sales, now).unwrap();
+            StrategyOutcome::Value(StrategyValuation::SalesMark(Box::new(valuation)))
+                .summary_display(&currency)
+        };
+        assert!(summary(Some("80".into()), None).is_none());
+        let sales_only = summary(None, Some(sales.clone())).unwrap();
+        assert_eq!(sales_only.title, "Comparable sales");
+        assert!(sales_only.compact);
+        assert_eq!(sales_only.fields.len(), 1);
+        assert_eq!(
+            summary(Some("80".into()), Some(sales)).unwrap().title,
+            SalesMark::NAME
+        );
+        let failed = StrategyOutcome::Error {
+            strategy: StrategyId::new(SalesMark::ID).unwrap(),
+            error: ValuationError::not_enough_data("No comparable sales").into(),
+        };
+        assert!(failed.summary_display(&currency).is_none());
     }
 }
 

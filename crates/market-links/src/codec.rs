@@ -168,7 +168,6 @@ impl MarketSelection {
             "max",
             "from",
             "until",
-            "gift",
         ];
         for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
             if KEYS.contains(&key.as_ref())
@@ -272,10 +271,6 @@ impl MarketSelection {
         if period.from.is_some() || period.until.is_some() {
             selection.period = Some(period);
         }
-        selection.gift = get("gift")
-            .map(GiftSlug::new)
-            .transpose()
-            .map_err(|_| LinkError::Invalid("Invalid gift slug"))?;
         selection.validate()?;
         Ok(selection)
     }
@@ -326,9 +321,6 @@ impl MarketSelection {
             if let Some(until) = period.until {
                 p.append_pair("until", &until.to_string());
             }
-        }
-        if let Some(gift) = &self.gift {
-            p.append_pair("gift", &gift.to_string());
         }
         let query = p.finish();
         if query.len() > MAX_SELECTION_BYTES {

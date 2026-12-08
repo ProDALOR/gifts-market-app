@@ -15,9 +15,9 @@
     "launch": "portfolio-361959653__ci-gift__m-Model_20A__b-Black__s-100_25__n-42__sort-number-desc"
   },
   {
-    "query": "t=market&f=c%3Dgift%7Cm%3D%40name%3ARed%2520Fox%7Cb%3D%40name%3ABlack&currency=XTR&mode=bid&bid_match=all&sort=price_desc&gift=Gift-123",
-    "inline": "market f=c=gift|m=@name:Red%20Fox|b=@name:Black currency=XTR mode=bid bid_match=all sort=price_desc gift=Gift-123",
-    "launch": "market-bids__ci-gift__m-Red_20Fox__b-Black__currency-XTR__sort-price-desc__gift-Gift-123"
+    "query": "t=gift&gift=Gift-123&currency=XTR",
+    "inline": "Gift-123 XTR",
+    "launch": "gift-Gift-123__currency-XTR"
   },
   {
     "query": "t=market&f=c%3Dgift&currency=GRAM&venue=Venue+%2B+caf%C3%A9+%26+partners&mode=executed&from=2026-11-01T00%3A00%3A00Z&until=2026-11-02T00%3A00%3A00Z",

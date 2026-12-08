@@ -3,7 +3,7 @@ use super::{ExecutionInput, execution::ExecutionStatistics};
 use crate::{
     ValuationError,
     floors::{BookCache, Statistics},
-    source::{BookScope, ValuationSnapshot},
+    source::{BookScope, OrderRead, ValuationSnapshot},
 };
 use market_gifts::{CollectionId, CurrencyId, GiftOrder, OrderSource, ResolvedGiftOrderQuery};
 use std::{
@@ -66,19 +66,6 @@ impl<'a> ValuationContext<'a> {
             .expires_at(self.snapshot.observed_at());
     }
 
-    pub(crate) fn delayed_gift_floor(
-        &self,
-        gift: &crate::GiftAttributes,
-    ) -> Result<crate::ValuationMetric, ValuationError> {
-        use crate::{GiftFloor, Strategy};
-        let selected = self.snapshot.select(GiftFloor::SNAPSHOT)?;
-        let context = Self::new(&selected, &self.currency, self.books);
-        let mut reads = self.reads.borrow_mut();
-        reads.deadline = reads.deadline.min(selected.refresh_after);
-        drop(reads);
-        GiftFloor::estimate(gift, &context)
-    }
-
     pub fn snapshot(&self) -> &ValuationSnapshot {
         &self.snapshot
     }
@@ -118,12 +105,15 @@ impl<'a> ValuationContext<'a> {
                 Ok(statistics)
             }
             Err(error) => {
-                self.observe(&ResolvedGiftOrderQuery::new(
+                let read = OrderRead::new(&ResolvedGiftOrderQuery::new(
                     market_gifts::ResolvedGiftFilters::new(
                         collection.clone(),
                         self.currency.clone(),
                     ),
                 ))?;
+                self.reads
+                    .borrow_mut()
+                    .observe(&self.snapshot, &read.request)?;
                 self.failed_books
                     .borrow_mut()
                     .insert(collection.clone(), error.clone());
@@ -174,32 +164,43 @@ impl<'a> ValuationContext<'a> {
         self.reads.borrow_mut().statistics(stats)?;
         Ok(statistics)
     }
-    /// Record the sources that the next periodic refresh needs to validate.
-    pub fn orders(
+    /// Scan a compiled query on the pinned view, recording its dependency once.
+    pub(crate) fn scan_orders(
         &self,
         query: &ResolvedGiftOrderQuery,
-        continuation: String,
-    ) -> Result<crate::source::Page<GiftOrder>, ValuationError> {
-        self.observe(query)?;
-        let page = self.snapshot.valuation_orders(query, continuation)?;
-        if query.source != OrderSource::History {
-            let now = self.snapshot.observed_at();
-            if let Some(expiry) = page
-                .data
-                .iter()
-                .filter_map(|order| order.expires_at)
-                .filter(|expiry| *expiry > now)
-                .min()
+        max_pages: Option<usize>,
+        mut visit: impl FnMut(GiftOrder) -> Result<(), ValuationError>,
+    ) -> Result<(), ValuationError> {
+        let read = OrderRead::new(query)?;
+        self.reads
+            .borrow_mut()
+            .observe(&self.snapshot, &read.request)?;
+        let mut budget = market_replica::catalog_read::ScanBudget::default();
+        let mut token = String::new();
+        let now = self.snapshot.observed_at();
+        for _ in 0..max_pages.unwrap_or(usize::MAX) {
+            budget.page()?;
+            let page = self.snapshot.valuation_orders(&read, token)?;
+            if read.source != OrderSource::History
+                && let Some(expiry) = page
+                    .data
+                    .iter()
+                    .filter_map(|order| order.expires_at)
+                    .filter(|expiry| *expiry > now)
+                    .min()
             {
-                // Expiry invalidates at the next scheduled refresh, without shortening it.
                 self.reads.borrow_mut().expires_at(expiry);
             }
+            for order in page.data {
+                self.snapshot.check_cancelled()?;
+                visit(order)?;
+            }
+            if page.next_page_token.is_empty() {
+                break;
+            }
+            token = page.next_page_token;
         }
-        Ok(page)
-    }
-
-    fn observe(&self, query: &ResolvedGiftOrderQuery) -> Result<(), ValuationError> {
-        self.reads.borrow_mut().observe(&self.snapshot, query)
+        Ok(())
     }
 
     /// Batches and all reference scopes share one bounded bid projection per collection.
@@ -219,39 +220,30 @@ impl<'a> ValuationContext<'a> {
             ));
             query.source = OrderSource::Bids;
             query.limit = 500;
-            let mut token = String::new();
             let mut rows = Vec::new();
+            let mut scanned = 0usize;
             let mut memberships = 0usize;
-            let mut budget = market_replica::catalog_read::ScanBudget::default();
-            loop {
-                budget.page()?;
-                let page = self.orders(&query, token)?;
-                if rows.len() + page.data.len() > super::execution::MAX_OBSERVATIONS {
+            let now = self.snapshot.observed_at();
+            self.scan_orders(&query, None, |order| {
+                scanned += 1;
+                if scanned > super::execution::MAX_OBSERVATIONS {
                     return Err(ValuationError::capacity("bid observation budget exceeded"));
                 }
-                for order in &page.data {
-                    self.snapshot.check_cancelled()?;
-                    if let market_gifts::GiftTarget::Criteria { criteria } = &order.target {
-                        memberships += criteria.models.len()
-                            + criteria.backdrops.len()
-                            + criteria.patterns.len();
-                        if memberships > 200_000 {
-                            return Err(ValuationError::capacity("bid condition budget exceeded"));
-                        }
+                if let market_gifts::GiftTarget::Criteria { criteria } = &order.target {
+                    memberships +=
+                        criteria.models.len() + criteria.backdrops.len() + criteria.patterns.len();
+                    if memberships > 200_000 {
+                        return Err(ValuationError::capacity("bid condition budget exceeded"));
                     }
                 }
-                rows.extend(page.data);
-                if page.next_page_token.is_empty() {
-                    break;
-                }
-                token = page.next_page_token;
-            }
-            let now = self.snapshot.observed_at();
-            rows.retain(|order| {
-                order.quantity > 0
+                if order.quantity > 0
                     && order.price.decimal() > rust_decimal::Decimal::ZERO
                     && order.expires_at.is_none_or(|expiry| expiry > now)
-            });
+                {
+                    rows.push(order);
+                }
+                Ok(())
+            })?;
             Ok(Arc::new(rows))
         })();
         self.bids
@@ -326,6 +318,56 @@ mod tests {
     use market_gifts::Period;
     use market_hub_protocol::wire as w;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn sales_reference_and_gift_floor_share_the_delayed_context() {
+        use crate::{GiftFloor, SalesMark, Strategy};
+        let (_dir, writer) = book();
+        let data = crate::test_support::MarketDataService::start(writer.reader(), 2, 1)
+            .await
+            .unwrap();
+        let snapshot = data.reader.snapshot().unwrap();
+        let books = BookCache::default();
+        let currency = "GRAM".into();
+        let target = Arc::new(ResolvedTarget::GiftAttributes(crate::GiftAttributes {
+            collection_id: "gift".into(),
+            traits: market_gifts::GiftTraits {
+                model: Some("m".into()),
+                backdrop: Some("b".into()),
+                pattern: None,
+            },
+            number: None,
+        }));
+        let mut session = ValuationSession::new(&snapshot, &books);
+        session
+            .evaluate(
+                crate::strategy::registration(SalesMark::ID).unwrap(),
+                target.clone(),
+                None,
+                &currency,
+            )
+            .unwrap();
+        let reference = session
+            .context_index(GiftFloor::SNAPSHOT, &currency)
+            .unwrap();
+        let context = session.frames[reference].context.as_ref().unwrap();
+        assert_eq!(context.pairs.borrow().len(), 1);
+        let key = ("gift".into(), "m".into(), "b".into());
+        let sentinel = ValuationError::invalid("reused pair observation");
+        context.pairs.borrow_mut().insert(key, Err(sentinel));
+        let result = session.evaluate(
+            crate::strategy::registration(GiftFloor::ID).unwrap(),
+            target,
+            None,
+            &currency,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "reused pair observation");
+        let observations = session.into_reads(&["gift".into()]).unwrap();
+        assert_eq!(observations.statistics().count(), 1);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+    }
     #[tokio::test]
     async fn execution_cache_is_shared_for_equal_inputs_and_scoped_to_selection_and_period() {
         let (_dir, mut writer) = book();
@@ -462,7 +504,25 @@ impl<'a> ValuationSession<'a> {
         } else {
             entry.metadata().snapshot
         };
-        entry.evaluate(target, period, self.context(policy, currency)?)
+        let primary = self.context_index(policy, currency)?;
+        let reference = entry
+            .metadata()
+            .reference
+            .map(|policy| self.context_index(policy, currency));
+        let context = |index: usize| {
+            self.frames[index]
+                .context
+                .as_ref()
+                .expect("prepared context")
+        };
+        entry.evaluate(
+            target,
+            period,
+            crate::StrategyReads {
+                primary: context(primary),
+                reference: reference.map(|reference| reference.map(context)),
+            },
+        )
     }
     pub(crate) fn estimate(
         &mut self,
@@ -470,7 +530,11 @@ impl<'a> ValuationSession<'a> {
         currency: &CurrencyId,
     ) -> Result<crate::ValuationMetric, ValuationError> {
         use crate::{AskFloor, GiftFloor, Strategy};
-        let context = self.context(GiftFloor::SNAPSHOT, currency)?;
+        let index = self.context_index(GiftFloor::SNAPSHOT, currency)?;
+        let context = self.frames[index]
+            .context
+            .as_ref()
+            .expect("prepared context");
         match target {
             super::ResolvedTarget::GiftAttributes(gift) => GiftFloor::estimate(gift, context),
             super::ResolvedTarget::Selection { .. } => {
@@ -481,11 +545,11 @@ impl<'a> ValuationSession<'a> {
             )),
         }
     }
-    fn context(
+    fn context_index(
         &mut self,
         policy: crate::SnapshotPolicy,
         currency: &CurrencyId,
-    ) -> Result<&ValuationContext<'a>, ValuationError> {
+    ) -> Result<usize, ValuationError> {
         let index = self.frame(policy);
         let frame = &mut self.frames[index];
         let selected = frame.snapshot.as_ref().map_err(Clone::clone)?;
@@ -496,9 +560,10 @@ impl<'a> ValuationSession<'a> {
         {
             frame.context = None;
         }
-        Ok(frame
+        frame
             .context
-            .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books)))
+            .get_or_insert_with(|| ValuationContext::new(selected, currency, self.books));
+        Ok(index)
     }
     pub(super) fn into_reads(
         self,

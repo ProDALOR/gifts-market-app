@@ -10,13 +10,12 @@ const KINDS: &[w::EntityKind] = &[
 ];
 pub(crate) const METADATA_KEY_LIMIT: usize = 50_000;
 #[derive(Clone)]
-pub struct ReadDependencies(Arc<Dependencies>);
+pub(crate) struct ReadDependencies(Arc<Dependencies>);
 struct Dependencies {
     books: Vec<(w::ReadRequest, ReadRevision)>,
     metadata: MetadataDependencies,
     collections: Option<MetadataRevision>,
     checked: Mutex<MetadataRevision>,
-    sync: SyncStatus,
     key_count: usize,
 }
 impl ReadDependencies {
@@ -25,25 +24,14 @@ impl ReadDependencies {
     }
 }
 impl ValuationSnapshot {
-    /// Validate cached projections against this pinned view on a read worker.
-    pub fn dependencies_current(&self, dependencies: &ReadDependencies) -> Result<bool> {
-        self.dependencies_match(dependencies, true)
-    }
     /// Floor prices depend on book/catalog data; availability is projected separately.
     pub(crate) fn dependencies_data_current(
         &self,
         dependencies: &ReadDependencies,
     ) -> Result<bool> {
-        self.dependencies_match(dependencies, false)
-    }
-    fn dependencies_match(
-        &self,
-        dependencies: &ReadDependencies,
-        include_status: bool,
-    ) -> Result<bool> {
         self.check_cancelled()?;
         let deps = &dependencies.0;
-        if !self.books_current(deps, include_status)? {
+        if !self.books_current(deps)? {
             return Ok(false);
         }
         let stamp = self.reader.metadata_revision(KINDS)?;
@@ -59,11 +47,7 @@ impl ValuationSnapshot {
         }
         Ok(matches)
     }
-    fn books_current(&self, deps: &Dependencies, include_status: bool) -> Result<bool> {
-        let sync = self.sync()?;
-        if include_status && (sync.ready != deps.sync.ready || sync.state != deps.sync.state) {
-            return Ok(false);
-        }
+    fn books_current(&self, deps: &Dependencies) -> Result<bool> {
         if let Some(expected) = &deps.collections
             && *expected != self.reader.metadata_revision(&[w::EntityKind::ItemType])?
         {
@@ -77,14 +61,13 @@ impl ValuationSnapshot {
         }
         Ok(true)
     }
-    pub fn dependencies(
+    pub(crate) fn dependencies(
         &self,
         scopes: impl IntoIterator<Item = BookScope>,
         currency: &CurrencyId,
         kinds: &[GiftTraitKind],
-        lookups: &[ModelLookup],
     ) -> Result<ReadDependencies> {
-        self.dependencies_with_books(scopes, currency, kinds, lookups, true)
+        self.dependencies_with_books(scopes, currency, kinds, true)
     }
     pub(crate) fn target_dependencies(
         &self,
@@ -101,7 +84,6 @@ impl ValuationSnapshot {
                 GiftTraitKind::Backdrop,
                 GiftTraitKind::Pattern,
             ],
-            &[],
             false,
         )
         .and_then(|mut dependencies| {
@@ -138,7 +120,6 @@ impl ValuationSnapshot {
         scopes: impl IntoIterator<Item = BookScope>,
         currency: &CurrencyId,
         kinds: &[GiftTraitKind],
-        lookups: &[ModelLookup],
         include_books: bool,
     ) -> Result<ReadDependencies> {
         self.check_cancelled()?;
@@ -168,7 +149,7 @@ impl ValuationSnapshot {
             {
                 let rules = market_gifts_hub::CollectionChoices::new(&item)
                     .map_err(|e| Status::unavailable(e.to_string()))?;
-                for kind in kinds.iter().copied().collect::<BTreeSet<_>>() {
+                for &kind in kinds {
                     if let Some(ids) = rules.trait_option_ids(kind) {
                         keys.extend(ids.into_iter().map(|id| w::Key {
                             kind: w::EntityKind::AttributeOption as i32,
@@ -190,61 +171,11 @@ impl ValuationSnapshot {
             books,
             key_count: keys.len(),
             metadata: self.reader.metadata_dependencies(keys, attributes)?,
-            collections: lookups
-                .iter()
-                .any(|lookup| {
-                    !matches!(
-                        lookup,
-                        ModelLookup::Catalog { .. } | ModelLookup::Collection { .. }
-                    )
-                })
-                .then(|| self.reader.metadata_revision(&[w::EntityKind::ItemType]))
-                .transpose()?,
+            collections: None,
             checked: Mutex::new(self.reader.metadata_revision(KINDS)?),
-            sync: self.sync()?,
         })))
     }
 }
-impl ValuationSource {
-    /// Price-only updates take the cheap revision path. Full metadata checks run off the Arbiter.
-    pub async fn is_current(&self, dependencies: &ReadDependencies) -> bool {
-        self.validate(dependencies).await.unwrap_or(false)
-    }
-    async fn validate(&self, dependencies: &ReadDependencies) -> Result<bool> {
-        let snapshot = self.snapshot()?;
-        let deps = &dependencies.0;
-        if !snapshot.books_current(deps, true)? {
-            return Ok(false);
-        }
-        let stamp = snapshot.reader.metadata_revision(KINDS)?;
-        if *deps.checked.lock().unwrap() == stamp {
-            return Ok(true);
-        }
-        let dependencies = dependencies.clone();
-        let checked = self
-            .executor
-            .run(move |cancelled| {
-                snapshot
-                    .reader
-                    .metadata_matches_with(&dependencies.0.metadata, || {
-                        market_replica::catalog_read::check(&cancelled)
-                    })
-            })
-            .await??;
-        if !checked {
-            return Ok(false);
-        }
-        let current = self.snapshot()?;
-        if current.reader.metadata_revision(KINDS)? != stamp
-            || !current.books_current(deps, true)?
-        {
-            return Ok(false);
-        }
-        *deps.checked.lock().unwrap() = stamp;
-        Ok(true)
-    }
-}
-
 /// Opaque internal observation dependency; it never appears in public reports.
 #[derive(Clone)]
 pub(crate) struct OrderDependency {
@@ -252,8 +183,8 @@ pub(crate) struct OrderDependency {
     revision: ReadRevision,
 }
 impl OrderDependency {
-    pub(crate) fn same_query(&self, other: &Self) -> bool {
-        self.request == other.request
+    pub(crate) fn matches(&self, request: &w::ReadRequest) -> bool {
+        &self.request == request
     }
     pub(crate) fn current(&self, snapshot: &ValuationSnapshot) -> Result<bool> {
         snapshot.check_cancelled()?;
@@ -263,13 +194,11 @@ impl OrderDependency {
     }
 }
 impl ValuationSnapshot {
-    pub(crate) fn order_dependency(
-        &self,
-        query: &ResolvedGiftOrderQuery,
-    ) -> Result<OrderDependency> {
-        let request = market_gifts_hub::query::compile(query)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let revision = self.reader.read_revision(&request)?;
-        Ok(OrderDependency { request, revision })
+    pub(crate) fn order_dependency(&self, request: &w::ReadRequest) -> Result<OrderDependency> {
+        let revision = self.reader.read_revision(request)?;
+        Ok(OrderDependency {
+            request: request.clone(),
+            revision,
+        })
     }
 }

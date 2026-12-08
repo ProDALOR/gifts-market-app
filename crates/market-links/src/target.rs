@@ -63,7 +63,6 @@ impl Target {
             bid_match: BidMatch::All,
             sort: None,
             period: None,
-            gift: None,
         }
     }
     pub fn query(&self) -> Result<String> {
@@ -114,32 +113,13 @@ impl Target {
         let kind = params.remove("t").unwrap_or_else(|| {
             if params.contains_key("user") {
                 "portfolio"
-            } else if params.contains_key("gift")
-                && !params.get("f").is_some_and(|v| !v.is_empty())
-                && ![
-                    "collection",
-                    "filters",
-                    "mode",
-                    "bid_match",
-                    "sort",
-                    "venue",
-                    "min",
-                    "max",
-                    "from",
-                    "until",
-                ]
-                .iter()
-                .any(|k| params.contains_key(*k))
-            {
+            } else if params.contains_key("gift") {
                 "gift"
             } else {
                 "market"
             }
             .to_owned()
         });
-        if let Some(c) = params.get_mut("currency") {
-            *c = currency(c)?.to_string();
-        }
         const MARKET_KEYS: &[&str] = &[
             "gift",
             "currency",
@@ -160,20 +140,26 @@ impl Target {
         {
             return Err(invalid());
         }
+        // Old Market links could carry a gift alongside unrelated filters.
+        // Resolve that subject here so it never enters MarketSelection.
+        if kind == "gift" || (kind == "market" && params.contains_key("gift")) {
+            return Ok(Self::Gift {
+                slug: GiftSlug::new(params.remove("gift").ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?,
+                currency_id: currency(params.get("currency").map_or("GRAM", String::as_str))?,
+            });
+        }
+        if let Some(c) = params.get_mut("currency") {
+            *c = currency(c)?.to_string();
+        }
         let target = match kind.as_str() {
-            "gift" | "market" => {
+            "market" => {
                 let mut p = url::form_urlencoded::Serializer::new(String::new());
                 for (k, v) in params {
                     p.append_pair(&k, &v);
                 }
-                let selection = MarketSelection::from_query(&p.finish())?;
-                if kind == "gift" {
-                    Self::Gift {
-                        slug: selection.gift.ok_or_else(invalid)?,
-                        currency_id: selection.filters.currency_id,
-                    }
-                } else {
-                    Self::Market { selection }
+                Self::Market {
+                    selection: MarketSelection::from_query(&p.finish())?,
                 }
             }
             "portfolio" => {
@@ -582,9 +568,6 @@ impl Target {
                 return Err(invalid());
             }
             params.insert("f".into(), groups.join("|"));
-        }
-        if let Some(c) = params.get_mut("currency") {
-            *c = currency(c)?.to_string();
         }
         let mut encoded = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in params {

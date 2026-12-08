@@ -174,6 +174,82 @@ function fixture(t: TestContext) {
 }
 const choiceCalls = (f: ReturnType<typeof fixture>, id = "a") =>
   f.requests.filter((r) => r.kind === "choices" && r.id === id).length;
+test("gift and directory scopes share options and collection metadata without a directory read on the gift page", async (t) => {
+  const f = fixture(t);
+  f.controller.select("a");
+  f.controller.start("collection");
+  await until(() => f.controller.getSnapshot().item?.name === "A");
+  const options = f.controller.getSnapshot().options;
+  assert.deepEqual(f.requests.map((r) => r.kind), ["choices"]);
+  assert.equal(f.watchCommands.length, 0);
+
+  f.controller.suspend();
+  await f.start();
+  await until(() => !f.controller.getSnapshot().catalogLoading);
+  assert.equal(f.controller.getSnapshot().options, options);
+  assert.equal(choiceCalls(f), 1, "websocket versions reuse the gift catalog");
+  f.definitions.get("a")!.version = "a2";
+  f.emit();
+  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
+
+  f.controller.suspend();
+  f.controller.start("collection");
+  assert.equal(f.controller.getSnapshot().options.get("a.0")?.name, "a2");
+  assert.equal(choiceCalls(f), 2, "the gift page reuses Market's updated options");
+  assert.equal(f.requests.filter((r) => r.kind === "directory").length, 1);
+});
+test("switching to Market reuses an in-flight gift catalog read", async (t) => {
+  const f = fixture(t);
+  const read = gate();
+  f.holdCollection(() => read.promise);
+  f.controller.select("a");
+  f.controller.start("collection");
+  await until(() => choiceCalls(f) === 1);
+  f.controller.suspend();
+  f.controller.start();
+  await until(() => !f.controller.getSnapshot().catalogLoading);
+  read.release();
+  await until(() => !!f.controller.getSnapshot().options.size);
+  assert.equal(choiceCalls(f), 1);
+});
+test("a newer Market revision wins over an in-flight gift catalog response", async (t) => {
+  const f = fixture(t);
+  const read = gate();
+  f.holdCollection(() => read.promise);
+  f.controller.select("a");
+  f.controller.start("collection");
+  await until(() => choiceCalls(f) === 1);
+
+  f.definitions.get("a")!.version = "a2";
+  f.controller.suspend();
+  f.controller.start();
+  await until(() => !f.controller.getSnapshot().catalogLoading);
+  const versions: (string | undefined)[] = [];
+  const unsubscribe = f.controller.subscribe(() => {
+    versions.push(f.controller.getSnapshot().options.get("a.0")?.name);
+  });
+  t.after(unsubscribe);
+  read.release();
+  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
+  assert.equal(choiceCalls(f), 2);
+  assert.ok(!versions.includes("a1"));
+});
+test("reopening a gift revalidates an older cached collection without opening a watch", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = fixture(t);
+  f.controller.select("a");
+  f.controller.start("collection");
+  await until(() => !!f.controller.getSnapshot().options.size);
+  f.controller.suspend();
+  now += 60_001;
+  f.definitions.get("a")!.version = "a2";
+  f.controller.start("collection");
+  assert.equal(f.controller.getSnapshot().options.get("a.0")?.name, "a1");
+  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
+  assert.deepEqual(f.requests.map((r) => r.kind), ["choices", "choices"]);
+  assert.equal(f.watchCommands.length, 0);
+});
 test("suspending catalog work preserves values and unchanged resume performs no reads", async (t) => {
   const f = fixture(t);
   await f.start();

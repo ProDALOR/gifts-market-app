@@ -99,6 +99,8 @@ pub struct StrategyResponse {
     pub description: &'static str,
     pub revision: String,
     pub display: market_valuation::DisplayDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_display: Option<market_valuation::ResultDisplay>,
     pub documentation_url: String,
     pub documentation_revision: String,
     pub input: InputRequirements,
@@ -129,12 +131,14 @@ impl From<&market_valuation::StrategyMetadata> for StrategyResponse {
                 &serde_json::to_vec(&(
                     InputRequirements::from(metadata.input),
                     metadata.display,
+                    metadata.result_display,
                     metadata.purpose,
                     metadata.snapshot,
                 ))
                 .expect("static strategy contract serializes"),
             ),
             display: metadata.display,
+            result_display: metadata.result_display,
             input: metadata.input.into(),
             purpose: metadata.purpose,
             snapshot: metadata.snapshot.into(),
@@ -249,32 +253,29 @@ mod tests {
                 .any(|part| part["properties"]["revision"].is_object())
         );
         assert!(schemas["StrategyResponse"]["properties"]["display"].is_object());
+        assert!(schemas["StrategyResponse"]["properties"]["result_display"].is_object());
+        assert!(schemas["StrategyFailure"]["properties"]["retry_after_ms"].is_object());
     }
     #[actix_web::test]
     async fn catalog_revalidation_tracks_documentation_changes_and_each_guide_has_its_own_revision()
     {
         use super::*;
         fn entries(documentation: &'static str) -> [market_valuation::StrategyMetadata; 2] {
+            let base = *market_valuation::strategy("ask_floor").unwrap();
             [
                 market_valuation::StrategyMetadata {
-                    snapshot: Default::default(),
-                    purpose: market_valuation::StrategyPurpose::Estimate,
                     id: "one",
                     name: "One",
                     description: "first",
                     documentation,
-                    input: market_valuation::InputContract::Selection,
-                    display: market_valuation::strategy("ask_floor").unwrap().display,
+                    ..base
                 },
                 market_valuation::StrategyMetadata {
-                    snapshot: Default::default(),
-                    purpose: market_valuation::StrategyPurpose::Estimate,
                     id: "two",
                     name: "Two",
                     description: "second",
                     documentation: "other guide",
-                    input: market_valuation::InputContract::Selection,
-                    display: market_valuation::strategy("ask_floor").unwrap().display,
+                    ..base
                 },
             ]
         }
@@ -349,6 +350,11 @@ mod tests {
             path: "/count",
             label: "unique gifts",
         }];
+        assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
+        changed = base;
+        changed.result_display = market_valuation::strategy("sales_mark")
+            .unwrap()
+            .result_display;
         assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
     }
     #[actix_web::test]

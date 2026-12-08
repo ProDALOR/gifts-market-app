@@ -9,8 +9,9 @@ use std::sync::Arc;
 /// An algorithm declares the argument contract it consumes and owns its result type.
 /// ```compile_fail
 /// use market_valuation::{AskFloor, GiftAttributes, Strategy, ValuationContext};
-/// fn wrong_input(input: &GiftAttributes, context: &ValuationContext<'_>) {
-///     let _ = AskFloor.evaluate(input, context);
+/// # use market_valuation::StrategyReads;
+/// fn wrong_input(input: &GiftAttributes, reads: StrategyReads<'_, '_>) {
+///     let _ = AskFloor.evaluate(input, reads);
 /// }
 /// ```
 pub trait Strategy {
@@ -21,15 +22,21 @@ pub trait Strategy {
     const DESCRIPTION: &'static str;
     const DOCUMENTATION: &'static str;
     const DISPLAY: crate::DisplayDefinition;
+    const RESULT_DISPLAY: Option<crate::ResultDisplay> = None;
     const PURPOSE: StrategyPurpose = StrategyPurpose::Estimate;
-    /// All observations used by this algorithm come from one selected view.
-    /// Delayed snapshots contain the catalog and active asks.
+    /// Primary observations for this strategy. Delayed views contain catalog and active asks.
     const SNAPSHOT: market_replica::SnapshotPolicy = market_replica::SnapshotPolicy::Live;
+    /// Optional supplementary observations, shared with other strategies in this read.
+    const REFERENCE: Option<market_replica::SnapshotPolicy> = None;
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError>;
+}
+pub struct StrategyReads<'read, 'books> {
+    pub primary: &'read ValuationContext<'books>,
+    pub reference: Option<Result<&'read ValuationContext<'books>, ValuationError>>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,8 +56,10 @@ pub struct StrategyMetadata {
     pub documentation: &'static str,
     pub input: InputContract,
     pub display: crate::DisplayDefinition,
+    pub result_display: Option<crate::ResultDisplay>,
     pub purpose: StrategyPurpose,
     pub snapshot: market_replica::SnapshotPolicy,
+    pub reference: Option<market_replica::SnapshotPolicy>,
 }
 impl StrategyMetadata {
     const fn of<S: Strategy>() -> Self {
@@ -61,15 +70,20 @@ impl StrategyMetadata {
             documentation: S::DOCUMENTATION,
             input: S::Input::CONTRACT,
             display: S::DISPLAY,
+            result_display: S::RESULT_DISPLAY,
             purpose: S::PURPOSE,
             snapshot: S::SNAPSHOT,
+            reference: S::REFERENCE,
         }
+    }
+    pub(crate) fn snapshot_policies(&self) -> impl Iterator<Item = market_replica::SnapshotPolicy> {
+        std::iter::once(self.snapshot).chain(self.reference)
     }
 }
 type Evaluate = fn(
     Arc<ResolvedTarget>,
     Option<ExecutionPeriod>,
-    &ValuationContext<'_>,
+    StrategyReads<'_, '_>,
 ) -> Result<StrategyValuation, ValuationError>;
 pub(crate) struct Registration {
     metadata: StrategyMetadata,
@@ -79,10 +93,10 @@ macro_rules! register {
     ($strategy:ident => $output:ident) => {
         Registration {
             metadata: StrategyMetadata::of::<$strategy>(),
-            evaluate: |target, period, context| {
+            evaluate: |target, period, reads| {
                 let input = <$strategy as Strategy>::Input::resolve(target, period)?;
                 $strategy
-                    .evaluate(&input, context)
+                    .evaluate(&input, reads)
                     .map(|output| StrategyValuation::$output(output.into()))
             },
         }
@@ -97,7 +111,7 @@ static REGISTRY: &[Registration] = &[
     register!(GiftFloor=>GiftFloor),
     register!(SalesMark=>SalesMark),
 ];
-/// Portfolio-only library actors are not advertised as available query strategies.
+/// The available query strategies.
 pub fn strategies() -> impl ExactSizeIterator<Item = &'static StrategyMetadata> + Clone {
     REGISTRY.iter().map(|entry| &entry.metadata)
 }
@@ -115,19 +129,21 @@ fn snapshot_history_for<'a>(
 ) -> Result<Option<market_replica::SnapshotHistoryConfig>, tonic::Status> {
     let mut delay = None;
     for strategy in strategies {
-        let market_replica::SnapshotPolicy::Delayed { seconds } = strategy.snapshot else {
-            continue;
-        };
-        if seconds == 0
-            || delay.is_some_and(|delay| delay != seconds)
-            || strategy.input.requires_period()
-        {
-            return Err(tonic::Status::failed_precondition(format!(
-                "Strategy {} requests an incompatible delayed snapshot",
-                strategy.id
-            )));
+        for policy in strategy.snapshot_policies() {
+            let market_replica::SnapshotPolicy::Delayed { seconds } = policy else {
+                continue;
+            };
+            if seconds == 0
+                || delay.is_some_and(|delay| delay != seconds)
+                || (policy == strategy.snapshot && strategy.input.requires_period())
+            {
+                return Err(tonic::Status::failed_precondition(format!(
+                    "Strategy {} requests an incompatible delayed snapshot",
+                    strategy.id
+                )));
+            }
+            delay = Some(seconds);
         }
-        delay = Some(seconds);
     }
     Ok(delay.map(|seconds| {
         market_replica::SnapshotHistoryConfig::new(std::time::Duration::from_secs(seconds.into()))
@@ -152,9 +168,9 @@ impl Registration {
     {
         Self {
             metadata: StrategyMetadata::of::<S>(),
-            evaluate: |target, period, context| {
+            evaluate: |target, period, reads| {
                 S::default()
-                    .evaluate(&S::Input::resolve(target, period)?, context)
+                    .evaluate(&S::Input::resolve(target, period)?, reads)
                     .map(StrategyValuation::AskFloor)
             },
         }
@@ -166,9 +182,9 @@ impl Registration {
         &self,
         target: Arc<ResolvedTarget>,
         period: Option<ExecutionPeriod>,
-        context: &ValuationContext<'_>,
+        reads: StrategyReads<'_, '_>,
     ) -> Result<StrategyValuation, ValuationError> {
-        (self.evaluate)(target, period, context)
+        (self.evaluate)(target, period, reads)
     }
 }
 #[cfg(test)]
@@ -257,6 +273,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(config.delay, std::time::Duration::from_secs(60));
+        let sales = strategy(SalesMark::ID).unwrap();
+        assert_eq!(sales.snapshot, SnapshotPolicy::Live);
+        assert_eq!(
+            snapshot_history_for(std::iter::once(sales))
+                .unwrap()
+                .unwrap()
+                .delay,
+            config.delay
+        );
 
         let other_delay = StrategyMetadata {
             snapshot: SnapshotPolicy::Delayed { seconds: 30 },

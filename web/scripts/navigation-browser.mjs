@@ -718,6 +718,10 @@ try {
     );
     // Virtual rows can start before the visible anchor. Share the clicked order,
     // rather than assuming the first mounted card is the market's first order.
+    await page.waitForFunction(
+      (expected) => Math.abs(scrollY - expected) < 3,
+      marketScroll,
+    );
     await page.waitForFunction(() =>
       [...document.querySelectorAll(".orders .card-open")].some((button) => {
         const rect = button.getBoundingClientRect();

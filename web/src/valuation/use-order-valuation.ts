@@ -7,7 +7,7 @@ import {
 } from "./freshness.ts";
 import { liveSocket } from "../live-socket.ts";
 import { ApiFailure, valuation } from "../market";
-import { retryableCode } from "../retry.ts";
+import { retryableCode, strategyRetryDelay } from "../retry.ts";
 import type {
   ValuationResponse,
   ValuationQuery,
@@ -22,25 +22,14 @@ import { sameSlug } from "./slug.ts";
 import type { ValuationSubject } from "../order-target";
 import { criteriaPresentation, giftPresentation } from "../order-target.ts";
 
-function temporaryResultError(result: ValuationResponse["results"][number]) {
-  if ("error" in result) {
-    const error = result.error;
-    // Snapshot warmup is a strategy error. Sparse-market outcomes are metrics
-    // inside a valid result and replace the previous estimate normally.
-    if (error.code === "not_enough_data" || retryableCode(error.code))
-      return error.message;
-  }
-}
-
 /** One request/response model for concrete gifts and complete bid conditions. */
 export function useOrderValuation(
-  input:
-    ValuationSubject | { slug: string; collection?: string; currency: string },
+  input: ValuationSubject | { slug: string; currency: string },
 ) {
   const order = "target" in input ? input : undefined;
   const lookup = "slug" in input ? input : undefined;
   const book = order?.book ?? {
-    collection_id: lookup?.collection || "",
+    collection_id: "",
     currency_id: lookup?.currency || "",
   };
   const gift = order && giftPresentation(order);
@@ -97,9 +86,10 @@ export function useOrderValuation(
     let nextRefresh = 0;
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const retrySoon = () => {
+    const retrySoon = (delay = 0) => {
       nextRefresh =
-        Date.now() + Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3));
+        Date.now() +
+        Math.max(delay, Math.min(30_000, 5000 * 2 ** Math.min(failures++, 3)));
     };
     const schedule = () => {
       clearTimeout(timer);
@@ -108,7 +98,10 @@ export function useOrderValuation(
         !document.hidden &&
         liveSocket.statusSnapshot().status !== "unavailable"
       )
-        timer = setTimeout(refresh, Math.max(0, nextRefresh - Date.now()));
+        timer = setTimeout(
+          refresh,
+          Math.min(2_147_483_647, Math.max(0, nextRefresh - Date.now())),
+        );
     };
     const refresh = async () => {
       if (stop.signal.aborted || document.hidden || running) return;
@@ -152,10 +145,7 @@ export function useOrderValuation(
         }
         const resolved = report.target;
         const matches = lookup
-          ? resolved.kind === "gift" &&
-            sameSlug(resolved.slug, lookup.slug) &&
-            (!lookup.collection ||
-              resolved.gift.collection_id === lookup.collection)
+          ? resolved.kind === "gift" && sameSlug(resolved.slug, lookup.slug)
           : resolved.kind !== "gift" &&
             resolved.kind !== "catalog" &&
             resolved.collection_id === book.collection_id &&
@@ -211,8 +201,12 @@ export function useOrderValuation(
             primaryFields: presentation.fields.filter((field) => field.primary),
           };
         });
-        if (valuations.some((row) => temporaryResultError(row.result)))
-          retrySoon();
+        const retryDelays = report.results.flatMap((row) => {
+          const delay =
+            "error" in row ? strategyRetryDelay(row.error) : undefined;
+          return delay === undefined ? [] : [delay];
+        });
+        if (retryDelays.length) retrySoon(Math.max(...retryDelays));
         else failures = 0;
         setState((previous) => {
           const sameTarget =
@@ -226,7 +220,11 @@ export function useOrderValuation(
             generation,
             pending: false,
             valuations: valuations.map((row) => {
-              const refreshError = temporaryResultError(row.result);
+              const refreshError =
+                "error" in row.result &&
+                strategyRetryDelay(row.result.error) !== undefined
+                  ? row.result.error.message
+                  : undefined;
               const last =
                 refreshError &&
                 sameTarget &&
@@ -332,6 +330,8 @@ export type OrderValuation = {
   result: ValuationResponse["results"][number];
   fields: PresentedField[];
   evidence: string[];
+  title: string;
+  visible: boolean;
   primaryFields: PresentedField[];
   evaluatedAt: string;
   refreshError?: string;

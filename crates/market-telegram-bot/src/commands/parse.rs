@@ -198,12 +198,6 @@ pub(super) fn command_target(target: market_links::Target) -> Result<Command, ()
         }
         Target::Market { selection } => {
             super::BotCurrency::parse(selection.filters.currency_id.as_str()).ok_or(())?;
-            if let Some(slug) = selection.gift {
-                return command_target(Target::Gift {
-                    slug,
-                    currency_id: selection.filters.currency_id,
-                });
-            }
             Ok(Command::Browse(selection))
         }
         Target::Portfolio { target } => {

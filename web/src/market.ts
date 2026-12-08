@@ -96,14 +96,6 @@ export const collectionCatalog = (
     undefined,
     revision,
   );
-export function collectionOptionsById(page: CollectionCatalog) {
-  const rows: CatalogOption[] = [
-    ...page.models.map((row) => ({ ...row, kind: "model" as const })),
-    ...page.backdrops.map((row) => ({ ...row, kind: "backdrop" as const })),
-    ...page.patterns.map((row) => ({ ...row, kind: "pattern" as const })),
-  ];
-  return new Map(rows.map((row) => [row.id, row]));
-}
 export { amount, roundedAmount } from "./amount.ts";
 /** Concrete gifts and unambiguous executions supply artwork; bids stay criteria. */
 export function modelMedia(

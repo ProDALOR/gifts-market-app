@@ -34,7 +34,7 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
     interesting: true,
   };
   try {
-    const { filters, gift, period } = selectionFromParams(params);
+    const { filters, period } = selectionFromParams(params);
     if (params.getAll("events").length > 1)
       throw Error("Repeated event filter");
     if (params.getAll("activity").length > 1)
@@ -45,7 +45,7 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
     const kinds = params.get("events")?.split(",") ?? [];
     if (kinds.some((kind) => !Object.hasOwn(activityKinds, kind)))
       throw Error("Unknown event type");
-    if (filters.number || filters.price || gift || period)
+    if (filters.number || filters.price || params.has("gift") || period)
       throw Error("This filter is not available in Feed");
     return {
       collection: filters.collection_id || "",

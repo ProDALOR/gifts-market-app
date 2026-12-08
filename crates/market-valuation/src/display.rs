@@ -39,6 +39,40 @@ pub struct EvidenceDefinition {
     pub path: &'static str,
     pub label: &'static str,
 }
+#[derive(Debug, Clone, Copy, Serialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct ResultDisplay {
+    /// RFC 6901 pointer to a result discriminator.
+    pub path: &'static str,
+    pub variants: &'static [ResultDisplayVariant],
+    pub hide_errors: bool,
+    pub compact: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct ResultDisplayVariant {
+    pub value: &'static str,
+    /// An omitted title hides this result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<&'static str>,
+}
+impl ResultDisplay {
+    pub(crate) fn title(
+        self,
+        default: &'static str,
+        data: &serde_json::Value,
+        error: bool,
+    ) -> Option<&'static str> {
+        if error && self.hide_errors {
+            return None;
+        }
+        let value = data.pointer(self.path).and_then(serde_json::Value::as_str);
+        self.variants
+            .iter()
+            .find(|variant| Some(variant.value) == value)
+            .map_or(Some(default), |variant| variant.title)
+    }
+}
 impl FieldDefinition {
     pub const fn currency(id: &'static str, label: &'static str, decimals: Option<u8>) -> Self {
         Self {
@@ -82,6 +116,12 @@ pub struct ValuationDisplay {
     pub note: &'static str,
 }
 #[derive(Debug)]
+pub struct ValuationSummary {
+    pub title: &'static str,
+    pub fields: Vec<DisplayField>,
+    pub compact: bool,
+}
+#[derive(Debug)]
 pub struct DisplayField {
     pub id: &'static str,
     pub label: &'static str,
@@ -110,6 +150,7 @@ impl DisplayDefinition {
         data: &serde_json::Value,
         error: Option<&str>,
         currency: &market_gifts::CurrencyId,
+        primary_only: bool,
     ) -> ValuationDisplay {
         let error_field = self
             .fields
@@ -125,6 +166,7 @@ impl DisplayDefinition {
         };
         let fields = definitions
             .iter()
+            .filter(|field| !primary_only || field.primary)
             .map(|field| {
                 let metric = field.path.map_or(&data[field.id], |path| {
                     data.pointer(path).unwrap_or(&serde_json::Value::Null)
@@ -170,7 +212,7 @@ impl DisplayDefinition {
                 }
             })
             .collect();
-        let evidence = if error.is_some() {
+        let evidence = if error.is_some() || primary_only {
             vec![]
         } else {
             self.evidence

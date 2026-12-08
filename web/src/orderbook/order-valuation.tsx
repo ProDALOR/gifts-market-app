@@ -20,7 +20,8 @@ export function OrderValuationSummary({
   price?: string;
   currency?: string;
 }) {
-  const { available, loading, error, report, valuations } = state;
+  const { available, loading, error, report } = state;
+  const valuations = state.valuations.filter((valuation) => valuation.visible);
   return (
     <section
       className={criteria ? "matching-floor" : "valuation-summary"}
@@ -78,12 +79,7 @@ function StrategyRow({
   price?: string;
   currency?: string;
 }) {
-  const { strategy, primaryFields, stale, result } = valuation;
-  const salesBasis =
-    result?.strategy === "sales_mark" && "data" in result
-      ? result.data.basis
-      : undefined;
-  if (salesBasis === "floor_only") return null;
+  const { strategy, title, primaryFields, stale } = valuation;
   const primary =
     primaryFields.length === 1 ? primaryFields[0].value : undefined;
   const comparison =
@@ -99,17 +95,15 @@ function StrategyRow({
     <section
       className="valuation-strategy-row"
       data-strategy={strategy.id}
-      aria-label={strategy.name}
+      aria-label={title}
     >
       <div className="valuation-result-row">
         <div className="valuation-heading">
-          <h4>
-            {salesBasis === "sales_only" ? "Comparable sales" : strategy.name}
-          </h4>
+          <h4>{title}</h4>
           <ValuationInfo
             state={state}
             valuation={valuation}
-            label={multiple ? `How is ${strategy.name} calculated?` : undefined}
+            label={multiple ? `How is ${title} calculated?` : undefined}
           />
         </div>
         <div className="valuation-primary-result">

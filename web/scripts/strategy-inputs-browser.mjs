@@ -210,8 +210,9 @@ try {
         if (temporaryGiftFailure) {
           delete gift.data;
           gift.error = {
-            code: "unavailable",
-            message: "Delayed estimate temporarily unavailable",
+            code: "not_enough_data",
+            message: "Delayed valuation is warming up",
+            retry_after_ms: 9000,
           };
           selection.data.mark.value = "11";
         } else if (sparseGift) {
@@ -367,6 +368,12 @@ try {
     queries.length,
     beforePartial + 1,
     "All strategies share one request",
+  );
+  await page.clock.fastForward(5_000);
+  assert.equal(
+    queries.length,
+    beforePartial + 1,
+    "Missing samples use the normal refresh cadence",
   );
   for (const width of [320, 390, 1200]) {
     await page.setViewportSize({ width, height: 850 });
@@ -702,6 +709,12 @@ try {
   assert.equal(queries.length, beforeFailure + 1);
   temporaryGiftFailure = false;
   await page.clock.fastForward(5_000);
+  assert.equal(
+    queries.length,
+    beforeFailure + 1,
+    "Warmup respects the server retry delay",
+  );
+  await page.clock.fastForward(4_000);
   await giftEstimate
     .getByText("Previous estimate", { exact: true })
     .waitFor({ state: "hidden" });

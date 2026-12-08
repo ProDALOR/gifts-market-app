@@ -9,7 +9,6 @@ import {
 } from "../src/app/routes.ts";
 import { lastViewKey } from "../src/app/last-view.ts";
 import {
-  marketLaunch,
   portfolioLaunch,
   decodedPortfolio,
 } from "./navigation-helpers.ts";
@@ -89,15 +88,7 @@ test("portfolio launch targets apply once and explicit routes override persisten
   );
 });
 test("gift launches canonicalize public selection once without keeping launch credentials in URLs", () => {
-  const ctx = context(
-    marketLaunch(
-      new URLSearchParams({
-        gift: "Gift-123",
-        collection: "gift",
-        currency: "XTR",
-      }),
-    )!,
-  );
+  const ctx = context("market-bids__ci-unrelated__currency-XTR__gift-Gift-123");
   const first = initialLocation(
     ctx,
     new URL(
@@ -105,9 +96,8 @@ test("gift launches canonicalize public selection once without keeping launch cr
     ),
     null,
   );
-  assert.equal(first.route.page, "market");
-  assert.match(first.href, /gift=Gift-123/);
-  assert.match(first.href, /currency=XTR/);
+  assert.equal(first.route.page, "gift");
+  assert.equal(first.href, "/gift/Gift-123?currency=XTR");
   assert(!first.href.includes("private"));
   assert(!first.href.includes("tgWebApp"));
   const returned = initialLocation(
@@ -115,10 +105,7 @@ test("gift launches canonicalize public selection once without keeping launch cr
     new URL("https://market.test/?collection=gift&currency=GRAM"),
     { giftsMarket: { page: "market", index: 1 } },
   );
-  assert(
-    !returned.href.includes("gift=Gift-123"),
-    "closing a gift must survive navigation and reload",
-  );
+  assert.equal(returned.route.page, "market", "returning must not replay the launch");
 });
 test("standalone gift links resolve independently of the last market and Telegram launch state", () => {
   const root = "https://market.test";
@@ -147,6 +134,20 @@ test("standalone gift links resolve independently of the last market and Telegra
     null,
   );
   assert.equal(old.href, direct.href);
+  for (const href of [
+    "/?gift=MythMask-52692&collection=unrelated&currency=XTR",
+    "/?gift=MythMask-52692&f=c%3Dunrelated&currency=XTR&mode=bid",
+    "/?gift=MythMask-52692&collection=unrelated&currency=STARS",
+    "/#gift=MythMask-52692&f=c%3Dunrelated&currency=XTR",
+  ])
+    assert.equal(initialLocation(context(""), new URL(href, root), null).href, direct.href);
+  const invalid = initialLocation(
+    context(""),
+    new URL("/?gift=Gift-1&gift=Gift-2&collection=unrelated", root),
+    null,
+  );
+  assert.equal(invalid.route.invalidGift, true);
+  assert.equal(invalid.route.page, "gift");
   assert.equal(pathRoute("/gift/MythMask-0").invalidGift, true);
 });
 test("gift lookup accepts Telegram gift URLs and rejects unrelated or malformed inputs", () => {

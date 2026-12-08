@@ -6,6 +6,7 @@ import {
   validateDefinitions,
 } from "../src/valuation/presentation.ts";
 import type { ValuationResponse, ValuationStrategy } from "../src/market.ts";
+import { strategyRetryDelay } from "../src/retry.ts";
 type Result = ValuationResponse["results"][number];
 const strategy: ValuationStrategy = {
   purpose: "estimate",
@@ -41,6 +42,54 @@ const strategy: ValuationStrategy = {
 };
 const outcome = (data: unknown): Result =>
   ({ strategy: "future", revision: "r1", data }) as Result;
+
+test("discovered result rules hide redundant results and supply alternate titles", () => {
+  const metadata: ValuationStrategy = {
+    ...strategy,
+    result_display: {
+      path: "/basis",
+      variants: [
+        { value: "floor_only" },
+        { value: "sales_only", title: "Comparable sales" },
+      ],
+      hide_errors: true,
+      compact: true,
+    },
+  };
+  validateDefinitions([metadata]);
+  const present = (basis: string) =>
+    presentResult(
+      metadata,
+      outcome({ basis, decision: { value: "10" }, score: { value: "3" } }),
+      "GRAM",
+    );
+  assert.equal(present("floor_only").visible, false);
+  assert.equal(present("sales_only").visible, true);
+  assert.equal(present("sales_only").title, "Comparable sales");
+  assert.equal(present("blended").title, strategy.name);
+  assert.equal(
+    presentResult(
+      metadata,
+      {
+        strategy: "future",
+        revision: "r1",
+        error: { code: "not_enough_data", message: "No comparable sales" },
+      } as Result,
+      "GRAM",
+    ).visible,
+    false,
+  );
+});
+
+test("missing samples and scan limits do not trigger rapid retries", () => {
+  assert.equal(strategyRetryDelay({ code: "not_enough_data" }), undefined);
+  assert.equal(strategyRetryDelay({ code: "capacity_exceeded" }), undefined);
+  assert.equal(strategyRetryDelay({ code: "unavailable" }), 0);
+  assert.equal(
+    strategyRetryDelay({ code: "not_enough_data", retry_after_ms: 2500 }),
+    2500,
+  );
+});
 
 test("presentation reads typed metrics and evidence using discovered fields without mutating the report", () => {
   validateDefinitions([strategy]);

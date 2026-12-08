@@ -26,9 +26,6 @@ import { CollectionRail } from "./collections/collection-picker";
 import { TraitPickers } from "./collections/trait-pickers";
 import { TraitPreview } from "./previews/trait-preview";
 import { VenuePicker } from "./ui/market-controls";
-import { SlugDetails } from "./orderbook/slug-details";
-import { normalizeSlug } from "./valuation/slug";
-import type { ValuationSubject } from "./order-target";
 import { OrderDetails } from "./orderbook/order-details";
 import { FloorsProvider, FloorsStatus } from "./valuation/floors";
 import { orderKey } from "./orderbook/order-activity";
@@ -77,24 +74,6 @@ export function MarketPage({ context }: { context: TelegramContext }) {
   useLayoutEffect(() => {
     retainedFeed.current = entryFeed.current;
   }, [retainedFeed, entryFeed]);
-  const [giftSlug, setGiftSlug] = useState(() => {
-    const value = selectionAt(location).get("gift");
-    return normalizeSlug(value) ? value! : undefined;
-  });
-  const [slugSubject, setSlugSubject] = useState<ValuationSubject>();
-  const closeSlug = () => {
-    setGiftSlug(undefined);
-    setSlugSubject(undefined);
-    const url = new URL(location.href);
-    const params = selectionAt(url);
-    params.delete("gift");
-    history.replaceState(
-      history.state,
-      "",
-      selectionHref(url.pathname, params),
-    );
-    navigation?.rememberLocation();
-  };
   const [selected, setSelected] = useHistoryState<Order | undefined>(
     "market.preview",
     () => undefined,
@@ -104,8 +83,8 @@ export function MarketPage({ context }: { context: TelegramContext }) {
     [openTrait, setOpenTrait] = useState<TraitKey>();
   const choice = { ...storedChoice, currency };
   const sharingScope = useMemo(
-    () => JSON.stringify([storedChoice, currency, selected?.id, giftSlug]),
-    [storedChoice, currency, selected?.id, giftSlug],
+    () => JSON.stringify([storedChoice, currency, selected?.id]),
+    [storedChoice, currency, selected?.id],
   );
   const sharing = useSharing(context, sharingScope);
   const shareValuation = sharing.available
@@ -214,14 +193,11 @@ export function MarketPage({ context }: { context: TelegramContext }) {
   }, [directory, availableTypes, choice.collection, currency, item]);
   useEffect(() => {
     const p = selectionParams(
-      choiceSelection(
-        {
-          ...choice,
-          collection: preferredSelector(item) ?? choice.collection,
-          filters: filterAliases,
-        },
-        giftSlug,
-      ),
+      choiceSelection({
+        ...choice,
+        collection: preferredSelector(item) ?? choice.collection,
+        filters: filterAliases,
+      }),
     );
     history.replaceState(
       history.state,
@@ -229,7 +205,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
       selectionHref(location.pathname, p),
     );
     navigation?.rememberLocation();
-  }, [JSON.stringify(choice), item, filterAliases, giftSlug]);
+  }, [JSON.stringify(choice), item, filterAliases]);
   const choiceKey = JSON.stringify({
     ...choice,
     collection: item?.id || choice.collection,
@@ -310,7 +286,6 @@ export function MarketPage({ context }: { context: TelegramContext }) {
   );
   useNavigationBack(!!openTrait, () => setOpenTrait(undefined));
   const set = (next: Choice) => {
-    closeSlug();
     setCurrency(next.currency);
     setChoice(next);
     setOpenTrait(undefined);
@@ -378,10 +353,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
   );
 
   const selectedCollection = types.find(
-    (collection) =>
-      collection.id ===
-      (selected?.book.collection_id ??
-        (giftSlug ? choice.collection : undefined)),
+    (collection) => collection.id === selected?.book.collection_id,
   );
 
   if (catalogLoading && !types.length && !startupError)
@@ -391,7 +363,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
       currency={choice.currency}
       collection={choice.collection}
       collections={floorCollections}
-      order={selected ?? slugSubject}
+      order={selected}
     >
       <div className="workspace">
         <main className="orderbook market-shell">
@@ -665,10 +637,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                   selected:
                     selected?.id === order.id &&
                     selected.book.venue_id === order.book.venue_id,
-                  open: (order) => {
-                    closeSlug();
-                    setSelected(order);
-                  },
+                  open: setSelected,
                 })}
               />
               {!displayOrders.length &&
@@ -697,20 +666,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
             </section>
           </div>
         </main>
-        <BackToTop target={controls} blocked={!!selected || !!giftSlug} />
-        {giftSlug && choice.collection && choice.currency && (
-          <SlugDetails
-            slug={giftSlug}
-            collection={choice.collection}
-            currency={choice.currency}
-            options={options}
-            names={names}
-            preview={selectedCollection?.preview ?? undefined}
-            onGift={setSlugSubject}
-            close={closeSlug}
-            share={shareValuation}
-          />
-        )}
+        <BackToTop target={controls} blocked={!!selected} />
         {selected && (
           <OrderDetails
             collectionPreview={selectedCollection?.preview ?? undefined}

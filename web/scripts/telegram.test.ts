@@ -4,6 +4,7 @@ import {
   launchParams,
 } from "./navigation-helpers.ts";
 import { selectionFromParams } from "../src/market-selection.ts";
+import { initialLocation } from "../src/app/routes.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -78,13 +79,14 @@ test("gift preview deep links preserve only public gift selection", () => {
       token: "private",
     }),
   )!;
-  const result = launchParams(
+  assert.equal(payload, "gift-Gift-123");
+  const result = initialLocation(
     { initData: new URLSearchParams({ start_param: payload }).toString() },
-    "",
+    new URL("https://markets.example/?token=private"),
+    null,
   );
-  assert.equal(result.get("gift"), "Gift-123");
-  assert.equal(selectionFromParams(result).filters.collection_id, "c");
-  assert.equal(result.has("token"), false);
+  assert.equal(result.route.slug, "Gift-123");
+  assert.equal(result.href, "/gift/Gift-123?currency=GRAM");
 });
 
 test("expired sign-in recovery preserves oversized selections in a bot draft", () => {
@@ -95,6 +97,10 @@ test("expired sign-in recovery preserves oversized selections in a bot draft", (
   };
   const small = new URLSearchParams({ gift: "Gift-123", currency: "GRAM" });
   assert.equal(telegramReopenLink(config, small), telegramLink(config, small));
+  assert.equal(
+    new URL(telegramReopenLink(config, small)!).searchParams.get("startapp"),
+    "gift-Gift-123",
+  );
   const large = new URLSearchParams({
     collection: "gift",
     filters: JSON.stringify({

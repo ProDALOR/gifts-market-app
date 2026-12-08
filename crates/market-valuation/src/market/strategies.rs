@@ -29,9 +29,9 @@ impl Strategy for AskFloor {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
-        Self::for_target(input.target(), context)
+        Self::for_target(input.target(), reads.primary)
     }
 }
 impl AskFloor {
@@ -61,35 +61,26 @@ pub(crate) fn matching_ask_floor(
     target: &ResolvedTarget,
 ) -> Result<FloorValuation, ValuationError> {
     let query = target.query(context.currency().clone(), OrderSource::Asks, None);
-    let mut token = String::new();
     let mut floor = crate::floors::Floor::default();
-    let mut budget = market_replica::catalog_read::ScanBudget::default();
-    loop {
-        budget.page()?;
-        let page = context.orders(&query, token)?;
-        for order in page.data {
-            context.snapshot().check_cancelled()?;
-            if order
-                .expires_at
-                .is_some_and(|expiry| expiry <= context.snapshot().observed_at())
-                || !eligible(&order, target)
-            {
-                continue;
-            }
-            if floor.observations as usize >= MAX_OBSERVATIONS {
-                return Err(ValuationError::capacity("ask observation budget exceeded"));
-            }
-            let gift = match &order.target {
-                GiftTarget::Gift { gift } => Some(Arc::new(gift.id.clone())),
-                _ => None,
-            };
-            floor.observe(&order.price, gift.as_ref());
+    context.scan_orders(&query, None, |order| {
+        if order
+            .expires_at
+            .is_some_and(|expiry| expiry <= context.snapshot().observed_at())
+            || !eligible(&order, target)
+        {
+            return Ok(());
         }
-        if page.next_page_token.is_empty() {
-            break;
+        if floor.observations as usize >= MAX_OBSERVATIONS {
+            return Err(ValuationError::capacity("ask observation budget exceeded"));
         }
-        token = page.next_page_token;
-    }
+        let order = order.into_data();
+        let gift = match order.target {
+            GiftTarget::Gift { gift } => Some(Arc::new(gift.id)),
+            _ => None,
+        };
+        floor.observe(&order.price, gift.as_ref());
+        Ok(())
+    })?;
     Ok(floor.valuation(true))
 }
 pub struct ExecutionMean;
@@ -130,9 +121,9 @@ impl Strategy for ExecutionMean {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
-        let stats = context.executions(input)?;
+        let stats = reads.primary.executions(input)?;
         Ok(ExecutionPriceValuation {
             price: stats.mean(),
             period: input.period().as_period(),
@@ -143,30 +134,8 @@ impl Strategy for ExecutionMean {
 pub struct ExecutionMedian;
 impl Strategy for ExecutionMedian {
     const DISPLAY: crate::DisplayDefinition = crate::DisplayDefinition {
-        fields: &[crate::FieldDefinition::currency("price", "Value", Some(2)).primary()],
-        evidence: &[
-            crate::EvidenceDefinition {
-                path: "/evidence/executions",
-                label: "executions",
-            },
-            crate::EvidenceDefinition {
-                path: "/evidence/gifts",
-                label: "gifts",
-            },
-            crate::EvidenceDefinition {
-                path: "/evidence/venues",
-                label: "venues",
-            },
-            crate::EvidenceDefinition {
-                path: "/evidence/first_execution",
-                label: "first execution",
-            },
-            crate::EvidenceDefinition {
-                path: "/evidence/last_execution",
-                label: "last execution",
-            },
-        ],
         note: "Median per execution record; observed history only.",
+        ..ExecutionMean::DISPLAY
     };
     type Input = ExecutionInput;
     const ID: &'static str = "execution_median";
@@ -178,9 +147,9 @@ impl Strategy for ExecutionMedian {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: crate::StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
-        let stats = context.executions(input)?;
+        let stats = reads.primary.executions(input)?;
         Ok(ExecutionPriceValuation {
             price: stats.median(),
             period: input.period().as_period(),

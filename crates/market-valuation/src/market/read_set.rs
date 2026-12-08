@@ -4,7 +4,8 @@ use crate::{
     floors::{REFRESH_INTERVAL, Statistics, StatisticsRead},
     source::{BookScope, OrderDependency, ReadDependencies, ValuationSnapshot},
 };
-use market_gifts::{CollectionId, CurrencyId, ResolvedGiftOrderQuery};
+use market_gifts::{CollectionId, CurrencyId};
+use market_hub_protocol::wire as w;
 use std::sync::Arc;
 use tokio::time::Instant;
 #[derive(Clone)]
@@ -48,20 +49,19 @@ impl Observations {
     pub fn observe(
         &mut self,
         snapshot: &ValuationSnapshot,
-        query: &ResolvedGiftOrderQuery,
+        request: &w::ReadRequest,
     ) -> Result<(), ValuationError> {
-        let dependency = snapshot.order_dependency(query)?;
         if !self
             .observations
             .iter()
-            .any(|previous| previous.same_query(&dependency))
+            .any(|previous| previous.matches(request))
         {
             if self.observations.len() >= 128 {
                 return Err(ValuationError::capacity(
                     "valuation observation dependency budget exceeded",
                 ));
             }
-            self.observations.push(dependency);
+            self.observations.push(snapshot.order_dependency(request)?);
         }
         Ok(())
     }

@@ -51,6 +51,32 @@ test("typed envelopes preserve opaque revisions and exact decimal strings", () =
   ])
     assert.deepEqual(parseFrame(JSON.stringify(frame)), frame);
 });
+test("a strategy failure may carry a positive bounded millisecond retry hint", () => {
+  const failure = (retry_after_ms?: unknown) => ({
+    ...result,
+    data: {
+      ...result.data,
+      results: [
+        {
+          strategy: "gift_floor",
+          revision: "r1",
+          error: {
+            code: "not_enough_data",
+            message: "Warming up",
+            retry_after_ms,
+          },
+        },
+      ],
+    },
+  });
+  for (const delay of [undefined, 2500])
+    assert.deepEqual(
+      parseFrame(JSON.stringify(failure(delay))),
+      JSON.parse(JSON.stringify(failure(delay))),
+    );
+  for (const delay of [0, -1, 1.5, "2500", null, 0x1_0000_0000])
+    assert.throws(() => parseFrame(JSON.stringify(failure(delay))));
+});
 test("invalid JSON, envelope identities and malformed payloads are rejected before dispatch", () => {
   for (const invalid of [
     null,

@@ -125,18 +125,6 @@ export function fixtureDisplay(id) {
           currency("model_floor", "Model floor"),
           currency("backdrop_floor", "Backdrop floor"),
           currency("model_backdrop_floor", "Model & backdrop floor"),
-          {
-            id: "model_multiplier",
-            label: "Model multiplier",
-            primary: false,
-            format: { kind: "number", decimals: 2, suffix: "×" },
-          },
-          {
-            id: "backdrop_multiplier",
-            label: "Backdrop multiplier",
-            primary: false,
-            format: { kind: "number", decimals: 2, suffix: "×" },
-          },
         ],
         evidence: [{ path: "/collection_floor/count", label: "gifts" }],
         note: "Current asks, before fees.",

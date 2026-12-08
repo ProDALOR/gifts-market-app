@@ -24,7 +24,6 @@ import {
   lastViewHref,
   pagePath,
   pathRoute,
-  returnPage,
 } from "./routes";
 import type { Page, Route } from "./routes";
 import { lastViewKey, readLastView, writeLastView } from "./last-view";
@@ -253,19 +252,14 @@ export function NavigationProvider({
     history.scrollRestoration = "manual";
     const pop = () => {
       rememberScroll();
-      const saved = history.state?.giftsMarket;
-      const next = {
-        ...pathRoute(location.pathname),
-        index:
-          Number.isSafeInteger(saved?.index) && saved.index >= 0
-            ? saved.index
-            : 0,
-        ...(returnPage(saved?.returnTo)
-          ? { returnTo: returnPage(saved?.returnTo) }
-          : {}),
-      };
-      const nextCurrency = selectionAt(location).get("currency");
-      if (nextCurrency) setCurrency(nextCurrency);
+      const url = new URL(location.href);
+      const { route: next, href, currency } = initialLocation(context, url, {
+        giftsMarket: history.state?.giftsMarket ?? {},
+      });
+      if (href !== url.pathname + url.search + url.hash)
+        history.replaceState({ ...history.state, giftsMarket: next }, "", href);
+      if (next.page === "gift" || selectionAt(url).has("currency"))
+        setCurrency(currency);
       current.current = next;
       setRoute(next);
     };
@@ -274,7 +268,7 @@ export function NavigationProvider({
       history.scrollRestoration = previous;
       window.removeEventListener("popstate", pop);
     };
-  }, []);
+  }, [context, rememberScroll]);
   useLayoutEffect(() => {
     const target = scrolls.current.get(route.index) ?? 0;
     restoring.current = target;

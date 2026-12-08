@@ -18,9 +18,9 @@ impl Strategy for DelayedAskFloor {
     fn evaluate(
         &self,
         input: &Self::Input,
-        context: &ValuationContext<'_>,
+        reads: StrategyReads<'_, '_>,
     ) -> Result<Self::Output, ValuationError> {
-        AskFloor.evaluate(input, context)
+        AskFloor.evaluate(input, reads)
     }
 }
 

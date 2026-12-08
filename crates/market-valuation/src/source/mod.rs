@@ -6,13 +6,11 @@ mod gift;
 mod inventory;
 mod orders;
 mod references;
-pub(crate) use dependencies::METADATA_KEY_LIMIT;
-pub(crate) use dependencies::OrderDependency;
-pub use dependencies::ReadDependencies;
+pub(crate) use dependencies::{METADATA_KEY_LIMIT, OrderDependency, ReadDependencies};
 pub use market_gifts::GiftTraitKind;
 use market_replica::{ReadExecutor, ReplicaReader};
-pub(crate) use orders::AskBookSnapshot;
 pub use orders::BookScope;
+pub(crate) use orders::{AskBookSnapshot, OrderRead};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
@@ -147,11 +145,11 @@ impl ValuationSnapshot {
         strategies: &[&crate::strategy::Registration],
     ) -> Result<bool> {
         Ok(self.sync()?.state != market_gifts::SyncState::Live
-            || strategies.iter().any(|entry| {
-                let policy = entry.metadata().snapshot;
-                policy != market_replica::SnapshotPolicy::Live
-                    && self.select(policy).is_ok_and(|selected| selected.stale)
-            }))
+            || strategies
+                .iter()
+                .flat_map(|entry| entry.metadata().snapshot_policies())
+                .find(|policy| *policy != market_replica::SnapshotPolicy::Live)
+                .is_some_and(|policy| self.select(policy).is_ok_and(|selected| selected.stale)))
     }
     pub(crate) fn identity(&self) -> Result<market_replica::SnapshotIdentity> {
         self.reader.snapshot_identity()

@@ -67,7 +67,7 @@ function CalculationPopup({
       label="Calculation guide"
       close={close}
       closeLabel="Close calculation guide"
-      heading={strategy.name}
+      heading={valuation.title}
     >
       <div className="valuation-popup-body">
         <section aria-label="Valuation result" aria-busy={state.loading}>
