@@ -78,7 +78,12 @@ function StrategyRow({
   price?: string;
   currency?: string;
 }) {
-  const { strategy, primaryFields, stale } = valuation;
+  const { strategy, primaryFields, stale, result } = valuation;
+  const salesBasis =
+    result?.strategy === "sales_mark" && "data" in result
+      ? result.data.basis
+      : undefined;
+  if (salesBasis === "floor_only") return null;
   const primary =
     primaryFields.length === 1 ? primaryFields[0].value : undefined;
   const comparison =
@@ -98,7 +103,9 @@ function StrategyRow({
     >
       <div className="valuation-result-row">
         <div className="valuation-heading">
-          <h4>{strategy.name}</h4>
+          <h4>
+            {salesBasis === "sales_only" ? "Comparable sales" : strategy.name}
+          </h4>
           <ValuationInfo
             state={state}
             valuation={valuation}

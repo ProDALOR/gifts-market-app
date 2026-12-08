@@ -7,6 +7,7 @@ import { GiftArtwork } from "../previews/gift-artwork";
 import type { ValuationSubject } from "../order-target";
 import { Modal } from "../ui/modal";
 import { GiftPricing } from "./gift-pricing";
+import { RecentSales } from "./recent-sales";
 import { ShareIcon, VenueIcon } from "../ui/icons";
 import { OrderAttributes } from "../orderbook/order-attributes";
 import { BidPreview } from "../orderbook/bid-preview";
@@ -209,6 +210,13 @@ export function GiftDetailsView({
               names={names}
               collectionPreview={collectionPreview}
               valuation={state}
+            />
+          )}
+          {selected && (
+            <RecentSales
+              key={`sales:${state.key}`}
+              subject={selected}
+              names={names}
             />
           )}
           {removed && (

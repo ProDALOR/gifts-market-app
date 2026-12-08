@@ -15,6 +15,7 @@ pub struct ValuationHandle {
     watch_slots: Arc<tokio::sync::Semaphore>,
     batch_slots: Arc<tokio::sync::Semaphore>,
     gift_resolver: GiftResolverState,
+    comparison: Arc<crate::comparison::Comparison>,
 }
 impl ValuationHandle {
     pub(crate) async fn closed(&self) {
@@ -181,10 +182,18 @@ impl ValuationHandle {
         request: crate::market::PreparedQuery,
         previous: Option<Arc<crate::market::ValuationRead>>,
     ) -> Result<Arc<crate::market::ValuationRead>, ValuationError> {
-        self.native
+        let result = self
+            .native
             .evaluate(Work { request, previous })
             .await
-            .map_err(crate::client::actor_error)
+            .map_err(crate::client::actor_error)?;
+        self.comparison.record(&result.report);
+        Ok(result)
+    }
+
+    /// Deliver confirmed sales to the paired-mark comparison.
+    pub fn observe_sale(&self, sale: &market_gifts::GiftOrder) {
+        self.comparison.observe_sale(sale);
     }
 
     pub async fn watch(&self, request: ValuationQuery) -> Result<ValuationWatch, ValuationError> {
@@ -256,6 +265,7 @@ impl ValuationHandle {
                 watch_slots: Arc::new(tokio::sync::Semaphore::new(32)),
                 batch_slots: Arc::new(tokio::sync::Semaphore::new(32)),
                 gift_resolver,
+                comparison: Default::default(),
             },
             service.task,
         ))

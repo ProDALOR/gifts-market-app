@@ -15,7 +15,7 @@ const h=React.createElement,root=createRoot(document.getElementById('root'));
 window.show=(kind,price,currency,scale=1,long=false)=>{
  const valuations=['floor','bid'].map((id,index)=>{const field={id:'price',label:'Price',primary:true,value:{kind:'currency',amount:long?'123456789012345678901234567890.123456789':'8.33',currency_id:currency}};return{strategy:{id,name:long?'A long registered strategy name that must remain readable':index?'Best bid':'Gift floor',purpose:index?'reference':'estimate',description:'Calculation details',revision:'one',documentation_url:'/__guide',documentation_revision:'one',display:{note:'',fields:[],evidence:[]}},primaryFields:[field],fields:[field],evidence:[],stale:false}});
  const state={key:'gift',available:true,loading:false,valuations,report:{evaluated_at:'2026-11-26T12:00:00Z',results:[]}};
- const order=kind==='portfolio'?undefined:{kind,price,executed_at:kind==='executed'?'2026-11-26T12:00:00Z':null};
+ const order=kind==='portfolio'?undefined:{kind,price,executed_at:kind==='executed'?'2026-11-26T12:00:00Z':null,usd_at_sale:kind==='executed'&&currency==='GRAM'?{value:'12.34',resolution:'hourly'}:undefined};
  flushSync(()=>root.render(h('main',{className:'detail-body pricing-test'},h(GiftPricing,{order,state,currency,criteria:kind==='bid'}))));
  const elements=[...document.querySelectorAll('.detail-pricing *')];for(const el of elements)el.style.removeProperty('font-size');
  const sizes=elements.map(el=>[el,parseFloat(getComputedStyle(el).fontSize)]);
@@ -115,6 +115,12 @@ try {
             layout.contained && layout.fullText && layout.noScroll,
             `${ratio}x ${width}px ${kind} ${scale}× font: ${JSON.stringify(layout)}`,
           );
+          const usd = await page.locator(".detail-price-usd").allTextContents();
+          assert.equal(
+            usd.length,
+            kind === "executed" && currency === "GRAM" ? 1 : 0,
+          );
+          if (usd.length) assert.match(usd[0], /12[.,]34 at sale/);
           if (kind !== "portfolio")
             assert.equal(
               layout.main,

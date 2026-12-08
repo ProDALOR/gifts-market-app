@@ -41,9 +41,21 @@ try {
   page.setDefaultTimeout(10000);
   const errors = [],
     queries = [],
+    salesQueries = [],
     cancelled = [];
-  let held;
+  let held, pendingSales;
+  let failSimilar = true;
   page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error" && message.text().includes("the same key"))
+      errors.push(message.text());
+  });
+  await page.route("**/media/icons/**", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></svg>',
+    }),
+  );
   await page.route("**/valuations/strategies", (route) =>
     route.fulfill({
       json: [
@@ -97,6 +109,73 @@ try {
             data: floorReport(command.params, ["m"], ["b"]),
           }),
         );
+        return;
+      }
+      if (command.type === "request" && command.method === "orders.query") {
+        salesQueries.push(command);
+        const { filters } = command.params;
+        assert.equal(command.params.source, "history");
+        assert.equal(command.params.sort, "time_desc");
+        assert.equal(command.params.limit, 8);
+        assert.equal(filters.collection_id, "c");
+        assert.equal(filters.currency_id, "GRAM");
+        const number = filters.number?.min ?? 71;
+        if (filters.number) assert.equal(filters.number.max, number);
+        else {
+          assert.deepEqual(filters.models, ["m"]);
+          assert.deepEqual(filters.backdrops, ["b"]);
+        }
+        if (!filters.number && failSimilar) {
+          failSimilar = false;
+          socket.send(
+            JSON.stringify({
+              type: "error",
+              id: command.id,
+              error: { code: "unavailable", message: "History unavailable" },
+            }),
+          );
+          return;
+        }
+        const at = new Date(Date.now() - 3600000).toISOString();
+        const send = () =>
+          socket.send(
+            JSON.stringify({
+              type: "result",
+              id: command.id,
+              method: command.method,
+              data: [
+                {
+                  id: "sale-" + number,
+                  book: {
+                    venue_id: "getgems",
+                    collection_id: "c",
+                    currency_id: "GRAM",
+                  },
+                  kind: "executed",
+                  price: "12.345",
+                  quantity: 1,
+                  target: {
+                    kind: "gift",
+                    id: "g" + number,
+                    number,
+                    traits: { model: "m", backdrop: "b" },
+                  },
+                  observed_at: at,
+                  executed_at: at,
+                  usd_at_sale: {
+                    value: "9.87",
+                    rate_at: at,
+                    resolution: "hourly",
+                  },
+                  market_url: "https://getgems.io/history",
+                  key: "aa",
+                },
+              ],
+              range: { start: null, end: null },
+            }),
+          );
+        if (number === 3) pendingSales = { id: command.id, send };
+        else send();
         return;
       }
       if (command.type !== "request" || command.method !== "valuation.query")
@@ -239,6 +318,60 @@ try {
   await page
     .getByRole("button", { name: "Close calculation guide", exact: true })
     .click();
+  assert.equal(salesQueries.length, 0, "closed sales cost no query");
+  const sales = page.locator(".detail-sales");
+  const summary = sales.locator("summary");
+  await page.setViewportSize({ width: 320, height: 844 });
+  await summary.click();
+  await sales.getByText("#2", { exact: true }).waitFor();
+  assert.equal(await sales.locator(".quote-amount").textContent(), "12.345");
+  assert.match(
+    await sales.locator(".detail-sale-price small").textContent(),
+    /9[.,]87/,
+  );
+  assert.equal(
+    await sales
+      .getByRole("link", { name: /View sale on/i })
+      .getAttribute("href"),
+    "https://getgems.io/history",
+  );
+  await sales.getByRole("button", { name: "Similar gifts" }).click();
+  await sales.getByText("Sales unavailable").waitFor();
+  await sales.getByRole("button", { name: "Retry", exact: true }).click();
+  await sales.getByText("#71", { exact: true }).waitFor();
+  await sales.getByRole("button", { name: "This gift" }).click();
+  await sales.getByText("#2", { exact: true }).waitFor();
+  await summary.click();
+  await summary.click();
+  await sales.getByText("#2", { exact: true }).waitFor();
+  assert.equal(
+    salesQueries.length,
+    3,
+    "reopening and switching back use cached rows",
+  );
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(
+      await sales.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth + 1,
+      ),
+    );
+  }
+  await page.evaluate(() => window.choose("Gift-3"));
+  await page.getByText("#3", { exact: true }).waitFor();
+  await summary.click();
+  for (let n = 0; n < 100 && !pendingSales; n++) await page.waitForTimeout(10);
+  assert.ok(pendingSales);
+  await page.evaluate(() => window.choose("Gift-4"));
+  await page.getByText("#4", { exact: true }).waitFor();
+  assert.ok(
+    cancelled.includes(pendingSales.id),
+    "switching gifts cancels pending sales",
+  );
+  pendingSales.send();
+  await summary.click();
+  await sales.getByText("#4", { exact: true }).waitFor();
+  assert.equal(await sales.getByText("#3", { exact: true }).count(), 0);
   await page
     .getByRole("button", { name: "Close details", exact: true })
     .click();
@@ -246,7 +379,7 @@ try {
   assert.equal(await page.locator("dialog").count(), 0);
   assert.deepEqual(errors, []);
   console.log(
-    "Slug preview: mobile, desktop, superseded requests, calculation popup and close passed",
+    "Slug preview: mobile, desktop, sale scopes, cache, USD, cancellation and calculation popup passed",
   );
 } finally {
   await browser?.close();

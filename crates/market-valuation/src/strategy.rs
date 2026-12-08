@@ -1,7 +1,7 @@
 //! One typed registration table drives invocation, input validation and discovery.
 use crate::{
     AskFloor, BestBid, CatalogFloor, ExecutionMean, ExecutionMedian, ExecutionPeriod, GiftFloor,
-    InputContract, ResolvedTarget, StrategyInput, StrategyValuation, ValuationContext,
+    InputContract, ResolvedTarget, SalesMark, StrategyInput, StrategyValuation, ValuationContext,
     ValuationError,
 };
 use std::sync::Arc;
@@ -95,6 +95,7 @@ static REGISTRY: &[Registration] = &[
     register!(ExecutionMean=>ExecutionMean),
     register!(ExecutionMedian=>ExecutionMedian),
     register!(GiftFloor=>GiftFloor),
+    register!(SalesMark=>SalesMark),
 ];
 /// Portfolio-only library actors are not advertised as available query strategies.
 pub fn strategies() -> impl ExactSizeIterator<Item = &'static StrategyMetadata> + Clone {

@@ -19,7 +19,7 @@ Queries read forward in sort order within half-open key bounds. Null starts at t
 
 ## Order payloads
 
-HTTP queries, WebSocket queries, snapshots and upserts share the same `OrderedOrderResponse`. `book` supplies venue, collection and currency. Targets have a `kind` discriminator and flat fields:
+HTTP queries, WebSocket queries, snapshots and upserts share the same `OrderedOrderResponse`. `book` supplies venue, collection and currency. The optional `usd_at_sale` carries an approximate per-gift USD value, price reference time and resolution for GRAM executions with cached rate coverage. Targets have a `kind` discriminator and flat fields:
 
 ```json
 {"kind":"gift","id":"gift-id","number":42,"traits":{"model":"model-id"}}

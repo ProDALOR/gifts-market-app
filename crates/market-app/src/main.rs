@@ -122,6 +122,7 @@ async fn serve(args: Cli, stop: tokio_util::sync::CancellationToken) -> anyhow::
         #[cfg(not(feature = "bot"))]
         drop(downloads);
 
+        let rates = market_rates::HistoricalRates::default();
         let api = startup::phase(
             "http_api",
             &service_stop,
@@ -135,7 +136,8 @@ async fn serve(args: Cli, stop: tokio_util::sync::CancellationToken) -> anyhow::
         )
         .await?
         .with_media(media)
-        .with_feed(runtime.feed());
+        .with_feed(runtime.feed())
+        .with_historical_rates(rates.clone());
         #[cfg(feature = "bot")]
         let api = if let Some(portfolio) = runtime.portfolio() {
             api.with_portfolio(portfolio)
@@ -148,6 +150,10 @@ async fn serve(args: Cli, stop: tokio_util::sync::CancellationToken) -> anyhow::
             runtime.start_bot(bot)?;
         }
         runtime.start_api(api)?;
+        runtime.start_historical_rates(market_rates::Kraken::new(
+            args.data_dir.join("gram-usd-kraken.json"),
+            rates,
+        ))?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             "market app services started"

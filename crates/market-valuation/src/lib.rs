@@ -7,6 +7,10 @@ pub use display::{
 pub mod gift_floor;
 pub use gift_floor::{GiftFloor, GiftFloorBasis, GiftFloorValuation};
 mod best_bid;
+mod sales_mark;
+pub use sales_mark::{
+    ComparableSales, ComparableScope, SalesMark, SalesMarkBasis, SalesMarkValuation,
+};
 mod strategy;
 pub use best_bid::{BestBid, BestBidValuation, BidOrder, BidQuote, BidReferences};
 pub use market_replica::SnapshotPolicy;
@@ -15,6 +19,7 @@ pub use strategy::{
     strategies_for, strategy,
 };
 mod client;
+mod comparison;
 mod event;
 pub use event::{EventEstimate, EventValuationQuery, PreparedEventValuations};
 mod market;

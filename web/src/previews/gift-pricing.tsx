@@ -4,6 +4,8 @@ import { OrderValuationSummary } from "../orderbook/order-valuation";
 import { ExecutionTime } from "../orderbook/execution-time";
 import { Quote } from "../ui/market-controls";
 
+import { UsdAtSale } from "./usd-at-sale";
+
 /** The same exact-price and estimate layout serves market, history and portfolio previews. */
 export function GiftPricing({
   order,
@@ -47,6 +49,12 @@ export function GiftPricing({
             <div className="detail-price">
               <Quote price={order.price} currency={currency} wrap />
               {criteria && <small className="detail-price-unit">/ gift</small>}
+              {order.usd_at_sale && (
+                <UsdAtSale
+                  quote={order.usd_at_sale}
+                  className="detail-price-usd"
+                />
+              )}
             </div>
           </div>
         </section>

@@ -56,7 +56,11 @@ function CalculationPopup({
   close: () => void;
 }) {
   useEffect(() => playbackBudget.suspendAll(), []);
-  const { strategy, fields, evidence } = valuation;
+  const { strategy, fields, evidence, result } = valuation;
+  const scope =
+    result?.strategy === "sales_mark" && "data" in result
+      ? result.data.comparables?.scope
+      : undefined;
   return (
     <Modal
       className="valuation-popup"
@@ -68,6 +72,13 @@ function CalculationPopup({
       <div className="valuation-popup-body">
         <section aria-label="Valuation result" aria-busy={state.loading}>
           <ValuationFields fields={fields} />
+          {scope && (
+            <p className="valuation-note">
+              {scope === "model_backdrop_symbol"
+                ? "Same model, backdrop and symbol"
+                : "Same model and backdrop"}
+            </p>
+          )}
           {evidence.length > 0 && (
             <p className="valuation-note">{evidence.join(" · ")}</p>
           )}

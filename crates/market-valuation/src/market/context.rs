@@ -60,6 +60,25 @@ impl<'a> ValuationContext<'a> {
             reads: RefCell::new(reads),
         }
     }
+    pub(crate) fn require_periodic_refresh(&self) {
+        self.reads
+            .borrow_mut()
+            .expires_at(self.snapshot.observed_at());
+    }
+
+    pub(crate) fn delayed_gift_floor(
+        &self,
+        gift: &crate::GiftAttributes,
+    ) -> Result<crate::ValuationMetric, ValuationError> {
+        use crate::{GiftFloor, Strategy};
+        let selected = self.snapshot.select(GiftFloor::SNAPSHOT)?;
+        let context = Self::new(&selected, &self.currency, self.books);
+        let mut reads = self.reads.borrow_mut();
+        reads.deadline = reads.deadline.min(selected.refresh_after);
+        drop(reads);
+        GiftFloor::estimate(gift, &context)
+    }
+
     pub fn snapshot(&self) -> &ValuationSnapshot {
         &self.snapshot
     }

@@ -39,8 +39,11 @@ pub struct FeedResponse<'a> {
     pub cursor: market_feed::FeedCursor,
     pub more: bool,
 }
-impl<'a> From<&'a market_feed::FeedPage> for FeedResponse<'a> {
-    fn from(page: &'a market_feed::FeedPage) -> Self {
+impl<'a> FeedResponse<'a> {
+    pub(crate) fn with_rates(
+        page: &'a market_feed::FeedPage,
+        rates: &market_rates::RateSeries,
+    ) -> Self {
         Self {
             events: page
                 .events
@@ -49,7 +52,8 @@ impl<'a> From<&'a market_feed::FeedPage> for FeedResponse<'a> {
                     id: event.id,
                     kind: event.kind,
                     observed_at: event.observed_at,
-                    order: event.order.as_ref().into(),
+                    order: crate::orders::OrderResponse::from(event.order.as_ref())
+                        .with_rates(rates),
                     previous_price: event.previous_price.as_ref(),
                     valuation: page
                         .include_valuation
@@ -68,8 +72,11 @@ pub(crate) async fn query(
     query: actix_web::web::Json<FeedQuery>,
 ) -> crate::error::Result<actix_web::HttpResponse> {
     let page = state.feed_query(query.into_inner()).await?;
+    let rates = state.rates.snapshot();
     state
-        .json_response(move |writer| serde_json::to_writer(writer, &FeedResponse::from(&page)))
+        .json_response(move |writer| {
+            serde_json::to_writer(writer, &FeedResponse::with_rates(&page, &rates))
+        })
         .await
 }
 

@@ -62,6 +62,7 @@ fn production_dependencies_follow_the_service_boundaries() {
                 "market-hub-client",
                 "market-miniapp",
                 "market-media",
+                "market-rates",
                 "market-replica",
                 "market-telegram",
                 "market-telegram-client",
@@ -80,6 +81,7 @@ fn production_dependencies_follow_the_service_boundaries() {
                 "market-links",
                 "market-miniapp",
                 "market-media",
+                "market-rates",
                 "market-valuation",
                 "market-portfolio",
             ],
@@ -107,6 +109,7 @@ fn production_dependencies_follow_the_service_boundaries() {
             &["market-gifts", "market-media", "market-invocations"],
         ),
         ("market-invocations", &[]),
+        ("market-rates", &["market-gifts"]),
         (
             "market-valuation",
             &[

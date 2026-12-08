@@ -160,6 +160,7 @@ pub enum StrategyValuation {
     ExecutionMean(ExecutionPriceValuation),
     ExecutionMedian(ExecutionPriceValuation),
     GiftFloor(Box<GiftFloorValuation>),
+    SalesMark(Box<SalesMarkValuation>),
 }
 impl StrategyValuation {
     pub fn strategy(&self) -> &'static str {
@@ -170,6 +171,7 @@ impl StrategyValuation {
             Self::ExecutionMean(_) => ExecutionMean::ID,
             Self::ExecutionMedian(_) => ExecutionMedian::ID,
             Self::GiftFloor(_) => GiftFloor::ID,
+            Self::SalesMark(_) => SalesMark::ID,
         }
     }
 }

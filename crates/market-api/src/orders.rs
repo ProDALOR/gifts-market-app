@@ -83,6 +83,9 @@ pub struct OrderResponse<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub executed_at: Option<Timestamp>,
+    /// Approximate per-gift USD value at execution time when a GRAM/USD rate is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usd_at_sale: Option<market_rates::UsdAtSale>,
     /// Validated absolute HTTP(S) source link without embedded credentials; omitted if unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub market_url: Option<String>,
@@ -99,8 +102,19 @@ impl<'a> From<&'a GiftOrder> for OrderResponse<'a> {
             observed_at: order.observed_at,
             expires_at: order.expires_at,
             executed_at: order.executed_at,
+            usd_at_sale: None,
             market_url: order.market_url.as_deref().and_then(market_link),
         }
+    }
+}
+impl OrderResponse<'_> {
+    pub(crate) fn with_rates(mut self, rates: &market_rates::RateSeries) -> Self {
+        if self.kind == GiftOrderKind::Executed {
+            self.usd_at_sale = self
+                .executed_at
+                .and_then(|at| rates.usd_at_sale(&self.book.currency_id, self.price, at));
+        }
+        self
     }
 }
 /// One opaque key provides both ordering and navigation within its query.
@@ -117,6 +131,12 @@ impl<'a> From<&'a market_actors::OrderedEntry> for OrderedOrderResponse<'a> {
             order: (&row.order).into(),
             key: &row.key,
         }
+    }
+}
+impl OrderedOrderResponse<'_> {
+    pub(crate) fn with_rates(mut self, rates: &market_rates::RateSeries) -> Self {
+        self.order = self.order.with_rates(rates);
+        self
     }
 }
 #[derive(Debug, Serialize)]
@@ -155,6 +175,16 @@ impl<'a> From<&'a market_actors::OrderRead> for OrderReadResponse<'a> {
             orders: (&read.result).into(),
             snapshot: read.snapshot.as_ref(),
         }
+    }
+}
+impl OrderSnapshotResponse<'_> {
+    pub(crate) fn with_rates(mut self, rates: &market_rates::RateSeries) -> Self {
+        self.data = self
+            .data
+            .into_iter()
+            .map(|row| row.with_rates(rates))
+            .collect();
+        self
     }
 }
 #[derive(Debug, Serialize, ToSchema)]
@@ -241,7 +271,7 @@ mod tests {
         let schema =
             serde_json::to_value(<OrderResponse<'_> as utoipa::PartialSchema>::schema()).unwrap();
         let required = schema["required"].as_array().unwrap();
-        for field in ["expires_at", "executed_at", "market_url"] {
+        for field in ["expires_at", "executed_at", "market_url", "usd_at_sale"] {
             assert!(schema["properties"].get(field).is_some());
             assert!(!required.contains(&json!(field)));
         }
@@ -314,7 +344,7 @@ mod tests {
             value["target"],
             json!({"kind":"gift","id":"gift","traits":{}})
         );
-        for field in ["expires_at", "executed_at", "market_url"] {
+        for field in ["expires_at", "executed_at", "market_url", "usd_at_sale"] {
             assert!(value.get(field).is_none(), "{field}");
         }
         draft.kind = GiftOrderKind::Executed;
@@ -324,6 +354,21 @@ mod tests {
         let value = serde_json::to_value(OrderResponse::from(&order)).unwrap();
         assert_eq!(value["executed_at"], "1970-01-01T00:00:00Z");
         assert_eq!(value["market_url"], "https://example.com/gift");
+        assert!(value.get("usd_at_sale").is_none());
+        let rates = market_rates::RateSeries::from_points(vec![market_rates::RatePoint {
+            at: Timestamp::UNIX_EPOCH,
+            usd_per_gram: "2".into(),
+            resolution: market_rates::RateResolution::Hourly,
+        }]);
+        let estimated =
+            serde_json::to_value(OrderResponse::from(&order).with_rates(&rates)).unwrap();
+        assert_eq!(estimated["price"], "1.25");
+        assert_eq!(
+            estimated["usd_at_sale"],
+            json!({
+                "value": "2.5", "rate_at": "1970-01-01T00:00:00Z", "resolution": "hourly"
+            })
+        );
     }
 
     #[test]

@@ -166,6 +166,19 @@ function order(value: unknown) {
     !record(value.target)
   )
     return false;
+  if (value.usd_at_sale !== undefined) {
+    const quote = value.usd_at_sale;
+    if (
+      value.kind !== "executed" ||
+      value.book.currency_id !== "GRAM" ||
+      !record(quote) ||
+      !text(quote.rate_at) ||
+      !text(quote.value) ||
+      !/^\d+(?:\.\d{1,2})?$/.test(quote.value) ||
+      !oneOf(quote.resolution, ["hourly", "daily"])
+    )
+      return false;
+  }
   const target = value.target;
   if (
     ["gift", "criteria", "reason", "collection_id"].some((field) =>

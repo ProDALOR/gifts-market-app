@@ -556,10 +556,14 @@
 .detail-price small {
   font-size: 11px;
 }
-.detail-price-unit {
-  flex: none;
+.detail-price-unit,
+.detail-price-usd {
   font-weight: 500;
   color: var(--muted);
+}
+.detail-price-usd {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
 }
 .detail-price .quote-amount {
   overflow-wrap: anywhere;
@@ -1356,4 +1360,134 @@ a.condition-chip:active {
     width: 44px;
     height: 44px;
   }
+}
+
+.detail-sales {
+  margin-top: var(--detail-section-gap, 12px);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+.detail-sales > summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+}
+.detail-sales > summary::-webkit-details-marker {
+  display: none;
+}
+.detail-sales > summary::after {
+  content: "";
+  margin: 0 3px 3px auto;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.detail-sales[open] > summary::after {
+  margin-bottom: -3px;
+  transform: rotate(225deg);
+}
+.detail-sales-content {
+  padding: 0 12px 8px;
+}
+.detail-sales-toolbar,
+.detail-sales-scopes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.detail-sales-toolbar {
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 5px;
+}
+.detail-sales-scopes button,
+.detail-sales-note button {
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+}
+.detail-sales-scopes button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+.detail-sales-period,
+.detail-sale time,
+.detail-sale-price small,
+.detail-sales-note {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.detail-sales-list {
+  display: grid;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.detail-sale {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) fit-content(48%);
+  gap: 6px;
+  align-items: center;
+  min-height: 48px;
+  padding-block: 4px;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.detail-sale-venue :is(a, span[role="img"]) {
+  display: grid;
+  min-width: 34px;
+  min-height: 40px;
+  place-items: center;
+  color: inherit;
+}
+.detail-sale-venue :is(svg, .venue-logo) {
+  width: 19px;
+  height: 19px;
+  object-fit: contain;
+}
+.detail-sale-facts,
+.detail-sale-price {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+.detail-sale-price {
+  text-align: end;
+}
+.detail-sale-quote {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  font-weight: 650;
+}
+.detail-sale-quote .quote-amount {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.detail-sales-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+  padding: 6px 0;
+}
+.detail-sales-note button {
+  color: var(--accent);
 }

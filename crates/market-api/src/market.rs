@@ -10,6 +10,7 @@ pub struct MarketApi {
     pub(crate) data: MarketDataHandle,
     valuation: market_valuation::ValuationHandle,
     pub(crate) feed: Option<market_feed::FeedHandle>,
+    pub(crate) rates: market_rates::HistoricalRates,
     encoder: Arc<crate::encoding::ResponseEncoder>,
     pub(crate) catalog_responses: Arc<crate::catalog::CatalogResponses>,
     pub(crate) portfolio_reads: Arc<market_portfolio::PortfolioReadCache>,
@@ -53,6 +54,7 @@ impl MarketApi {
             valuation,
             portfolio: None,
             feed: None,
+            rates: Default::default(),
             portfolio_reads: Default::default(),
             encoder: Arc::new(crate::encoding::ResponseEncoder::new(limit)),
             catalog_responses: Default::default(),
@@ -110,7 +112,7 @@ impl MarketApi {
         query: GiftOrderQuery,
         serialize: impl FnOnce(
             &mut crate::encoding::ResponseWriter,
-            &market_actors::OrderRead,
+            crate::orders::OrderReadResponse<'_>,
         ) -> serde_json::Result<()>
         + Send
         + 'static,
@@ -119,8 +121,13 @@ impl MarketApi {
         Option<market_actors::ReadSnapshotLease>,
     )> {
         let (read, lease) = self.data.query_orders_for_delivery(query).await?;
+        let rates = self.rates.snapshot();
         let body = self
-            .encode_response(move |writer| serialize(writer, &read))
+            .encode_response(move |writer| {
+                let mut response = crate::orders::OrderReadResponse::from(&read);
+                response.orders = response.orders.with_rates(&rates);
+                serialize(writer, response)
+            })
             .await?;
         Ok((body, lease))
     }

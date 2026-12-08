@@ -142,6 +142,7 @@ pub(crate) fn write_order_update(
     previous: Option<&OrderResult>,
     current: &OrderResult,
     sequence: u64,
+    rates: &market_rates::RateSeries,
 ) -> serde_json::Result<()> {
     let Some(previous) = previous else {
         return serde_json::to_writer(
@@ -149,7 +150,7 @@ pub(crate) fn write_order_update(
             &ServerFrame::OrdersSnapshot {
                 id,
                 sequence,
-                data: current.into(),
+                data: crate::orders::OrderSnapshotResponse::from(current).with_rates(rates),
             },
         );
     };
@@ -162,7 +163,9 @@ pub(crate) fn write_order_update(
         .iter()
         .filter_map(|row| {
             let prior = old.remove(&key(row));
-            prior.is_none_or(|prior| prior != row).then(|| row.into())
+            prior
+                .is_none_or(|prior| prior != row)
+                .then(|| crate::orders::OrderedOrderResponse::from(row).with_rates(rates))
         })
         .collect();
     let removed = previous
@@ -446,7 +449,15 @@ mod tests {
             ..empty()
         };
         let mut bytes = Vec::new();
-        write_order_update(&mut bytes, &"orders.1".into(), Some(&previous), &current, 3).unwrap();
+        write_order_update(
+            &mut bytes,
+            &"orders.1".into(),
+            Some(&previous),
+            &current,
+            3,
+            &Default::default(),
+        )
+        .unwrap();
         let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(frame["sequence"], 3);
         assert_eq!(
@@ -466,7 +477,15 @@ mod tests {
             json!([{"venue_id":"v1","id":"remove-z"},{"venue_id":"v1","id":"remove-a"}])
         );
         bytes.clear();
-        write_order_update(&mut bytes, &"orders.1".into(), None, &current, 4).unwrap();
+        write_order_update(
+            &mut bytes,
+            &"orders.1".into(),
+            None,
+            &current,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
         let reset: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reset["type"], "orders.snapshot");
         assert_eq!(reset["sequence"], 4);
@@ -509,7 +528,14 @@ mod tests {
             let snapshot = baseline.is_none();
             let bytes = encoder
                 .encode(move |w| {
-                    write_order_update(w, &"x".into(), baseline.as_ref(), &empty(), sequence)
+                    write_order_update(
+                        w,
+                        &"x".into(),
+                        baseline.as_ref(),
+                        &empty(),
+                        sequence,
+                        &Default::default(),
+                    )
                 })
                 .await
                 .unwrap();

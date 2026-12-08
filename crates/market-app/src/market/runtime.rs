@@ -170,6 +170,14 @@ impl MarketRuntime {
                 })
             })
     }
+    pub fn start_historical_rates(&self, worker: market_rates::Kraken) -> Result<()> {
+        let stop = self.supervisor.token();
+        self.supervisor
+            .spawn_optional(TaskKind::HistoricalRates, async move {
+                worker.run(stop).await;
+                Ok(())
+            })
+    }
     pub fn start_replication(&self, hub: market_hub_client::HubClient) -> Result<()> {
         let replication = self
             .replication

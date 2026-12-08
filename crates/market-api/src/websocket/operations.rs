@@ -122,8 +122,9 @@ async fn feed_watch(
             more: page.more,
         };
         let key = context.key.clone();
+        let rates = market.rates.snapshot();
         let encoded = market.encode_response(move |writer| {
-            let data = crate::feed::FeedResponse::from(&page);
+            let data = crate::feed::FeedResponse::with_rates(&page, &rates);
             let frame = if initial {
                 ServerFrame::FeedSnapshot { id: &key.id, data }
             } else {
@@ -248,13 +249,14 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
         match query {
             ApiRequest::Feed { id, params } => {
                 let page = market.feed_query(params).await?;
+                let rates = market.rates.snapshot();
                 market
                     .encode_response(move |writer| {
                         serde_json::to_writer(
                             writer,
                             &ServerFrame::Result(ApiResult::Feed {
                                 id: &id,
-                                data: (&page).into(),
+                                data: crate::feed::FeedResponse::with_rates(&page, &rates),
                             }),
                         )
                     })
@@ -330,7 +332,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                             writer,
                             &ServerFrame::Result(ApiResult::Orders {
                                 id: &id,
-                                data: read.into(),
+                                data: read,
                             }),
                         )
                     })
@@ -406,6 +408,7 @@ async fn data_watch(
                     let key = context.key.clone();
                     let baseline = previous.clone().filter(|_| !reset);
                     let current = result.clone();
+                    let rates = market.rates.snapshot();
                     let encoded = market.encode_response(move |writer| {
                         crate::encoding::write_order_update(
                             writer,
@@ -413,6 +416,7 @@ async fn data_watch(
                             baseline.as_deref(),
                             &current,
                             next_sequence,
+                            &rates,
                         )
                     });
                     let encoded = tokio::select! { biased; _ = context.cancel.cancelled() => return End::Cancelled, result = encoded => result };

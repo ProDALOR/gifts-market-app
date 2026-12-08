@@ -247,6 +247,42 @@ test("retired fields are rejected in envelopes, query results and order rows", (
   assert.deepEqual(parseFrame(JSON.stringify(changed)), changed);
 });
 
+test("USD at sale is optional and scoped to GRAM executions", () => {
+  const row = {
+    id: "sale",
+    book: { venue_id: "v", collection_id: "gift", currency_id: "GRAM" },
+    kind: "executed",
+    quantity: 1,
+    price: "20",
+    observed_at: "2026-11-18T12:34:00Z",
+    executed_at: "2026-11-18T12:33:00Z",
+    target: { kind: "gift", id: "gift", traits: {} },
+    key: "Az_~00",
+  };
+  const frame = (data: unknown[]) => ({
+    type: "orders.snapshot",
+    id: "sale",
+    sequence: 0,
+    data,
+    range: { start: null, end: null },
+  });
+  const usd = {
+    value: "32.5",
+    rate_at: "2026-11-18T12:00:00Z",
+    resolution: "hourly",
+  };
+  const valid = frame([{ ...row, usd_at_sale: usd }]);
+  assert.deepEqual(parseFrame(JSON.stringify(valid)), valid);
+  assert.deepEqual(parseFrame(JSON.stringify(frame([row]))), frame([row]));
+  for (const invalid of [
+    { ...row, usd_at_sale: { ...usd, resolution: "minute" } },
+    { ...row, usd_at_sale: { ...usd, value: "NaN" } },
+    { ...row, kind: "ask", usd_at_sale: usd },
+    { ...row, book: { ...row.book, currency_id: "XTR" }, usd_at_sale: usd },
+  ])
+    assert.throws(() => parseFrame(JSON.stringify(frame([invalid]))));
+});
+
 test("flat targets accept sparse description and reject retired nested payloads", () => {
   const row = {
     id: "a",

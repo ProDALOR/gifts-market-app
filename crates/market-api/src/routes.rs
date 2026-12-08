@@ -70,7 +70,7 @@ pub(crate) async fn read_orders(
 ) -> Result<HttpResponse> {
     let (body, lease) = state
         .encode_order_read(query.into_inner(), |writer, read| {
-            serde_json::to_writer(writer, &crate::orders::OrderReadResponse::from(read))
+            serde_json::to_writer(writer, &read)
         })
         .await?;
     Ok(match lease {

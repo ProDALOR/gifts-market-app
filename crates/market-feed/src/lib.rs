@@ -234,6 +234,12 @@ impl FeedTask {
                         .collect();
                     drop(history);
                     if !events.is_empty() {
+                        for event in events
+                            .iter()
+                            .filter(|event| event.kind == ActivityKind::Sold)
+                        {
+                            self.handle.0.valuation.observe_sale(&event.order);
+                        }
                         self.handle
                             .queue_valuations(&queue, events, &valuation_epoch);
                         self.handle.0.changed.send_replace(true);

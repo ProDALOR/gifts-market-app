@@ -24,6 +24,7 @@ pub struct ApiServer {
     valuation: market_valuation::ValuationHandle,
     portfolio: Option<market_portfolio::PortfolioHandle>,
     feed: Option<market_feed::FeedHandle>,
+    rates: market_rates::HistoricalRates,
     origins: OriginPolicy,
     media: Option<crate::media::MediaApi>,
     #[cfg(feature = "miniapp")]
@@ -53,12 +54,18 @@ impl ApiServer {
             valuation,
             portfolio: None,
             feed: None,
+            rates: Default::default(),
             origins,
             media: None,
             #[cfg(feature = "miniapp")]
             miniapp: None,
         })
     }
+    pub fn with_historical_rates(mut self, rates: market_rates::HistoricalRates) -> Self {
+        self.rates = rates;
+        self
+    }
+
     pub fn with_feed(mut self, feed: market_feed::FeedHandle) -> Self {
         self.feed = Some(feed);
         self
@@ -93,6 +100,7 @@ impl ApiServer {
             valuation,
             portfolio,
             feed,
+            rates,
             origins,
             media,
             #[cfg(feature = "miniapp")]
@@ -102,7 +110,9 @@ impl ApiServer {
             stop.child_token(),
             config.limits.websocket.connections,
         );
-        let market = MarketApi::with_response_limit(data, valuation, config.limits.response_bytes);
+        let mut market =
+            MarketApi::with_response_limit(data, valuation, config.limits.response_bytes);
+        market.rates = rates;
         let market = if let Some(portfolio) = portfolio {
             market.with_portfolio(portfolio)
         } else {

@@ -407,7 +407,17 @@ async fn bid_criteria_value_the_joint_selection_including_symbols_and_numbers() 
 
 #[tokio::test]
 async fn every_registered_strategy_runs_through_its_typed_input_for_the_same_gift() {
-    let (_dir, writer) = book();
+    let (_dir, mut writer) = book();
+    let recent =
+        jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() - 120_000)
+            .unwrap()
+            .to_string();
+    writer
+        .apply(w::Batch {
+            cursor: "comparable-sales".into(),
+            changes: (0..3).map(|i| execution(i, "22", &recent)).collect(),
+        })
+        .unwrap();
     let data = MarketDataService::start(writer.reader(), 4, 1)
         .await
         .unwrap();
