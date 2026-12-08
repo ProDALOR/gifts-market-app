@@ -194,6 +194,13 @@ impl ValuationSnapshot {
         Ok(market_gifts::SyncStatus {
             ready: status.ready,
             active_live: status.active_live,
+            archive: status.archive.map(|archive| market_gifts::ArchiveProgress {
+                downloaded_rows: archive.downloaded_rows,
+                total_rows: archive.total_rows,
+                earliest_available_at: archive
+                    .earliest_available_at
+                    .and_then(|time| jiff::Timestamp::from_millisecond(time).ok()),
+            }),
             state: match status.state {
                 market_replica::SyncState::Starting => market_gifts::SyncState::Starting,
                 market_replica::SyncState::Syncing => market_gifts::SyncState::Syncing,

@@ -173,6 +173,31 @@ impl w::market_read_server::MarketRead for Peer {
     }
 }
 
+async fn serve_peer(
+    peer: Peer,
+) -> (
+    HubClient,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = HubClient::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "test.private-token".into(),
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(w::market_read_server::MarketReadServer::new(peer))
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(listener),
+                stop.clone().cancelled_owned(),
+            ),
+    );
+    (hub, stop, server)
+}
+
 struct SyncRun {
     reader: ReplicaReader,
     writer: Arc<Mutex<ReplicaWriter>>,
@@ -182,27 +207,13 @@ struct SyncRun {
     started: Instant,
 }
 impl SyncRun {
-    async fn start(directory: &std::path::Path, peer: Peer, serial: bool) -> Self {
+    async fn start(directory: &std::path::Path, peer: Peer, baseline: bool) -> Self {
         let runtime = ReplicaRuntime::open(directory, "sync-benchmark")
             .await
             .unwrap();
         let writer = runtime.replication.writer.clone();
-        writer.lock().unwrap().serial_initial_indexes = serial;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hub = HubClient::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            "test.private-token".into(),
-        )
-        .unwrap();
-        let stop = CancellationToken::new();
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(w::market_read_server::MarketReadServer::new(peer))
-                .serve_with_incoming_shutdown(
-                    TcpListenerStream::new(listener),
-                    stop.clone().cancelled_owned(),
-                ),
-        );
+        writer.lock().unwrap().small_index_batches = baseline;
+        let (hub, stop, server) = serve_peer(peer).await;
         let started = Instant::now();
         let worker = tokio::spawn(runtime.replication.run(hub, stop.clone()));
         Self {
@@ -227,6 +238,7 @@ impl SyncRun {
         .unwrap();
         let elapsed = self.started.elapsed();
         assert_eq!(self.reader.cursor().unwrap(), "live");
+        assert!(self.reader.status().archive.is_none());
         let counts = self
             .reader
             .view()
@@ -239,6 +251,70 @@ impl SyncRun {
         self.server.await.unwrap().unwrap();
         (elapsed, counts)
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_watch_journal_defers_checkpoint_and_reuses_verified_blocks_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = ReplicaRuntime::open(dir.path(), "journal-rebase")
+        .await
+        .unwrap();
+    let replication = runtime.replication;
+    let jobs = StorageJobs::new().unwrap();
+    let (hub, stop, server) = serve_peer(Peer {
+        fixture: Fixture::new(2, crate::limits::MAX_SNAPSHOT_ROWS),
+        blocked_day: None,
+    })
+    .await;
+    let mut progress = BootstrapProgress::new();
+    let mut recovery = Recovery::Bootstrap;
+    let Err(error) =
+        bootstrap_inner(&replication, &hub, &jobs, &mut recovery, &mut progress, 0).await
+    else {
+        panic!("a checkpoint requires a complete Watch journal");
+    };
+    assert_eq!(
+        error.metadata().get("market-replica-phase").unwrap(),
+        "snapshot.rebase"
+    );
+    assert_eq!(
+        progress.snapshot.executions,
+        2 * crate::limits::MAX_SNAPSHOT_ROWS as u64
+    );
+
+    jobs.drain().await;
+    jobs.reopen();
+    {
+        let writer = replication.writer.lock().unwrap();
+        assert_eq!(writer.cursor().unwrap(), "");
+        assert!(writer.sync_download.is_some());
+        writer.abort_active_recovery().unwrap();
+    }
+    let mut retry = BootstrapProgress::new();
+    let stream = bootstrap_inner(
+        &replication,
+        &hub,
+        &jobs,
+        &mut recovery,
+        &mut retry,
+        crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retry.rows, 0,
+        "the fresh snapshot reuses unchanged verified rows"
+    );
+    {
+        let writer = replication.writer.lock().unwrap();
+        assert_eq!(writer.cursor().unwrap(), "pinned");
+        assert!(writer.sync_download.is_none());
+    }
+    drop(stream);
+    jobs.shutdown().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
 }
 
 #[cfg(unix)]
@@ -305,12 +381,26 @@ async fn recent_sales_are_readable_while_older_months_are_still_downloading() {
     .await;
     tokio::time::timeout(
         Duration::from_secs(10),
-        run.reader.status_updates().wait_for(|status| status.ready),
+        run.reader.status_updates().wait_for(|status| {
+            status.ready
+                && status
+                    .archive
+                    .is_some_and(|archive| archive.earliest_available_at.is_some())
+        }),
     )
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(run.reader.status().state, SyncState::Syncing);
+    let status = run.reader.status();
+    assert_eq!(status.state, SyncState::Syncing);
+    assert!(status.active_live);
+    let archive = status.archive.unwrap();
+    assert_eq!(archive.downloaded_rows, 1);
+    assert_eq!(archive.total_rows, 4);
+    assert_eq!(
+        archive.earliest_available_at,
+        Some(90 * sync_blocks::DAY_MS)
+    );
     {
         let view = run.reader.view().unwrap();
         let history = view.execution_snapshot().unwrap();
@@ -329,9 +419,13 @@ async fn recent_sales_are_readable_while_older_months_are_still_downloading() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual full initial sync comparison over loopback"]
 async fn initial_full_sync_benchmark() {
-    let fixture = Fixture::new(32, 4_000);
-    let mut serial = Vec::new();
-    let mut parallel = Vec::new();
+    const DAYS: i64 = 64;
+    let sales_per_day = std::env::var("MARKET_SYNC_BENCH_SALES_PER_DAY")
+        .map_or(16_000, |value| value.parse::<usize>().unwrap());
+    let sales = DAYS as u64 * sales_per_day as u64;
+    let fixture = Fixture::new(DAYS, sales_per_day);
+    let mut baseline = Vec::new();
+    let mut batched = Vec::new();
     for _ in 0..3 {
         for mode in [true, false] {
             let dir = tempfile::tempdir().unwrap();
@@ -345,14 +439,21 @@ async fn initial_full_sync_benchmark() {
             )
             .await;
             let (sample, counts) = run.finish().await;
-            assert_eq!(counts, (768_000, 256_000));
-            if mode { &mut serial } else { &mut parallel }.push(sample);
+            println!(
+                "sample {}: {sample:?}",
+                if mode { "baseline" } else { "batched" }
+            );
+            assert_eq!(counts, (sales * 6, sales * 2));
+            if mode { &mut baseline } else { &mut batched }.push(sample);
         }
     }
-    for (name, mut samples) in [("serial after download", serial), ("overlapped", parallel)] {
+    for (name, mut samples) in [
+        ("4,000 rows without month prefetch", baseline),
+        ("8,000 rows with month prefetch", batched),
+    ] {
         samples.sort_unstable();
         println!(
-            "full initial sync (128,000 sales), {name}: median={:?}; samples={samples:?}",
+            "full initial sync ({sales} sales), {name}: median={:?}; samples={samples:?}",
             samples[1]
         );
     }

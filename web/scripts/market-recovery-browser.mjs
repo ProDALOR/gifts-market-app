@@ -106,8 +106,10 @@ try {
         }),
     );
     let failFloors = true;
+    let publishStatus;
     await page.routeWebSocket("**/ws", (socket) => {
       const send = (value) => socket.send(JSON.stringify(value));
+      publishStatus = (status) => send({ type: "market.status", ...status });
       send({ type: "market.status", status: "available" });
       socket.onMessage((raw) => {
         const frame = JSON.parse(String(raw));
@@ -230,11 +232,32 @@ try {
       [],
       "An obsolete direct link also recovers without reload",
     );
+    publishStatus({
+      status: "delayed",
+      orders: "available",
+      archive: {
+        downloaded_rows: 2_000,
+        total_rows: 4_000,
+        earliest_available_at: "2026-11-18T00:00:00Z",
+      },
+    });
+    await page.getByRole("button", { name: "Sales", exact: true }).click();
+    await page
+      .getByText(/Loading older sales · 50% · earliest/)
+      .filter({ visible: true })
+      .waitFor();
+    await page.getByRole("button", { name: "Asks", exact: true }).click();
+    await page.getByText(/Loading older sales/).waitFor({ state: "hidden" });
+    await page.waitForFunction(() =>
+      document
+        .querySelector('.market-views button[aria-pressed="true"]')
+        ?.title.startsWith("Live"),
+    );
     assert.deepEqual(errors, []);
     await page.close();
   }
   console.log(
-    "Market recovery passed: mobile/desktop, delayed catalog, carried backdrop/symbol aliases, no invalid subscriptions, URL cleanup, cached switching and automatic floor retries.",
+    "Market recovery passed: mobile and desktop archive progress, delayed catalog, carried aliases, URL cleanup, and automatic floor retries.",
   );
 } finally {
   await browser?.close();

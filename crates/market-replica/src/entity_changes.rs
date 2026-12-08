@@ -41,12 +41,29 @@ impl crate::ReplicaView {
 pub enum EntityChanges {
     /// A replacement or an oversized publication starts a new observation baseline.
     Reset { checkpoint: ChangeCheckpoint },
+    /// Exact catalog at Watch attachment, so buffered live changes can follow it in order.
+    Baseline {
+        checkpoint: ChangeCheckpoint,
+        collections: Arc<[Arc<w::Entity>]>,
+    },
     Batch {
         checkpoint: ChangeCheckpoint,
         observed_at: tokio::time::Instant,
         observed_at_ms: i64,
         changes: Arc<[EntityChange]>,
     },
+}
+impl EntityChanges {
+    pub(crate) fn baseline(view: &crate::ReplicaView) -> Self {
+        Self::Baseline {
+            checkpoint: view.change_checkpoint(),
+            collections: view
+                .state
+                .range(None, Some(EntityKind::ItemType))
+                .map(|(_, entity)| entity.clone())
+                .collect(),
+        }
+    }
 }
 pub(crate) struct ChangeStream(pub broadcast::Sender<EntityChanges>);
 impl Default for ChangeStream {

@@ -163,7 +163,20 @@ impl Store {
                 );
             })
             .create(path)
-            .map_err(failure)?;
+            .map_err(|error| match &error {
+                redb::DatabaseError::UpgradeRequired(_)
+                | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)) => {
+                    tracing::error!(%error, "replica database cannot be recovered in place");
+                    Status::data_loss("invalid local replica database")
+                }
+                redb::DatabaseError::Storage(redb::StorageError::Io(io))
+                    if io.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    tracing::error!(%error, "replica database has an invalid file format");
+                    Status::data_loss("invalid local replica database")
+                }
+                _ => failure(error),
+            })?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             "replica database opened"

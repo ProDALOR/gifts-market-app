@@ -28,7 +28,11 @@ import { RelativeAge, useRelativeClock } from "../ui/relative-age";
 import { Quote, VenuePicker } from "../ui/market-controls";
 import { BackToTop } from "../ui/back-to-top";
 import { ShareStatus, useSharing } from "../use-sharing";
-import { useMarketStatus } from "../use-market-status";
+import {
+  archiveProgressLabel,
+  useArchiveProgress,
+  useOrderAvailability,
+} from "../use-market-status";
 import { MAX_ACTIVITY_EVENTS } from "./controller";
 import { useActivity } from "./use-activity";
 import {
@@ -148,13 +152,16 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     [feed.setPaused, selected, open],
   );
   const hasPending = feed.pendingCount > 0 || feed.pendingOverflow;
-  const availability = useMarketStatus();
+  const orderAvailability = useOrderAvailability();
+  const archive = useArchiveProgress();
   const status =
     choice.interesting && feed.status === "Connecting"
       ? "Loading highlights"
-      : feed.status === "Live" && availability.status !== "available"
-        ? "Waiting for updates"
-        : feed.status;
+      : archive && orderAvailability !== "available"
+        ? archiveProgressLabel(archive)
+        : feed.status === "Live" && orderAvailability !== "available"
+          ? "Waiting for updates"
+          : feed.status;
   const liveStatus = (
     <span role="status" className={`status${status === "Live" ? " live" : ""}`}>
       <i />

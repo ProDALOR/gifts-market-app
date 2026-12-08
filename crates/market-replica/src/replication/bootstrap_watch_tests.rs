@@ -16,6 +16,118 @@ fn frame(n: usize) -> w::Batch {
         changes: vec![],
     }
 }
+
+#[tokio::test]
+async fn full_journal_keeps_projecting_orders_and_requires_a_new_checkpoint() {
+    use crate::test_support::{entity, order, upsert};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "journal-projection-only").unwrap();
+    let lease = writer.begin_sync_journal().unwrap();
+    let journal = lease.journal();
+    let reader = writer.reader();
+    let mut activity = reader.entity_changes();
+    let mut state = crate::State::default();
+    state.apply(catalog().iter()).unwrap();
+    let projection = ActiveRecovery::new(
+        reader.clone(),
+        None,
+        state,
+        writer.store.snapshot().unwrap(),
+        "baseline".into(),
+        &|| Ok(()),
+    )
+    .unwrap();
+    let jobs = StorageJobs::new().unwrap();
+    let (send, receive) = mpsc::channel(2);
+    let stream = BufferedWatch::start(tokio_stream::wrappers::ReceiverStream::new(receive), &jobs);
+    let initial = frame(0);
+    let mut pipe = JournalWatch::start_with_budget(
+        stream,
+        journal.clone(),
+        &jobs,
+        initial.encoded_len() as u64,
+    );
+    assert!(
+        pipe.project(StorageValue::new(projection, &jobs))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        activity.try_recv().unwrap(),
+        crate::EntityChanges::Baseline { .. }
+    ));
+    send.send(Ok(initial)).await.unwrap();
+    until(|| journal.stats().unwrap().deliveries == 1).await;
+
+    for (n, price) in [(1, "2"), (2, "3")] {
+        let delivery = w::Batch {
+            changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                "ask", price, None,
+            ))))],
+            ..frame(n)
+        };
+        send.send(Ok(delivery)).await.unwrap();
+        until(|| {
+            reader.active_orders([("venue", "ask")]).unwrap()[0]
+                .as_ref()
+                .and_then(|row| crate::state::order(row))
+                .is_some_and(|row| row.price == price)
+        })
+        .await;
+        assert!(reader.status().active_live);
+        let crate::EntityChanges::Batch { changes, .. } =
+            tokio::time::timeout(Duration::from_secs(1), activity.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("live activity must survive a full recovery journal");
+        };
+        assert_eq!(
+            crate::state::order(changes[0].after.as_ref().unwrap())
+                .unwrap()
+                .price,
+            price
+        );
+    }
+    assert_eq!(journal.stats().unwrap().deliveries, 1);
+    assert_eq!(writer.cursor().unwrap(), "");
+    let error = pipe.begin_finalization().await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.metadata().get("market-replica-phase").unwrap(),
+        "snapshot.rebase"
+    );
+    assert!(pipe.handoff().await.is_err());
+    jobs.shutdown().await;
+}
+
+#[tokio::test]
+async fn journal_capacity_failure_after_finalization_stops_watch() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "full-finalizing-journal").unwrap();
+    let lease = writer.begin_sync_journal().unwrap();
+    let journal = lease.journal();
+    let jobs = StorageJobs::new().unwrap();
+    let (send, receive) = mpsc::channel(1);
+    let stream = BufferedWatch::start(tokio_stream::wrappers::ReceiverStream::new(receive), &jobs);
+    let mut pipe = JournalWatch::start_with_budget(stream, journal.clone(), &jobs, 0);
+    pipe.begin_finalization().await.unwrap();
+    send.send(Ok(frame(0))).await.unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        pipe.healthy(std::future::pending::<Result<(), Status>>()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(journal.stats().unwrap().deliveries, 0);
+    assert!(pipe.handoff().await.is_err());
+    jobs.shutdown().await;
+}
+
 #[tokio::test]
 async fn failure_during_builder_creation_drains_the_abandoned_result_before_retry() {
     let directory = tempfile::tempdir().unwrap();

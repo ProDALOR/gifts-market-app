@@ -22,6 +22,7 @@ import type {
 } from "./market";
 import { useCatalog } from "./catalog/use-catalog";
 import { useOrderFeed } from "./use-order-feed";
+import { archiveProgressLabel, useArchiveProgress } from "./use-market-status";
 import { CollectionRail } from "./collections/collection-picker";
 import { TraitPickers } from "./collections/trait-pickers";
 import { TraitPreview } from "./previews/trait-preview";
@@ -271,6 +272,10 @@ export function MarketPage({ context }: { context: TelegramContext }) {
     loadMore,
     setVisibleRange,
   } = useOrderFeed(query, false, reloadKey, entryFeed.current);
+  const archive = useArchiveProgress(choice.mode === "executed");
+  const archiveLabel =
+    archive && !error ? archiveProgressLabel(archive) : undefined;
+  const statusLabel = archiveLabel ?? status;
   useEffect(
     () =>
       setSelected((current) =>
@@ -443,12 +448,12 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                     aria-pressed={choice.mode === mode}
                     title={
                       choice.mode === mode
-                        ? `${status} · ${orders.length.toLocaleString()} loaded`
+                        ? `${statusLabel} · ${orders.length.toLocaleString()} loaded`
                         : undefined
                     }
                     aria-description={
                       choice.mode === mode
-                        ? `${status} · ${orders.length.toLocaleString()} loaded`
+                        ? `${statusLabel} · ${orders.length.toLocaleString()} loaded`
                         : undefined
                     }
                     aria-controls={
@@ -482,8 +487,15 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                   </button>
                 ))}
               </div>
-              <span className="sr mobile-feed-status" role="status">
-                {status}
+              <span
+                className={
+                  archiveLabel
+                    ? "mobile-feed-status archive-status"
+                    : "sr mobile-feed-status"
+                }
+                role="status"
+              >
+                {statusLabel}
               </span>
               {choice.mode === "bid" && (
                 <div className="bid-matching view-subtabs" id="bid-matching">
@@ -611,7 +623,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                   className={`status${status === "Live" ? " live" : ""}`}
                 >
                   <i />
-                  {status}
+                  {statusLabel}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{orders.length.toLocaleString()} loaded</span>

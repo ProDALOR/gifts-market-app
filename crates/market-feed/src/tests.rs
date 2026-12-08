@@ -233,6 +233,15 @@ async fn watch_initialization_cancellation_capacity_reset_and_shutdown_are_bound
         },
     )
     .unwrap();
+    let change = |id, price| w::Change {
+        change: Some(w::change::Change::Upsert((*order(id, price, 1)).clone())),
+    };
+    writer
+        .apply(w::Batch {
+            cursor: "before-feed-task".into(),
+            changes: vec![change("queued", "1")],
+        })
+        .unwrap();
     let feed = service.handle;
     let job = tokio::spawn(service.task.run(stop.child_token()));
     let query = FeedQuery {
@@ -240,6 +249,16 @@ async fn watch_initialization_cancellation_capacity_reset_and_shutdown_are_bound
         ..Default::default()
     };
     let mut watch = feed.watch(query.clone()).await.unwrap();
+    let starting = if watch.current().events.is_empty() {
+        tokio::time::timeout(Duration::from_secs(3), watch.changed())
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        watch.current()
+    };
+    assert_eq!(starting.events.len(), 1);
+    assert_eq!(starting.events[0].order.id.as_str(), "queued");
     assert!(matches!(
         feed.watch(query.clone()).await,
         Err(FeedError::Capacity)
@@ -249,9 +268,6 @@ async fn watch_initialization_cancellation_capacity_reset_and_shutdown_are_bound
             .await
             .is_err()
     );
-    let change = |id, price| w::Change {
-        change: Some(w::change::Change::Upsert((*order(id, price, 1)).clone())),
-    };
     writer
         .apply(w::Batch {
             cursor: "listed".into(),
@@ -406,6 +422,14 @@ impl RunningFeed {
                 changes: vec![collection(true)],
             })
             .unwrap();
+        Self::from_writer(dir, writer, config).await
+    }
+
+    async fn from_writer(
+        dir: tempfile::TempDir,
+        writer: market_replica::ReplicaWriter,
+        config: FeedConfig,
+    ) -> Self {
         let stop = CancellationToken::new();
         let reads =
             market_replica::ReadRuntime::new(writer.reader(), 2, stop.child_token()).unwrap();
@@ -487,6 +511,111 @@ fn listing(id: &str, price: &str) -> w::Change {
 }
 
 #[tokio::test]
+async fn first_active_baseline_keeps_feed_cursor_and_buffered_live_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = market_replica::ReplicaWriter::open(dir.path(), "active-feed").unwrap();
+    let mut rig = RunningFeed::from_writer(dir, writer, Default::default()).await;
+    let (send, changes) = broadcast::channel(8);
+    rig.task.as_mut().unwrap().changes = changes;
+    rig.start_with_manual_estimates();
+    let mut watch = rig.feed.watch(FeedQuery::default()).await.unwrap();
+    let empty = watch.current().cursor;
+    assert!(watch.current().events.is_empty());
+
+    let (_fixture, source) = replica();
+    let mut checkpoint = source.reader().change_checkpoint().unwrap();
+    let Some(w::change::Change::Upsert(collection)) = collection(true).change else {
+        unreachable!()
+    };
+    send.send(EntityChanges::Baseline {
+        checkpoint,
+        collections: vec![Arc::new(collection)].into(),
+    })
+    .unwrap();
+    checkpoint.sequence += 1;
+    let observed_at_ms = market_replica::now();
+    let mut sale = (*order("sale", "12", 3)).clone();
+    if let Some(w::entity::Entity::Order(order)) = sale.entity.as_mut() {
+        order.executed_at_ms = Some(observed_at_ms);
+    }
+    let events = [order("ask", "10", 1), order("bid", "9", 2), Arc::new(sale)];
+    send.send(EntityChanges::Batch {
+        checkpoint,
+        observed_at: tokio::time::Instant::now(),
+        observed_at_ms,
+        changes: events
+            .into_iter()
+            .map(|row| market_replica::EntityChange {
+                before: None,
+                after: Some(row),
+            })
+            .collect(),
+    })
+    .unwrap();
+    let page = tokio::time::timeout(Duration::from_secs(1), watch.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.cursor.epoch, empty.epoch);
+    assert_eq!(
+        page.events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        [
+            ActivityKind::Listed,
+            ActivityKind::BidPlaced,
+            ActivityKind::Sold
+        ]
+    );
+    assert!(
+        page.events
+            .iter()
+            .all(|event| !matches!(event.valuation.get(), Some(FeedValuation::Value { .. })))
+    );
+    drop(watch);
+    rig.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_streams_before_estimates_and_highlights_follow_the_ready_value() {
+    let mut rig = RunningFeed::new(Default::default()).await;
+    rig.start_with_manual_estimates();
+    let mut activity = rig.feed.watch(FeedQuery::default()).await.unwrap();
+    let mut highlights = rig
+        .feed
+        .watch(FeedQuery {
+            filters: FeedFilters {
+                interesting_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rig.apply("early-listing", vec![listing("early", "9")]);
+    let events = tokio::time::timeout(Duration::from_secs(1), activity.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let event = events.events[0].clone();
+    assert!(event.valuation.get().is_none());
+    assert!(highlights.current().events.is_empty());
+    event
+        .valuation
+        .set(FeedValuation::Value {
+            estimate: "10".into(),
+            observed_at: event.observed_at,
+            discount_percent: "10".into(),
+        })
+        .unwrap();
+    rig.feed.0.valued.send_replace(());
+    assert_eq!(highlights.changed().await.unwrap().events[0].id, event.id);
+    drop((activity, highlights));
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn a_full_valuation_queue_keeps_events_readable_without_an_estimate() {
     let rig = RunningFeed::new(Default::default()).await;
     let identity = rig.writer.reader().snapshot_identity().unwrap();
@@ -516,7 +645,8 @@ async fn baseline_does_not_replay_older_catalog_or_order_deliveries() {
     rig.apply("was-gift", vec![collection(true)]);
     rig.apply("old-listing", vec![listing("old", "5")]);
     rig.apply("no-longer-gift", vec![collection(false)]);
-    // The catalog read starts ahead of all four buffered transitions.
+    // Pin the catalog after subscribing, with all four transitions already buffered.
+    rig.task.as_mut().unwrap().initial_view = rig.writer.reader().snapshot_if_published().unwrap();
     rig.start();
     let query = FeedQuery {
         include_valuation: false,

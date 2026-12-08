@@ -652,13 +652,18 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
                 .price,
             "5"
         );
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), changes.recv())
-                .await
-                .unwrap()
-                .unwrap(),
-            crate::EntityChanges::Reset { .. }
-        ));
+        let first_changes = tokio::time::timeout(Duration::from_secs(2), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(initial, Initial::Matching) {
+            assert!(matches!(first_changes, crate::EntityChanges::Reset { .. }));
+        } else {
+            assert!(matches!(
+                first_changes,
+                crate::EntityChanges::Baseline { .. }
+            ));
+        }
         let mut query = crate::test_support::read(0, true);
         query.limit = 10;
         let result = market.reader.read(query).unwrap();
@@ -787,7 +792,7 @@ fn history_repair_comparison() {
 }
 
 #[tokio::test]
-async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked() {
+async fn books_and_watch_updates_stay_visible_during_archive_transfer_and_retry() {
     use crate::{ReplicaRuntime, SyncState};
     use futures_util::{Stream, StreamExt, stream};
     use std::{
@@ -803,6 +808,7 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
 
     struct Hub {
         blocks: BTreeMap<BlockId, Vec<w::Entity>>,
+        retained: BTreeSet<BlockId>,
         manifest: w::SnapshotManifest,
         archive_started: Arc<Notify>,
         archive_release: Arc<Notify>,
@@ -858,6 +864,10 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
                 .into_iter()
                 .map(|id| {
                     let key = BlockId::try_from(&id).unwrap();
+                    assert!(
+                        !self.retained.contains(&key),
+                        "verified block downloaded again"
+                    );
                     Ok(w::SnapshotRows {
                         block: Some(id),
                         entities: self.blocks[&key].clone(),
@@ -908,15 +918,67 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
         }
     }
 
-    for cancel in [false, true] {
+    for (cancel, retry) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let replica = ReplicaRuntime::open(dir.path(), "partial").await.unwrap();
         let key = crate::state::entity_key(&ask("listing", "1")).unwrap();
+        let initial_bid = bid("bid", "1");
+        let bid_key = crate::state::entity_key(&initial_bid).unwrap();
+        let mut collection = catalog_rows()
+            .into_iter()
+            .find(|row| matches!(row.entity, Some(w::entity::Entity::ItemType(_))))
+            .unwrap();
+        let collection_key = crate::state::entity_key(&collection).unwrap();
+        let mut pinned = catalog_rows();
+        pinned.extend([
+            ask("listing", "2"),
+            initial_bid.clone(),
+            execution("archive", 2),
+        ]);
+        let manifest = manifest(&pinned);
+        let mut blocks = BTreeMap::<BlockId, Vec<_>>::new();
+        for row in pinned {
+            blocks
+                .entry(BlockId::of_entity(&row).unwrap())
+                .or_default()
+                .push(row);
+        }
+        for rows in blocks.values_mut() {
+            rows.sort_by_key(|row| crate::state::entity_key(row).unwrap());
+        }
         seed(
             &mut replica.replication.writer.lock().unwrap(),
             &[ask("listing", "1"), execution("old-history", 1)],
             "before",
         );
+        let mut retained = BTreeSet::new();
+        if retry {
+            // Simulate a previous attempt that saved verified catalog and bid
+            // blocks before losing its lease. Reopen staging from disk.
+            let mut staged = crate::staging::SyncDownload::open(
+                &dir.path().join("replica.redb"),
+                "partial",
+                &|| Ok(()),
+            )
+            .unwrap();
+            let expected = manifest
+                .blocks
+                .iter()
+                .map(|block| (block_id(block).unwrap(), block.clone()))
+                .collect();
+            staged.rebase(expected, &|| Ok(())).unwrap();
+            retained.extend([BlockId::Catalog, BlockId::of_entity(&initial_bid).unwrap()]);
+            let pages: Vec<_> = retained
+                .iter()
+                .map(|id| w::SnapshotRows {
+                    block: Some(id.clone().into()),
+                    entities: blocks[id].clone(),
+                    complete: true,
+                })
+                .collect();
+            staged.append(&pages).unwrap();
+            staged.flush().unwrap();
+        }
         let held = {
             let mut writer = replica.replication.writer.lock().unwrap();
             writer.local_sync_manifest(|| Ok(())).unwrap();
@@ -934,24 +996,13 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
         let archive_started = Arc::new(Notify::new());
         let archive_release = Arc::new(Notify::new());
         let (send, batches) = mpsc::channel(8);
-        let pinned = [
-            ask("listing", "2"),
-            bid("bid", "1"),
-            execution("archive", 2),
-        ];
-        let mut blocks = BTreeMap::<BlockId, Vec<_>>::new();
-        for row in &pinned {
-            blocks
-                .entry(BlockId::of_entity(row).unwrap())
-                .or_default()
-                .push(row.clone());
-        }
         let server_stop = CancellationToken::new();
         let server = tokio::spawn(
             Server::builder()
                 .add_service(w::market_read_server::MarketReadServer::new(Hub {
                     blocks,
-                    manifest: manifest(&pinned),
+                    retained,
+                    manifest,
                     archive_started: archive_started.clone(),
                     archive_release: archive_release.clone(),
                     batches: Mutex::new(Some(batches)),
@@ -981,12 +1032,59 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
         assert_eq!(status.borrow().state, SyncState::Syncing);
         let repaired = reader.view().unwrap();
         assert_eq!(repaired.cursor, "pinned");
+        let crate::EntityChanges::Baseline {
+            checkpoint,
+            collections,
+        } = tokio::time::timeout(wait, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("verified active books must establish an activity baseline");
+        };
+        assert_eq!(checkpoint, repaired.change_checkpoint());
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].as_ref(), &collection);
         assert_eq!(
             order_entity(repaired.state.entity(&key).unwrap())
                 .unwrap()
                 .price,
             "2"
         );
+        let Some(w::entity::Entity::ItemType(item)) = collection.entity.as_mut() else {
+            unreachable!();
+        };
+        item.name = "Live collection".into();
+        send.send(Ok(w::Batch {
+            cursor: "watch-catalog-and-bid".into(),
+            changes: vec![upsert(collection.clone()), upsert(bid("bid", "3"))],
+        }))
+        .await
+        .unwrap();
+        let crate::EntityChanges::Batch {
+            checkpoint,
+            changes: activity,
+            ..
+        } = tokio::time::timeout(wait, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("catalog and bid changes must reach activity while the archive is blocked");
+        };
+        let updated = reader.view().unwrap();
+        assert_eq!(updated.change_checkpoint(), checkpoint);
+        assert_eq!(
+            updated.state.entity(&collection_key).unwrap().as_ref(),
+            &collection
+        );
+        assert_eq!(
+            order_entity(updated.state.entity(&bid_key).unwrap())
+                .unwrap()
+                .price,
+            "3"
+        );
+        assert_eq!(activity.len(), 2);
         let mut sale = order("listing", "3", Some(3 * DAY_MS));
         sale.observed_at_ms = 3 * DAY_MS;
         send.send(Ok(w::Batch {
@@ -1021,10 +1119,25 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
         assert!(found(&tail, "listing", 3));
         assert!(found(&tail, "old-history", 1));
         assert!(!found(&tail, "archive", 2));
-        assert!(
-            events.try_recv().is_err(),
-            "activity remains on the complete baseline"
+        let crate::EntityChanges::Batch {
+            checkpoint,
+            changes: activity,
+            ..
+        } = tokio::time::timeout(wait, events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("Watch sale must reach activity while the archive is blocked");
+        };
+        assert_eq!(activity.len(), 1);
+        assert_eq!(
+            order_entity(activity[0].after.as_ref().unwrap())
+                .unwrap()
+                .id,
+            "listing"
         );
+        assert_eq!(checkpoint, tail.change_checkpoint());
 
         if !cancel {
             archive_release.notify_one();
@@ -1043,14 +1156,34 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
             assert!(!found(&live, "old-history", 1));
             assert!(tail.identity().same_dataset(live.identity()));
             assert!(found(&original, "old-history", 1));
-            assert!(matches!(
-                tokio::time::timeout(wait, events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                crate::EntityChanges::Reset { .. }
-            ));
-            assert!(events.try_recv().is_err(), "one complete activity baseline");
+            assert_eq!(live.change_sequence, checkpoint.sequence);
+            assert!(
+                events.try_recv().is_err(),
+                "archive replay produced duplicate activity"
+            );
+            send.send(Ok(w::Batch {
+                cursor: "after-handoff".into(),
+                changes: vec![upsert(ask("after-handoff", "2"))],
+            }))
+            .await
+            .unwrap();
+            let crate::EntityChanges::Batch {
+                checkpoint: next,
+                changes,
+                ..
+            } = tokio::time::timeout(wait, events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("direct Watch must continue the same activity stream");
+            };
+            assert!(next.identity.same_dataset(checkpoint.identity));
+            assert_eq!(next.sequence, checkpoint.sequence + 1);
+            assert_eq!(
+                order_entity(changes[0].after.as_ref().unwrap()).unwrap().id,
+                "after-handoff"
+            );
         }
         stop.cancel();
         tokio::time::timeout(wait, worker)
@@ -1066,11 +1199,11 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
             .unwrap()
             .unwrap();
 
-        drop((reader, original, repaired, tail));
+        drop((reader, original, repaired, updated, tail));
         let reopened = ReplicaWriter::open(dir.path(), "partial").unwrap();
         assert_eq!(
             reopened.cursor().unwrap(),
-            if cancel { "before" } else { "watch-sale" }
+            if cancel { "before" } else { "after-handoff" }
         );
         let durable = reopened.reader().view().unwrap();
         assert_eq!(durable.state.entity(&key).is_some(), cancel);

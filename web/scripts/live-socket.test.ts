@@ -626,6 +626,47 @@ test("a successful status-only connection resets reconnect backoff", (t) => {
   stop();
 });
 
+test("archive progress updates independently from live order availability", (t) => {
+  const { Socket, live } = setup(t);
+  const orders: string[] = [];
+  const stopOrders = live.watchStatus(
+    (status) => orders.push(status),
+    "orders",
+  );
+  const archive = { downloaded_rows: 12, total_rows: 40 };
+  let updates = 0;
+  const stopArchive = live.watchAvailability(() => updates++);
+  const socket = Socket.all[0];
+  socket.open();
+  const frame = {
+    type: "market.status",
+    status: "delayed",
+    orders: "available",
+    archive,
+  };
+  socket.receive(frame);
+  assert.deepEqual(live.archiveSnapshot(), archive);
+  const first = live.archiveSnapshot();
+  socket.receive(frame);
+  assert.equal(live.archiveSnapshot(), first);
+  assert.equal(updates, 1);
+
+  const older = {
+    ...archive,
+    downloaded_rows: 24,
+    earliest_available_at: "2026-11-18T00:00:00Z",
+  };
+  socket.receive({ ...frame, archive: older });
+  assert.deepEqual(live.archiveSnapshot(), older);
+  assert.deepEqual(orders, ["unavailable", "available"]);
+  assert.equal(updates, 2);
+  socket.close();
+  assert.equal(live.archiveSnapshot(), undefined);
+  assert.deepEqual(orders, ["unavailable", "available", "unavailable"]);
+  stopArchive();
+  stopOrders();
+});
+
 test("asks and bids keep their own availability through history recovery and reconnect", (t) => {
   const { Socket, live } = setup(t);
   const history: string[] = [];

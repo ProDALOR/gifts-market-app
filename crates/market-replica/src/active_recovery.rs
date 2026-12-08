@@ -49,10 +49,40 @@ impl ActiveRecovery {
             ..self.view.as_ref().clone()
         });
         self.history_ready = true;
-        self.publish(true)
+        self.publish(true, None)
     }
 
-    pub(crate) fn apply(&mut self, batches: &[w::Batch]) -> Result<Option<bool>, Status> {
+    pub(crate) fn activate(&mut self) -> Result<(), Status> {
+        let sequence = self
+            .view
+            .change_sequence
+            .checked_add(1)
+            .ok_or_else(|| Status::out_of_range("change sequence exhausted"))?;
+        Arc::make_mut(&mut self.view).change_sequence = sequence;
+        let changes = self.observe().then(|| EntityChanges::baseline(&self.view));
+        self.publish(true, changes)
+    }
+
+    pub(crate) fn replay(&mut self, batches: &[w::Batch]) -> Result<(), Status> {
+        self.advance(batches, false).map(|_| ())
+    }
+
+    pub(crate) fn apply_live(&mut self, batches: &[w::Batch]) -> Result<(), Status> {
+        if let Some((changed, changes)) = self.advance(batches, self.observe())? {
+            self.publish(changed, changes)?;
+        }
+        Ok(())
+    }
+
+    fn observe(&self) -> bool {
+        self.reader.observations.entity_changes.0.receiver_count() > 0
+    }
+
+    fn advance(
+        &mut self,
+        batches: &[w::Batch],
+        observe: bool,
+    ) -> Result<Option<(bool, Option<EntityChanges>)>, Status> {
         let Some(last) = batches.last() else {
             return Ok(None);
         };
@@ -61,7 +91,14 @@ impl ActiveRecovery {
             return Ok(None);
         }
         let mut state = self.view.state.clone();
-        state.apply(changes())?;
+        let mut transitions = observe.then(entity_changes::Changes::default);
+        if let Some(transitions) = transitions.as_mut() {
+            for change in changes() {
+                transitions.apply(&mut state, change)?;
+            }
+        } else {
+            state.apply(changes())?;
+        }
         let (history, history_changed) = self.stage_history(changes())?;
         let revisions =
             self.view
@@ -69,14 +106,22 @@ impl ActiveRecovery {
                 .updated(&self.view.state, &state, changes(), history_changed)?;
         let changed = revisions.sequence != self.view.revisions.sequence;
         self.view = Arc::new(ReplicaView {
-            change_sequence: self.view.change_sequence,
+            change_sequence: self
+                .view
+                .change_sequence
+                .checked_add(1)
+                .ok_or_else(|| Status::out_of_range("change sequence exhausted"))?,
             revisions,
             state,
             history: Some(history),
             cursor: last.cursor.clone(),
             updated_at: Some(now()),
         });
-        Ok(Some(changed))
+        let changes = transitions.and_then(|changes| changes.finish(self.view.change_checkpoint()));
+        if matches!(changes, Some(EntityChanges::Reset { .. })) {
+            entity_changes::warn_overflow();
+        }
+        Ok(Some((changed, changes)))
     }
 
     fn stage_history<'a>(
@@ -113,7 +158,7 @@ impl ActiveRecovery {
         Ok((history.clone(), false))
     }
 
-    pub(crate) fn publish(&self, changed: bool) -> Result<(), Status> {
+    fn publish(&self, changed: bool, changes: Option<EntityChanges>) -> Result<(), Status> {
         let old = self
             .reader
             .live_state()
@@ -133,6 +178,9 @@ impl ActiveRecovery {
         });
         if changed || activated {
             self.reader.notify_changed();
+        }
+        if let Some(changes) = changes {
+            let _ = self.reader.observations.entity_changes.0.send(changes);
         }
         drop(old);
         Ok(())
@@ -162,6 +210,9 @@ impl ReplicaWriter {
                 ));
             }
             let complete = Arc::new(ReplicaView {
+                // Replay was hidden by the active projection. Keep the
+                // visible Watch stream's watermark and dataset identity.
+                change_sequence: active.change_sequence,
                 revisions: active.revisions.archive_repaired(),
                 ..complete.as_ref().clone()
             });
@@ -175,53 +226,58 @@ impl ReplicaWriter {
             state: SyncState::Live,
             updated_at: complete.updated_at,
             active_live: false,
+            archive: None,
         });
         self.reader.notify_changed();
-        let _ = self
-            .reader
-            .observations
-            .entity_changes
-            .0
-            .send(EntityChanges::Reset {
-                checkpoint: complete.change_checkpoint(),
-            });
         drop(retired);
         tracing::info!("replica execution archive caught up");
         Ok(())
     }
 
     pub(crate) fn abort_active_recovery(&self) -> Result<bool, Status> {
-        let (retired, complete, status) = {
+        let (retired, complete, status, sequence) = {
             let mut published = self
                 .reader
                 .live_state()
                 .published
                 .write()
                 .map_err(storage::failure)?;
-            let Some(active) = published.active.take() else {
+            let Some(active) = published.active.as_ref() else {
                 return Ok(false);
             };
+            let sequence = active
+                .change_sequence
+                .checked_add(1)
+                .ok_or_else(|| Status::out_of_range("change sequence exhausted"))?;
+            let active = published.active.take().expect("active projection");
             let status = SyncStatus {
                 ready: published.complete.is_some(),
                 state: SyncState::Stale,
                 updated_at: published.complete.as_ref().and_then(|view| view.updated_at),
                 active_live: false,
+                archive: self.reader.status().archive.map(|mut archive| {
+                    archive.earliest_available_at = None;
+                    archive
+                }),
             };
-            (active, published.complete.clone(), status)
+            if let Some(complete) = published.complete.as_mut() {
+                Arc::make_mut(complete).change_sequence = sequence;
+            }
+            (active, published.complete.clone(), status, sequence)
         };
         self.reader.live_state().status.send_replace(status);
         self.reader.notify_changed();
-        if let Some(complete) = complete
-            && complete.change_sequence != retired.change_sequence
-        {
-            let _ = self
-                .reader
-                .observations
-                .entity_changes
-                .0
-                .send(EntityChanges::Reset {
-                    checkpoint: complete.change_checkpoint(),
-                });
+        if self.reader.observations.entity_changes.0.receiver_count() > 0 {
+            let changes = complete.map_or_else(
+                || EntityChanges::Reset {
+                    checkpoint: ChangeCheckpoint {
+                        sequence,
+                        ..retired.change_checkpoint()
+                    },
+                },
+                |complete| EntityChanges::baseline(&complete),
+            );
+            let _ = self.reader.observations.entity_changes.0.send(changes);
         }
         drop(retired);
         Ok(true)

@@ -91,9 +91,9 @@ test("shared backdrops and symbols round trip across all collections", () => {
   assert.deepEqual(filters.patterns, ["@name:Crown"]);
 });
 
-test("the default Feed shows interesting activity and scoped selections round trip", () => {
+test("the default Feed shows all activity and scoped Highlights selections round trip", () => {
   const initial = readActivityChoice(new URLSearchParams());
-  assert.equal(initial.interesting, true);
+  assert.equal(initial.interesting, false);
   assert.deepEqual(initial.kinds, []);
   const all = readActivityChoice(new URLSearchParams("activity=all"));
   assert.equal(all.interesting, false);

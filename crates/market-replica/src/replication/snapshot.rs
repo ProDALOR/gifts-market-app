@@ -101,6 +101,11 @@ pub(super) struct SnapshotPages {
     failed: Option<Status>,
 }
 impl SnapshotPages {
+    pub(super) async fn prefetch(mut self) -> Result<(Self, Option<SnapshotBatch>), Status> {
+        let first = self.next_batch().await?;
+        Ok((self, first))
+    }
+
     pub fn new(source: Snapshot) -> Self {
         Self {
             source,

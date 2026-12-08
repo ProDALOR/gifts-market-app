@@ -202,6 +202,7 @@ mod tests {
             &Payload::MarketStatus(crate::status::MarketAvailability {
                 status: crate::models::MarketStatus::Available,
                 orders: None,
+                archive: None,
             })
             .into_parts(None)
             .0,

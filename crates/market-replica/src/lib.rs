@@ -68,6 +68,13 @@ pub struct SyncStatus {
     pub updated_at: Option<i64>,
     /// Active orders can be live while execution history catches up.
     pub active_live: bool,
+    pub archive: Option<ArchiveProgress>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveProgress {
+    pub downloaded_rows: u64,
+    pub total_rows: u64,
+    pub earliest_available_at: Option<i64>,
 }
 #[derive(Clone)]
 pub struct ReadResult {
@@ -175,7 +182,7 @@ pub struct ReplicaWriter {
     #[cfg(test)]
     fail_publish_once: bool,
     #[cfg(test)]
-    serial_initial_indexes: bool,
+    small_index_batches: bool,
     // Keep this last: release writer admission after database/publication handles.
     // The lock file itself is never renamed or deleted with a database generation.
     _directory_lock: std::fs::File,
@@ -256,6 +263,7 @@ impl ReplicaWriter {
             },
             updated_at,
             active_live: false,
+            archive: None,
         });
         let (changed, _) = watch::channel(0);
         let replica = ReplicaReader {
@@ -287,7 +295,7 @@ impl ReplicaWriter {
             #[cfg(test)]
             fail_publish_once: false,
             #[cfg(test)]
-            serial_initial_indexes: false,
+            small_index_batches: false,
             _directory_lock: directory_lock,
         })
     }
@@ -312,10 +320,18 @@ impl ReplicaReader {
     }
     /// Pin one published view for a short, compound read without blocking synchronization.
     pub fn snapshot(&self) -> Result<Self, Status> {
-        self.check_cancelled()?;
+        self.snapshot_if_published()?
+            .ok_or_else(|| Status::unavailable("market replica is loading"))
+    }
+
+    /// Pin the visible view, including an active Watch projection during archive repair.
+    pub fn snapshot_if_published(&self) -> Result<Option<Self>, Status> {
         match self.source {
-            ReadSource::Pinned(_) => Ok(self.clone()),
-            ReadSource::Live(_) => Ok(self.pin(self.view()?)),
+            ReadSource::Pinned(_) => {
+                self.check_cancelled()?;
+                Ok(Some(self.clone()))
+            }
+            ReadSource::Live(_) => Ok(self.published_view()?.map(|view| self.pin(view))),
         }
     }
 
@@ -378,6 +394,15 @@ impl ReplicaReader {
             ReadSource::Pinned(pinned) => pinned.status.clone(),
             ReadSource::Live(state) => state.status.borrow().clone(),
         }
+    }
+    fn update_archive_progress(&self, archive: Option<ArchiveProgress>) {
+        self.live_state().status.send_if_modified(|status| {
+            if status.archive == archive {
+                return false;
+            }
+            status.archive = archive;
+            true
+        });
     }
     fn status_for(&self, view: &ReplicaView) -> SyncStatus {
         let mut status = self.status();
@@ -542,6 +567,25 @@ impl ReplicaWriter {
         let lease = staging::SnapshotLease::open(&self.path, token.clone())?;
         self.staging = Arc::downgrade(&token);
         Ok(lease)
+    }
+
+    fn discard_sync_download(&mut self) {
+        self.sync_download = None;
+        if let Err(error) = staging::SyncDownload::discard(&self.path) {
+            tracing::warn!(%error, "could not remove completed replica staging database");
+        }
+    }
+
+    fn flush_sync_download(&mut self) -> Result<(), Status> {
+        let result = self
+            .sync_download
+            .as_mut()
+            .map_or(Ok(()), |stage| stage.flush());
+        if result.is_err() {
+            // Reopen at the last committed transaction after an uncertain flush.
+            self.sync_download = None;
+        }
+        result
     }
     fn local_sync_manifest(
         &mut self,
@@ -734,8 +778,15 @@ impl ReplicaWriter {
 impl ReplicaWriter {
     pub fn mark(&self, state: SyncState) {
         if self.reader.live_state().status.send_if_modified(|status| {
-            if status.state == state || (status.active_live && state == SyncState::Live) {
+            if status.active_live && state == SyncState::Live {
                 return false;
+            }
+            let clear_archive = state == SyncState::Live && status.archive.is_some();
+            if status.state == state && !clear_archive {
+                return false;
+            }
+            if clear_archive {
+                status.archive = None;
             }
             status.state = state;
             true
@@ -1066,14 +1117,19 @@ impl ReplicaWriter {
         if projected {
             return Ok(());
         }
-        let status = SyncStatus {
-            ready: true,
-            state: availability,
-            updated_at,
-            active_live: false,
-        };
         let mut availability_changed = false;
         self.reader.live_state().status.send_if_modified(|old| {
+            let status = SyncStatus {
+                ready: true,
+                archive: if availability == SyncState::Live {
+                    None
+                } else {
+                    old.archive
+                },
+                state: availability,
+                updated_at,
+                active_live: false,
+            };
             availability_changed = old.ready != status.ready || old.state != status.state;
             if *old == status {
                 return false;

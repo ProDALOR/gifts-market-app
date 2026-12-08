@@ -245,6 +245,11 @@ fn examples(name: &str) -> serde_json::Result<Vec<Value>> {
             availability: crate::status::MarketAvailability {
                 status: MarketStatus::Delayed,
                 orders: Some(MarketStatus::Available),
+                archive: Some(market_gifts::ArchiveProgress {
+                    downloaded_rows: 2_000,
+                    total_rows: 5_000,
+                    earliest_available_at: Some("2026-11-18T12:00:00Z".parse().unwrap()),
+                }),
             },
         })?,
         "command_error" => serde_json::to_value(ServerFrame::CommandError {

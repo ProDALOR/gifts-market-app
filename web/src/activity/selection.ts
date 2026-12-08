@@ -31,7 +31,7 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
     venue: "",
     traits: {},
     kinds: [],
-    interesting: true,
+    interesting: false,
   };
   try {
     const { filters, period } = selectionFromParams(params);
@@ -56,8 +56,7 @@ export function readActivityChoice(params: URLSearchParams): ActivityChoice {
         patterns: filters.patterns,
       },
       kinds: [...new Set(kinds)] as ActivityKind[],
-      interesting:
-        activity === "interesting" || (activity === null && !kinds.length),
+      interesting: activity === "interesting",
     };
   } catch (error) {
     return {

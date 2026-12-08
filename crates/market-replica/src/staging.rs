@@ -63,16 +63,17 @@ struct JournalState {
     writes: Mutex<Vec<u8>>,
     lease: Weak<()>,
 }
-struct StagingFile(PathBuf);
+struct StagingFile(PathBuf, bool);
 impl StagingFile {
     fn new(target: &Path, kind: &str) -> Self {
         let name = format!("building-{kind}-{}.redb", uuid::Uuid::new_v4());
-        Self(target.with_file_name(name))
+        Self(target.with_file_name(name), true)
     }
 }
 impl Drop for StagingFile {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.0)
+        if self.1
+            && let Err(error) = std::fs::remove_file(&self.0)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(%error, "could not discard replica staging database");
@@ -352,6 +353,18 @@ impl SnapshotJournal {
         self.push_many(std::slice::from_ref(batch))
     }
     pub fn push_many(&self, batches: &[w::Batch]) -> Result<(), Status> {
+        if !self.try_push_many(batches, crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES)? {
+            return Err(Status::resource_exhausted(
+                "snapshot journal exceeds disk budget",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn try_push_many(
+        &self,
+        batches: &[w::Batch],
+        byte_limit: u64,
+    ) -> Result<bool, Status> {
         let mut buffer = self.0.writes.lock().map_err(storage::failure)?;
         if !self.0.open.load(Ordering::Acquire) {
             return Err(Status::failed_precondition("snapshot journal is closed"));
@@ -364,14 +377,12 @@ impl SnapshotJournal {
         if !batches.is_empty() {
             use prost::Message;
             let stats = self.stats()?;
-            let mut remaining = crate::limits::MAX_BOOTSTRAP_JOURNAL_BYTES
-                .saturating_sub(stats.bytes.saturating_sub(stats.discarded_bytes));
+            let mut remaining =
+                byte_limit.saturating_sub(stats.bytes.saturating_sub(stats.discarded_bytes));
             for batch in batches {
                 let size = batch.encoded_len() as u64;
                 if size > remaining {
-                    return Err(Status::resource_exhausted(
-                        "snapshot journal exceeds disk budget",
-                    ));
+                    return Ok(false);
                 }
                 remaining -= size;
             }
@@ -394,7 +405,7 @@ impl SnapshotJournal {
                 .sum::<u64>();
             stats.bytes += bytes as u64;
         }
-        Ok(())
+        Ok(true)
     }
     /// Forget an already transferred prefix. The remaining positions stay
     /// absolute so writes and reads can run independently.

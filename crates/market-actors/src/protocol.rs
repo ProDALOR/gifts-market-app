@@ -22,6 +22,13 @@ pub(crate) fn sync(value: market_replica::SyncStatus) -> Result<SyncStatus> {
         },
         updated_at: value.updated_at.map(time).transpose()?,
         active_live: value.active_live,
+        archive: value.archive.map(|archive| ArchiveProgress {
+            downloaded_rows: archive.downloaded_rows,
+            total_rows: archive.total_rows,
+            earliest_available_at: archive
+                .earliest_available_at
+                .and_then(|value| jiff::Timestamp::from_millisecond(value).ok()),
+        }),
     })
 }
 pub(crate) fn order_result(result: market_replica::ReadBatch) -> Result<crate::OrderRead> {

@@ -252,6 +252,12 @@
 .market-view-status i {
   box-shadow: 0 0 0 1px color-mix(in srgb, currentColor 50%, transparent);
 }
+.archive-status {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
 @media (max-width: 959px) {
   .market-heading .feed-status {
     display: none;

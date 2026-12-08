@@ -206,7 +206,7 @@ async fn active_market_observations_mature_during_archive_repair_and_survive_pro
     )
     .unwrap();
     writer.mark(SyncState::Syncing);
-    active.publish(true).unwrap();
+    active.activate().unwrap();
     let task = reader
         .snapshot_history(SnapshotHistoryConfig::new(Duration::from_secs(60)))
         .unwrap();
@@ -224,11 +224,7 @@ async fn active_market_observations_mature_during_archive_repair_and_survive_pro
             )))),
         ],
     };
-    let changed = active
-        .apply(std::slice::from_ref(&change))
-        .unwrap()
-        .unwrap();
-    active.publish(changed).unwrap();
+    active.apply_live(std::slice::from_ref(&change)).unwrap();
     writer.apply(change).unwrap();
     task.capture().unwrap();
     tokio::time::advance(Duration::from_secs(30)).await;

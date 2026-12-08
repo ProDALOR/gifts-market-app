@@ -20,6 +20,19 @@ pub struct SyncStatus {
     #[cfg_attr(feature = "schema", schema(value_type = Option<String>, format = DateTime))]
     pub updated_at: Option<Timestamp>,
     pub active_live: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub archive: Option<ArchiveProgress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct ArchiveProgress {
+    /// Sales downloaded for this archive repair, including verified rows reused on retry.
+    pub downloaded_rows: u64,
+    pub total_rows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schema(value_type = String, format = DateTime, required = false))]
+    pub earliest_available_at: Option<Timestamp>,
 }
 
 /// Opaque ordering position, reusable across filters with the same sort/source.

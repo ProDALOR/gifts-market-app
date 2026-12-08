@@ -195,6 +195,7 @@ try {
       collectionReads = [];
     const sockets = [];
     let live,
+      archiveRecovering = true,
       holdOlder = false,
       held,
       holdWatch = false,
@@ -292,7 +293,17 @@ try {
     const send = (socket, value) => socket.send(JSON.stringify(value));
     await page.routeWebSocket("**/ws", (socket) => {
       sockets.push(socket);
-      send(socket, { type: "market.status", status: "available" });
+      send(
+        socket,
+        archiveRecovering
+          ? {
+              type: "market.status",
+              status: "delayed",
+              orders: "available",
+              archive: { downloaded_rows: 2000, total_rows: 4000 },
+            }
+          : { type: "market.status", status: "available" },
+      );
       socket.onMessage((raw) => {
         const frame = JSON.parse(String(raw));
         if (frame.type === "cancel") {
@@ -418,7 +429,7 @@ try {
         }
       });
     });
-    await page.goto(server.resolvedUrls.local[0] + "feed?activity=all");
+    await page.goto(server.resolvedUrls.local[0] + "feed");
     await page.waitForFunction(
       () =>
         document
@@ -426,6 +437,12 @@ try {
           ?.getAttribute("data-order-count") === "60",
     );
     const grid = page.locator(".activity-grid");
+    await page
+      .locator(".status.live")
+      .getByText("Live", { exact: true })
+      .waitFor();
+    archiveRecovering = false;
+    send(live.socket, { type: "market.status", status: "available" });
     const checkColumns = (count) =>
       page.waitForFunction(
         (expected) =>

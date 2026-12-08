@@ -18,7 +18,8 @@ pub(crate) struct InitialIndexWork {
 
 pub(crate) struct InitialIndexBatch {
     keys: InitialIndexKeys,
-    pub(crate) next: InitialIndexCursor,
+    pub(crate) cursors: Vec<InitialIndexCursor>,
+    pub(crate) rows: usize,
     pub(crate) prepared: Duration,
 }
 
@@ -35,6 +36,16 @@ pub(super) fn execution_day_bounds(day: i64) -> Result<(i64, i64), Status> {
         .checked_add(DAY_MS)
         .ok_or_else(|| Status::data_loss("invalid execution day"))?;
     Ok((from, until))
+}
+
+impl Snapshot {
+    pub(crate) fn earliest_execution_at(&self) -> Result<Option<i64>, Status> {
+        let table = self.read.open_table(EXECUTIONS).map_err(failure)?;
+        Ok(table
+            .first()
+            .map_err(failure)?
+            .map(|(key, _)| key.value().0))
+    }
 }
 
 #[cfg(test)]
@@ -67,85 +78,89 @@ impl Store {
 
     pub(crate) fn prepare_initial_indexes(
         &self,
-        work: &InitialIndexWork,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<InitialIndexBatch, Status> {
-        self.prepare_initial_indexes_bounded(work, crate::limits::MAX_HISTORY_INDEX_BYTES, check)
-    }
-
-    fn prepare_initial_indexes_bounded(
-        &self,
-        work: &InitialIndexWork,
+        work: &[InitialIndexWork],
+        row_limit: usize,
         key_budget: usize,
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<InitialIndexBatch, Status> {
-        use crate::limits::{MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS};
         let started = Instant::now();
-        let (from, until) = execution_day_bounds(work.day)?;
-        let start = work
-            .previous
-            .as_ref()
-            .map_or(Included((from, "", "")), |cursor| {
-                Excluded(cursor.after.stored())
-            });
-        let remaining = work
-            .total
-            .saturating_sub(work.previous.as_ref().map_or(0, |cursor| cursor.rows));
-        let count = MAX_SNAPSHOT_ROWS.min(usize::try_from(remaining).unwrap_or(usize::MAX));
         let mut keys = HistoryIndexes::default();
+        let mut cursors = Vec::with_capacity(work.len());
         let mut single = None;
+        let mut rows = 0;
         {
-            // Keep the reader pinned only for this batch. Sorting the owned
-            // keys then runs alongside subsequent staging transactions.
+            // Pin the read only while collecting keys. Sort without holding a
+            // database transaction so raw staging writes can continue.
             let read = self.0.begin_read().map_err(failure)?;
             let executions = read.open_table(EXECUTIONS).map_err(failure)?;
-            let mut bytes = 0usize;
-            for row in executions
-                .range((start, Excluded((until, "", ""))))
-                .map_err(failure)?
-                .take(count)
-            {
-                check()?;
-                let (key, payload) = row.map_err(failure)?;
-                let size = payload.value().len();
-                if !keys.orders.is_empty() && size > MAX_SNAPSHOT_BYTES.saturating_sub(bytes) {
-                    break;
-                }
-                let position = key.value();
-                let mut order = decode_index_order(position, payload.value())?;
-                match keys.add_owned(&mut order, position.0, key_budget) {
-                    Ok(true) => bytes += size,
-                    Ok(false) => break,
-                    Err(error) if error.code() == tonic::Code::ResourceExhausted => {
-                        // A single order may expand into more keys than a prepared
-                        // batch can hold. The writer can insert its terms one at a time.
-                        single = Some((history_position(position), Box::new(order)));
+            for work in work {
+                let (from, until) = execution_day_bounds(work.day)?;
+                let start = work
+                    .previous
+                    .as_ref()
+                    .map_or(Included((from, "", "")), |cursor| {
+                        Excluded(cursor.after.stored())
+                    });
+                let previous = work.previous.as_ref().map_or(0, |cursor| cursor.rows);
+                let remaining = work.total - previous;
+                let count =
+                    (row_limit - rows).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                let mut single_position = None;
+                let mut added = 0;
+                for row in executions
+                    .range((start, Excluded((until, "", ""))))
+                    .map_err(failure)?
+                    .take(count)
+                {
+                    check()?;
+                    let (key, payload) = row.map_err(failure)?;
+                    let position = key.value();
+                    let mut order = decode_index_order(position, payload.value())?;
+                    match keys.add_owned(&mut order, position.0, key_budget) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(error) if error.code() == tonic::Code::ResourceExhausted => {
+                            // The writer streams the terms of a single unusually large row.
+                            single = Some(Box::new(order));
+                            single_position = Some(history_position(position));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    added += 1;
+                    if single.is_some() {
                         break;
                     }
-                    Err(error) => return Err(error),
+                }
+                if added != 0 {
+                    let after = single_position.unwrap_or_else(|| {
+                        history_position(keys.orders.last().expect("indexed order").key())
+                    });
+                    cursors.push(InitialIndexCursor {
+                        after,
+                        rows: previous + added as u64,
+                    });
+                    rows += added;
+                } else if rows == 0 {
+                    return Err(Status::data_loss(
+                        "verified execution block is missing rows",
+                    ));
+                }
+                if (added as u64) < remaining || rows == row_limit || single.is_some() {
+                    break;
                 }
             }
         }
         check()?;
-        let (after, added, keys) = if let Some((after, order)) = single {
-            (after, 1, InitialIndexKeys::Single(order))
+        let keys = if let Some(order) = single {
+            InitialIndexKeys::Single(order)
         } else {
-            let after = keys
-                .orders
-                .last()
-                .map(|order| history_position(order.key()))
-                .ok_or_else(|| Status::data_loss("verified execution block is missing rows"))?;
-            let added = keys.orders.len() as u64;
             keys.sort();
-            (after, added, InitialIndexKeys::Sorted(keys))
-        };
-        let next = InitialIndexCursor {
-            after,
-            rows: work.total - remaining + added,
+            InitialIndexKeys::Sorted(keys)
         };
         Ok(InitialIndexBatch {
             keys,
-            next,
+            cursors,
+            rows,
             prepared: started.elapsed(),
         })
     }
@@ -153,11 +168,19 @@ impl Store {
     pub(crate) fn write_initial_indexes(
         &self,
         batch: InitialIndexBatch,
+        work: &[InitialIndexWork],
+        durable: bool,
     ) -> Result<WriteTimings, Status> {
         let waiting = Instant::now();
-        let mut tx = self.0.begin_write().map_err(failure)?;
+        let mut tx = if durable {
+            self.begin_write()?
+        } else {
+            self.0.begin_write().map_err(failure)?
+        };
         let wait = waiting.elapsed();
-        tx.set_durability(Durability::None).map_err(failure)?;
+        if !durable {
+            tx.set_durability(Durability::None).map_err(failure)?;
+        }
         let writing = Instant::now();
         {
             let mut ranked = tx.open_table(SORTED).map_err(failure)?;
@@ -173,7 +196,7 @@ impl Store {
                                     term.kind as u8,
                                     term.path.as_slice(),
                                     term.value.as_slice(),
-                                    batch.next.after.stored(),
+                                    batch.cursors[0].after.stored(),
                                 ),
                                 (),
                             )
@@ -181,6 +204,17 @@ impl Store {
                         Ok(())
                     })?;
                 }
+            }
+        }
+        if !work.is_empty() {
+            let mut progress = tx
+                .open_table(super::sync_staging::STAGED_INDEXES)
+                .map_err(failure)?;
+            for (work, cursor) in work.iter().zip(&batch.cursors) {
+                let (time, venue, order) = cursor.after.stored();
+                progress
+                    .insert(work.day, (cursor.rows, time, venue, order))
+                    .map_err(failure)?;
             }
         }
         let write = writing.elapsed();
@@ -386,17 +420,19 @@ mod tests {
             previous: None,
         };
         let batch = store
-            .prepare_initial_indexes_bounded(&work, 1, &|| Ok(()))
+            .prepare_initial_indexes(std::slice::from_ref(&work), 4_000, 1, &|| Ok(()))
             .unwrap();
         assert!(matches!(batch.keys, InitialIndexKeys::Single(_)));
-        assert_eq!(batch.next.rows, 1);
-        work.previous = Some(batch.next.clone());
-        store.write_initial_indexes(batch).unwrap();
+        assert_eq!(batch.cursors[0].rows, 1);
+        work.previous = Some(batch.cursors[0].clone());
+        store.write_initial_indexes(batch, &[], false).unwrap();
         assert_eq!(store.snapshot().unwrap().history_index_counts(), (3, 2));
 
-        let batch = store.prepare_initial_indexes(&work, &|| Ok(())).unwrap();
-        assert_eq!(batch.next.rows, 2);
-        store.write_initial_indexes(batch).unwrap();
+        let batch = store
+            .prepare_initial_indexes(&[work], 4_000, 8 * 1024 * 1024, &|| Ok(()))
+            .unwrap();
+        assert_eq!(batch.cursors[0].rows, 2);
+        store.write_initial_indexes(batch, &[], false).unwrap();
         assert_eq!(store.snapshot().unwrap().history_index_counts(), (6, 4));
     }
 }

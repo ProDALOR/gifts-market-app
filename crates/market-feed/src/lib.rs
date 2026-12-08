@@ -67,6 +67,7 @@ pub struct FeedTask {
     handle: FeedHandle,
     changes: broadcast::Receiver<EntityChanges>,
     reader: ReplicaReader,
+    initial_view: Option<ReplicaReader>,
     collections: HashSet<String>,
     baseline: Option<market_replica::ChangeCheckpoint>,
 }
@@ -89,6 +90,12 @@ impl FeedService {
             return Err(FeedError::Invalid("Feed limits must be positive"));
         }
         let changes = reader.entity_changes();
+        // Capture the startup watermark before Watch starts. The task may be
+        // scheduled after the active baseline and its first updates are queued.
+        let initial_view = reader.snapshot_if_published().map_err(|error| {
+            tracing::error!(%error,"activity startup view failed");
+            FeedError::Stopped
+        })?;
         let handle = FeedHandle(Arc::new(Shared {
             reader: reader.clone(),
             history: Mutex::new(history::History::new(config)),
@@ -104,6 +111,7 @@ impl FeedService {
                 handle: handle.clone(),
                 changes,
                 reader,
+                initial_view,
                 collections: HashSet::new(),
                 baseline: None,
             },
@@ -131,7 +139,8 @@ impl FeedTask {
         stop: &CancellationToken,
         queue: mpsc::Sender<valuation::Pending>,
     ) -> Result<(), FeedError> {
-        self.rebaseline(stop, false).await?;
+        let initial_view = self.initial_view.take();
+        self.read_baseline(stop, initial_view).await?;
         let mut valuation_epoch = stop.child_token();
         loop {
             let change = tokio::select! {biased;
@@ -139,6 +148,36 @@ impl FeedTask {
                 change=self.changes.recv()=>change,
             };
             match change {
+                Ok(EntityChanges::Baseline {
+                    checkpoint,
+                    collections,
+                }) => {
+                    if self
+                        .baseline
+                        .is_some_and(|baseline| checkpoint.sequence <= baseline.sequence)
+                    {
+                        continue;
+                    }
+                    if self.baseline.is_some() {
+                        valuation_epoch.cancel();
+                        valuation_epoch = stop.child_token();
+                        self.reset_history()?;
+                    }
+                    self.collections = collections
+                        .iter()
+                        .filter_map(|entity| match entity.entity.as_ref()? {
+                            w::entity::Entity::ItemType(item)
+                                if market_gifts_hub::is_gift(item) =>
+                            {
+                                Some(item.id.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    // Keep the buffered Watch deliveries after this exact catalog checkpoint.
+                    self.baseline = Some(checkpoint);
+                    self.handle.0.changed.send_replace(true);
+                }
                 Ok(EntityChanges::Reset { checkpoint }) => {
                     if self
                         .baseline
@@ -148,7 +187,7 @@ impl FeedTask {
                     }
                     valuation_epoch.cancel();
                     valuation_epoch = stop.child_token();
-                    self.rebaseline(stop, true).await?;
+                    self.rebaseline(stop).await?;
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(
@@ -157,7 +196,7 @@ impl FeedTask {
                     );
                     valuation_epoch.cancel();
                     valuation_epoch = stop.child_token();
-                    self.rebaseline(stop, true).await?;
+                    self.rebaseline(stop).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => return Err(FeedError::Stopped),
                 Ok(EntityChanges::Batch {
@@ -167,7 +206,7 @@ impl FeedTask {
                     changes,
                 }) => {
                     let Some(baseline) = self.baseline else {
-                        self.rebaseline(stop, true).await?;
+                        self.rebaseline(stop).await?;
                         continue;
                     };
                     // The pinned baseline may already cover buffered changes, including older datasets.
@@ -177,7 +216,7 @@ impl FeedTask {
                     if !baseline.identity.same_dataset(checkpoint.identity) {
                         valuation_epoch.cancel();
                         valuation_epoch = stop.child_token();
-                        self.rebaseline(stop, true).await?;
+                        self.rebaseline(stop).await?;
                         continue;
                     }
                     let identity = checkpoint.identity;
@@ -248,11 +287,7 @@ impl FeedTask {
             }
         }
     }
-    async fn rebaseline(
-        &mut self,
-        stop: &CancellationToken,
-        discard_buffer: bool,
-    ) -> Result<(), FeedError> {
+    fn reset_history(&self) -> Result<(), FeedError> {
         let retired = {
             let mut history = self
                 .handle
@@ -264,24 +299,42 @@ impl FeedTask {
             history.reset()
         };
         drop(retired);
+        Ok(())
+    }
+
+    async fn rebaseline(&mut self, stop: &CancellationToken) -> Result<(), FeedError> {
+        self.reset_history()?;
+        self.changes = self.reader.entity_changes();
+        let view = self.reader.snapshot_if_published().map_err(|error| {
+            tracing::error!(%error,"activity catalog baseline failed");
+            FeedError::Stopped
+        })?;
+        self.read_baseline(stop, view).await
+    }
+
+    async fn read_baseline(
+        &mut self,
+        stop: &CancellationToken,
+        view: Option<ReplicaReader>,
+    ) -> Result<(), FeedError> {
         if stop.is_cancelled() {
             return Ok(());
         }
-        if discard_buffer {
-            self.changes = self.reader.entity_changes();
-        }
-        let baseline = if self.reader.status().ready {
-            let reader = self.reader.with_cancellation(stop.clone());
-            // Pin catalog data and the publication watermark together, without scanning orders.
-            let result = tokio::task::spawn_blocking(move || {
-                let reader = reader.snapshot()?;
-                Ok::<_, market_replica::SnapshotError>((
-                    reader.change_checkpoint()?,
-                    market_replica::catalog_read::entities(&reader, w::EntityKind::ItemType, None)?,
-                ))
-            })
-            .await
-            .map_err(|_| FeedError::Stopped)?;
+        let baseline = if let Some(view) = view {
+            let reader = view.with_cancellation(stop.clone());
+            let result =
+                tokio::task::spawn_blocking(move || -> Result<_, market_replica::SnapshotError> {
+                    Ok((
+                        reader.change_checkpoint()?,
+                        market_replica::catalog_read::entities(
+                            &reader,
+                            w::EntityKind::ItemType,
+                            None,
+                        )?,
+                    ))
+                })
+                .await
+                .map_err(|_| FeedError::Stopped)?;
             if stop.is_cancelled() {
                 return Ok(());
             }
@@ -357,8 +410,7 @@ impl FeedHandle {
         include_bids: bool,
         deadline: tokio::time::Instant,
     ) -> Result<(), FeedError> {
-        // Wait briefly for already queued results so a forward watch can deliver
-        // the estimate with its event. Query clients never start valuation work.
+        // Wait briefly for already queued results. Query clients never start valuation work.
         tokio::select! { biased;
             _ = self.0.stopped.cancelled() => Err(FeedError::Stopped),
             _ = tokio::time::timeout_at(deadline, self.wait_for_valuations(events, include_bids)) => Ok(()),
@@ -417,7 +469,7 @@ impl FeedHandle {
             let (page, next) = refresh.read(self, &query, false).await?;
             (page, Some((refresh, next)))
         } else {
-            (Arc::new(self.read(&query, query.after).await?), None)
+            (Arc::new(self.page(&query, query.after).await?), None)
         };
         Ok(FeedWatch {
             handle: self.clone(),
@@ -477,7 +529,7 @@ impl FeedWatch {
             self.changed.borrow_and_update();
             let page = self
                 .handle
-                .read(&self.query, Some(self.current.cursor))
+                .page(&self.query, Some(self.current.cursor))
                 .await?;
             let emit = page.cursor != self.current.cursor || !page.events.is_empty();
             if emit {

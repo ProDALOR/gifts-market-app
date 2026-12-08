@@ -223,19 +223,46 @@ async fn healthy<T>(
     }
 }
 pub(super) struct JournalWatch {
-    worker: Option<tokio::task::JoinHandle<Result<BufferedWatch, Status>>>,
+    worker: Option<tokio::task::JoinHandle<Result<(BufferedWatch, JournalMode), Status>>>,
     stop: CancellationToken,
     failed: watch::Receiver<Option<Status>>,
-    projection: mpsc::Sender<(ProjectionRequest, oneshot::Sender<()>)>,
+    commands: mpsc::Sender<(JournalCommand, oneshot::Sender<bool>)>,
     pub stats: Arc<IntakeStats>,
 }
-enum ProjectionRequest {
-    Start(StorageValue<ActiveRecovery>),
+enum JournalCommand {
+    Project(StorageValue<ActiveRecovery>),
     History(StorageValue<crate::storage::Snapshot>),
+    Finalize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalMode {
+    Recording,
+    ProjectionOnly,
+    Finalizing,
+}
+
+fn journal_requires_rebase() -> Status {
+    phase(
+        Status::failed_precondition(
+            "Watch journal filled during download; refresh the pinned checkpoint",
+        ),
+        "snapshot.rebase",
+    )
 }
 
 impl JournalWatch {
-    pub fn start(mut stream: BufferedWatch, journal: SnapshotJournal, jobs: &StorageJobs) -> Self {
+    #[cfg(test)]
+    pub fn start(stream: BufferedWatch, journal: SnapshotJournal, jobs: &StorageJobs) -> Self {
+        Self::start_with_budget(stream, journal, jobs, MAX_BOOTSTRAP_JOURNAL_BYTES)
+    }
+
+    pub(super) fn start_with_budget(
+        mut stream: BufferedWatch,
+        journal: SnapshotJournal,
+        jobs: &StorageJobs,
+        byte_limit: u64,
+    ) -> Self {
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let failed = stream.failed.clone();
@@ -243,56 +270,67 @@ impl JournalWatch {
         let stats = stream.stats.clone();
         let jobs = jobs.clone();
         let spawning = jobs.clone();
-        let (project, mut projection_request) =
-            mpsc::channel::<(ProjectionRequest, oneshot::Sender<()>)>(1);
+        let (commands, mut command_queue) =
+            mpsc::channel::<(JournalCommand, oneshot::Sender<bool>)>(1);
         let worker = spawning.spawn(async move {
             let mut journal = StorageValue::new(journal, &jobs);
             let work = async {
                 let mut pending = None;
                 let mut batches = Vec::new();
                 let mut projection: Option<StorageValue<ActiveRecovery>> = None;
+                let mut mode = JournalMode::Recording;
                 loop {
                     let deliveries = tokio::select! { biased;
                         _ = cancelled.cancelled() => break,
-                        Some((request, ready)) = projection_request.recv() => {
-                            match request {
-                                ProjectionRequest::Start(active) => {
+                        Some((command, ready)) = command_queue.recv() => {
+                            let applied = match command {
+                                JournalCommand::Project(active) if mode != JournalMode::ProjectionOnly => {
                                     projection = Some(catch_up_active(active, journal.get(), &jobs, &cancelled).await?);
+                                    true
                                 }
-                                ProjectionRequest::History(history) => {
+                                JournalCommand::History(history) if projection.is_some() => {
                                     projection = Some(jobs.journal(move || {
                                         let mut active = projection.ok_or_else(|| Status::internal("missing active book projection"))?;
                                         active.get().replace_history(history.take())?;
                                         Ok(active)
                                     }).await?);
+                                    true
                                 }
-                            }
-                            let _ = ready.send(());
+                                JournalCommand::Finalize if mode != JournalMode::ProjectionOnly => {
+                                    mode = JournalMode::Finalizing;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            let _ = ready.send(applied);
                             batches = Vec::new();
                             continue;
                         }
                         deliveries = live_deliveries(&mut stream, &mut pending, batches) => deliveries?,
                     };
                     let writing = journal.get().clone();
-                    (batches, projection) = jobs.journal(move || {
-                        writing.push_many(&deliveries.batches)?;
-                        if let Some(active) = projection.as_mut() {
-                            let active = active.get();
-                            if let Some(changed) = active.apply(&deliveries.batches)? {
-                                active.publish(changed)?;
+                    (batches, projection, mode) = jobs.journal(move || {
+                        if mode != JournalMode::ProjectionOnly && !writing.try_push_many(&deliveries.batches, byte_limit)? {
+                            if mode == JournalMode::Finalizing {
+                                return Err(Status::resource_exhausted("snapshot journal exceeds disk budget"));
                             }
+                            mode = JournalMode::ProjectionOnly;
+                            tracing::warn!(byte_limit, "replica Watch journal full; finishing block download before refreshing checkpoint");
+                        }
+                        if let Some(active) = projection.as_mut() {
+                            active.get().apply_live(&deliveries.batches)?;
                         }
                         if let Some(error) = deliveries.disconnected { return Err(error); }
                         let mut batches = deliveries.batches;
                         batches.clear();
-                        Ok((batches, projection))
+                        Ok((batches, projection, mode))
                     }).await?;
                 }
                 stream.pending = pending;
-                Ok(stream)
+                Ok((stream, mode))
             };
             match std::panic::AssertUnwindSafe(work).catch_unwind().await {
-                Ok(Ok(stream)) => Ok(stream),
+                Ok(Ok(result)) => Ok(result),
                 result => {
                     let error = match result { Ok(Err(error)) => error, _ => Status::internal("Watch journal worker panicked") };
                     tracing::warn!(code=?error.code(), message=error.message(), phase="watch.journal", "replica bootstrap journal failed");
@@ -306,30 +344,34 @@ impl JournalWatch {
             worker: Some(worker),
             stop,
             failed,
-            projection: project,
+            commands,
             stats,
         }
     }
-    pub async fn project(&mut self, active: StorageValue<ActiveRecovery>) -> Result<(), Status> {
-        self.update_projection(ProjectionRequest::Start(active))
-            .await
+    pub async fn project(&mut self, active: StorageValue<ActiveRecovery>) -> Result<bool, Status> {
+        self.command(JournalCommand::Project(active)).await
     }
     pub async fn project_history(
         &mut self,
         history: StorageValue<crate::storage::Snapshot>,
-    ) -> Result<(), Status> {
-        self.update_projection(ProjectionRequest::History(history))
-            .await
+    ) -> Result<bool, Status> {
+        self.command(JournalCommand::History(history)).await
     }
-    async fn update_projection(&mut self, request: ProjectionRequest) -> Result<(), Status> {
+    pub async fn begin_finalization(&mut self) -> Result<(), Status> {
+        if !self.command(JournalCommand::Finalize).await? {
+            return Err(journal_requires_rebase());
+        }
+        Ok(())
+    }
+    async fn command(&mut self, command: JournalCommand) -> Result<bool, Status> {
         let (ready, initialized) = oneshot::channel();
-        self.projection
-            .try_send((request, ready))
+        self.commands
+            .try_send((command, ready))
             .map_err(|_| Status::unavailable("Watch journal worker stopped"))?;
         self.healthy(async {
             initialized
                 .await
-                .map_err(|_| Status::unavailable("active book catch-up stopped"))
+                .map_err(|_| Status::unavailable("Watch journal command stopped"))
         })
         .await
     }
@@ -341,11 +383,16 @@ impl JournalWatch {
     }
     pub async fn handoff(mut self) -> Result<BufferedWatch, Status> {
         self.stop.cancel();
-        self.worker
+        let (stream, mode) = self
+            .worker
             .take()
             .expect("journal worker")
             .await
-            .map_err(|_| Status::internal("Watch journal worker stopped"))?
+            .map_err(|_| Status::internal("Watch journal worker stopped"))??;
+        if mode == JournalMode::ProjectionOnly {
+            return Err(journal_requires_rebase());
+        }
+        Ok(stream)
     }
 }
 
@@ -371,13 +418,13 @@ async fn catch_up_active(
                 if batches.is_empty() {
                     return Err(Status::data_loss("missing active book journal prefix"));
                 }
-                active.get().apply(&batches)?;
+                active.get().replay(&batches)?;
                 Ok((active, position + batches.len() as u64))
             })
             .await?;
     }
     jobs.journal(move || {
-        active.get().publish(true)?;
+        active.get().activate()?;
         Ok(active)
     })
     .await
@@ -533,20 +580,19 @@ pub(super) fn follow_journal(
                 lease,
                 ..
             } = *state;
-            let next: BoxWatch = match pipe.handoff().await {
-                Ok(stream) => Box::pin(stream),
-                Err(error) => Box::pin(futures_util::stream::once(async { Err(error) })),
-            };
+            let next = pipe.handoff().await;
             let end = journal.get().stats()?.deliveries;
             drop(lease);
             let tail = replay_tail(journal, position, end, &jobs, futures_util::stream::empty());
-            let mut live: BoxWatchEvents = Box::pin(
-                tail.map(|batch| batch.map(WatchEvent::Batch))
-                    .chain(futures_util::stream::once(async move {
-                        Ok(WatchEvent::CaughtUp(end))
-                    }))
-                    .chain(next.map(|batch| batch.map(WatchEvent::Batch))),
-            );
+            let next: BoxWatchEvents = match next {
+                Ok(stream) => Box::pin(
+                    futures_util::stream::once(async move { Ok(WatchEvent::CaughtUp(end)) })
+                        .chain(stream.map(|batch| batch.map(WatchEvent::Batch))),
+                ),
+                Err(error) => Box::pin(futures_util::stream::once(async { Err(error) })),
+            };
+            let mut live: BoxWatchEvents =
+                Box::pin(tail.map(|batch| batch.map(WatchEvent::Batch)).chain(next));
             Ok(live.next().await.map(|item| (item, Source::Live(live))))
         }
         .await;

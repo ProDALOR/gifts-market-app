@@ -48,6 +48,17 @@ const failure = (value: unknown) =>
   retryHint(value.retry_after_ms);
 const marketStatus = (value: unknown) =>
   oneOf(value, ["available", "delayed", "unavailable"]);
+const archiveProgress = (value: unknown) =>
+  record(value) &&
+  typeof value.downloaded_rows === "number" &&
+  typeof value.total_rows === "number" &&
+  Number.isSafeInteger(value.downloaded_rows) &&
+  Number.isSafeInteger(value.total_rows) &&
+  value.downloaded_rows >= 0 &&
+  value.downloaded_rows <= value.total_rows &&
+  (value.earliest_available_at === undefined ||
+    (text(value.earliest_available_at) &&
+      Number.isFinite(Date.parse(value.earliest_available_at))));
 const traits = (value: unknown) =>
   record(value) &&
   [value.model, value.backdrop, value.pattern].every(nullableText);
@@ -408,7 +419,8 @@ export function parseFrame(raw: unknown): LiveFrame {
       valid =
         value.id === undefined &&
         marketStatus(value.status) &&
-        (value.orders === undefined || marketStatus(value.orders));
+        (value.orders === undefined || marketStatus(value.orders)) &&
+        (value.archive === undefined || archiveProgress(value.archive));
       break;
     case "orders.snapshot":
       valid =

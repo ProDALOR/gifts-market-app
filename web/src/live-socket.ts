@@ -40,17 +40,33 @@ type Pending = {
 };
 type Operation = Subscription | Pending;
 type MarketStatus = components["schemas"]["MarketStatus"];
+export type ArchiveProgress = components["schemas"]["ArchiveProgress"];
 /** One bounded connection: persistent subscriptions reconnect; one-shot requests fail once. */
 export class LiveSocket {
   private statusListeners = new Set<() => void>();
   private orderStatus: MarketStatus = "unavailable";
+  private archive?: ArchiveProgress;
   private availability: Readonly<{
     status: MarketStatus;
     generation: number;
   }> = { status: "unavailable", generation: 0 };
   readonly statusSnapshot = () => this.availability;
-  private publishStatus(status: MarketStatus, orders = status) {
-    if (status === this.availability.status && orders === this.orderStatus)
+  readonly orderStatusSnapshot = () => this.orderStatus;
+  readonly archiveSnapshot = () => this.archive;
+  private publishStatus(
+    status: MarketStatus,
+    orders = status,
+    archive?: ArchiveProgress,
+  ) {
+    const archiveChanged =
+      this.archive?.downloaded_rows !== archive?.downloaded_rows ||
+      this.archive?.total_rows !== archive?.total_rows ||
+      this.archive?.earliest_available_at !== archive?.earliest_available_at;
+    if (
+      status === this.availability.status &&
+      orders === this.orderStatus &&
+      !archiveChanged
+    )
       return;
     if (status !== this.availability.status) {
       const generation =
@@ -61,6 +77,7 @@ export class LiveSocket {
       this.availability = { status, generation };
     }
     this.orderStatus = orders;
+    if (archiveChanged) this.archive = archive;
     for (const callback of this.statusListeners) callback();
   }
   watchStatus(callback: (status: MarketStatus) => void, scope?: "orders") {
@@ -72,14 +89,18 @@ export class LiveSocket {
       previous = status;
       callback(status);
     };
-    this.statusListeners.add(notify);
+    const unsubscribe = this.watchAvailability(notify);
     notify();
+    return unsubscribe;
+  }
+  readonly watchAvailability = (notify: () => void) => {
+    this.statusListeners.add(notify);
     this.ensureConnected();
     return () => {
       this.statusListeners.delete(notify);
       this.closeIdle();
     };
-  }
+  };
   private listeners = new Map<string, Subscription>();
   private operations = new Map<string, Operation>();
   private pending = new Set<Pending>();
@@ -346,7 +367,11 @@ export class LiveSocket {
       }
       if (value.type === "market.status") {
         this.failures = 0;
-        this.publishStatus(value.status, value.orders ?? value.status);
+        this.publishStatus(
+          value.status,
+          value.orders ?? value.status,
+          value.archive,
+        );
         return;
       }
       if (value.type === "command_error") {

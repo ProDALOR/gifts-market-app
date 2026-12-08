@@ -27,6 +27,9 @@ pub struct MarketAvailability {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = MarketStatus, required = false)]
     pub orders: Option<MarketStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = market_gifts::ArchiveProgress, required = false)]
+    pub archive: Option<market_gifts::ArchiveProgress>,
 }
 impl From<&market_gifts::SyncStatus> for MarketAvailability {
     fn from(status: &market_gifts::SyncStatus) -> Self {
@@ -35,6 +38,7 @@ impl From<&market_gifts::SyncStatus> for MarketAvailability {
             status: market,
             orders: (status.active_live && market != MarketStatus::Available)
                 .then_some(MarketStatus::Available),
+            archive: status.archive,
         }
     }
 }
@@ -56,6 +60,7 @@ mod tests {
                     state,
                     updated_at: Some("2026-11-19T00:00:00Z".parse().unwrap()),
                     active_live: false,
+                    archive: None,
                 };
                 let expected = if !ready {
                     "unavailable"
