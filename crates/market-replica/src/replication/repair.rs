@@ -6,6 +6,28 @@ use market_hub_protocol::{
 use std::collections::{BTreeMap, BTreeSet};
 use tonic::Status;
 
+const HISTORY_GROUP_DAYS: i64 = 30;
+
+/// Prioritize newer coverage while preserving the hub's ascending order within each request.
+pub(super) fn history_groups<'a>(
+    ids: impl DoubleEndedIterator<Item = &'a BlockId>,
+) -> Vec<Vec<BlockId>> {
+    let mut groups = Vec::<Vec<BlockId>>::new();
+    let mut anchor = None;
+    let mut current_group = None;
+    for id in ids.rev() {
+        let BlockId::Executions(day) = id else { break };
+        let newest = *anchor.get_or_insert(*day);
+        let group = (newest - day) / HISTORY_GROUP_DAYS;
+        if current_group != Some(group) {
+            groups.push(Vec::new());
+            current_group = Some(group);
+        }
+        groups.last_mut().unwrap().push(id.clone());
+    }
+    groups
+}
+
 pub(super) struct RepairPlan {
     pub replace: BTreeSet<BlockId>,
     pub incoming: BTreeMap<BlockId, w::SnapshotBlock>,

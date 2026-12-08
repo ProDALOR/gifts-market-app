@@ -44,7 +44,14 @@ impl ReplicaWriter {
                 "initial install requires an empty replica",
             ));
         }
-        snapshot.store.index_initial_history(check)?;
+        if !snapshot.initial_indexed {
+            #[cfg(test)]
+            snapshot.store.index_initial_history(check)?;
+            #[cfg(not(test))]
+            return Err(Status::data_loss(
+                "initial snapshot is missing execution indexes",
+            ));
+        }
         let state = match state {
             Some(state) => state,
             None => snapshot.store.snapshot()?.restore_state(check)?,

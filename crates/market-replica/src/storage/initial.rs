@@ -1,7 +1,51 @@
 //! Build the derived archive indexes in the unpublished snapshot file.
 use super::*;
-use market_hub_protocol::sync_blocks::DayCacheRow;
+use market_hub_protocol::sync_blocks::{DAY_MS, DayCacheRow};
+#[cfg(test)]
 use std::ops::Bound::Unbounded;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct InitialIndexCursor {
+    pub(crate) after: Position,
+    pub(crate) rows: u64,
+}
+
+pub(crate) struct InitialIndexWork {
+    pub(crate) day: i64,
+    pub(crate) total: u64,
+    pub(crate) previous: Option<InitialIndexCursor>,
+}
+
+pub(crate) struct InitialIndexBatch {
+    keys: InitialIndexKeys,
+    pub(crate) next: InitialIndexCursor,
+    pub(crate) prepared: Duration,
+}
+
+enum InitialIndexKeys {
+    Sorted(HistoryIndexes<'static>),
+    Single(Box<w::Order>),
+}
+
+pub(super) fn execution_day_bounds(day: i64) -> Result<(i64, i64), Status> {
+    let from = day
+        .checked_mul(DAY_MS)
+        .ok_or_else(|| Status::data_loss("invalid execution day"))?;
+    let until = from
+        .checked_add(DAY_MS)
+        .ok_or_else(|| Status::data_loss("invalid execution day"))?;
+    Ok((from, until))
+}
+
+#[cfg(test)]
+impl Snapshot {
+    pub(crate) fn history_index_counts(&self) -> (u64, u64) {
+        (
+            self.read.open_table(INDEX).unwrap().len().unwrap(),
+            self.read.open_table(SORTED).unwrap().len().unwrap(),
+        )
+    }
+}
 
 impl Store {
     pub(crate) fn is_empty_replica(&self) -> Result<bool, Status> {
@@ -21,6 +65,137 @@ impl Store {
                 .map_err(failure)?)
     }
 
+    pub(crate) fn prepare_initial_indexes(
+        &self,
+        work: &InitialIndexWork,
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<InitialIndexBatch, Status> {
+        self.prepare_initial_indexes_bounded(work, crate::limits::MAX_HISTORY_INDEX_BYTES, check)
+    }
+
+    fn prepare_initial_indexes_bounded(
+        &self,
+        work: &InitialIndexWork,
+        key_budget: usize,
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<InitialIndexBatch, Status> {
+        use crate::limits::{MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_ROWS};
+        let started = Instant::now();
+        let (from, until) = execution_day_bounds(work.day)?;
+        let start = work
+            .previous
+            .as_ref()
+            .map_or(Included((from, "", "")), |cursor| {
+                Excluded(cursor.after.stored())
+            });
+        let remaining = work
+            .total
+            .saturating_sub(work.previous.as_ref().map_or(0, |cursor| cursor.rows));
+        let count = MAX_SNAPSHOT_ROWS.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let mut keys = HistoryIndexes::default();
+        let mut single = None;
+        {
+            // Keep the reader pinned only for this batch. Sorting the owned
+            // keys then runs alongside subsequent staging transactions.
+            let read = self.0.begin_read().map_err(failure)?;
+            let executions = read.open_table(EXECUTIONS).map_err(failure)?;
+            let mut bytes = 0usize;
+            for row in executions
+                .range((start, Excluded((until, "", ""))))
+                .map_err(failure)?
+                .take(count)
+            {
+                check()?;
+                let (key, payload) = row.map_err(failure)?;
+                let size = payload.value().len();
+                if !keys.orders.is_empty() && size > MAX_SNAPSHOT_BYTES.saturating_sub(bytes) {
+                    break;
+                }
+                let position = key.value();
+                let mut order = decode_index_order(position, payload.value())?;
+                match keys.add_owned(&mut order, position.0, key_budget) {
+                    Ok(true) => bytes += size,
+                    Ok(false) => break,
+                    Err(error) if error.code() == tonic::Code::ResourceExhausted => {
+                        // A single order may expand into more keys than a prepared
+                        // batch can hold. The writer can insert its terms one at a time.
+                        single = Some((history_position(position), Box::new(order)));
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        check()?;
+        let (after, added, keys) = if let Some((after, order)) = single {
+            (after, 1, InitialIndexKeys::Single(order))
+        } else {
+            let after = keys
+                .orders
+                .last()
+                .map(|order| history_position(order.key()))
+                .ok_or_else(|| Status::data_loss("verified execution block is missing rows"))?;
+            let added = keys.orders.len() as u64;
+            keys.sort();
+            (after, added, InitialIndexKeys::Sorted(keys))
+        };
+        let next = InitialIndexCursor {
+            after,
+            rows: work.total - remaining + added,
+        };
+        Ok(InitialIndexBatch {
+            keys,
+            next,
+            prepared: started.elapsed(),
+        })
+    }
+
+    pub(crate) fn write_initial_indexes(
+        &self,
+        batch: InitialIndexBatch,
+    ) -> Result<WriteTimings, Status> {
+        let waiting = Instant::now();
+        let mut tx = self.0.begin_write().map_err(failure)?;
+        let wait = waiting.elapsed();
+        tx.set_durability(Durability::None).map_err(failure)?;
+        let writing = Instant::now();
+        {
+            let mut ranked = tx.open_table(SORTED).map_err(failure)?;
+            let mut index = tx.open_table(INDEX).map_err(failure)?;
+            match batch.keys {
+                InitialIndexKeys::Sorted(mut keys) => keys.write_sorted(&mut ranked, &mut index)?,
+                InitialIndexKeys::Single(order) => {
+                    insert_ranks(&mut ranked, &order)?;
+                    execution_terms(&order, &mut |term| {
+                        index
+                            .insert(
+                                (
+                                    term.kind as u8,
+                                    term.path.as_slice(),
+                                    term.value.as_slice(),
+                                    batch.next.after.stored(),
+                                ),
+                                (),
+                            )
+                            .map_err(failure)?;
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+        let write = writing.elapsed();
+        let committing = Instant::now();
+        tx.commit().map_err(failure)?;
+        Ok(WriteTimings {
+            wait,
+            write,
+            commit: committing.elapsed(),
+            history_indexes: batch.prepared,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn index_initial_history(
         &self,
         check: &impl Fn() -> Result<(), Status>,
@@ -79,21 +254,7 @@ impl Store {
                     if !orders.is_empty() && size > MAX_SNAPSHOT_BYTES.saturating_sub(bytes) {
                         break;
                     }
-                    let order = w::Order::decode(payload.value()).map_err(failure)?;
-                    let position = key.value();
-                    let book = order
-                        .book
-                        .as_ref()
-                        .ok_or_else(|| Status::data_loss("missing indexed execution book"))?;
-                    if order.mode != w::OrderMode::Executed as i32
-                        || order.executed_at_ms != Some(position.0)
-                        || book.venue_id != position.1
-                        || order.id != position.2
-                    {
-                        return Err(Status::data_loss(
-                            "stored execution identity does not match payload",
-                        ));
-                    }
+                    let order = decode_index_order(key.value(), payload.value())?;
                     bytes += size;
                     orders.push(order);
                 }
@@ -177,5 +338,65 @@ impl Store {
             "initial replica checkpoint committed"
         );
         Ok(())
+    }
+}
+
+fn decode_index_order(position: TimeKey<'_>, payload: &[u8]) -> Result<w::Order, Status> {
+    let order = w::Order::decode(payload).map_err(failure)?;
+    let book = order
+        .book
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("missing indexed execution book"))?;
+    if order.mode != w::OrderMode::Executed as i32
+        || order.executed_at_ms != Some(position.0)
+        || book.venue_id != position.1
+        || order.id != position.2
+    {
+        return Err(Status::data_loss(
+            "stored execution identity does not match payload",
+        ));
+    }
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{entity, order};
+
+    #[test]
+    fn oversized_index_row_streams_through_the_writer_and_advances_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("staging.redb"), "test").unwrap();
+        store
+            .write_sync_rows(|tables| {
+                for (id, time) in [("first", DAY_MS), ("second", DAY_MS + 1)] {
+                    tables.insert(&entity(w::entity::Entity::Order(order(
+                        id,
+                        "1",
+                        Some(time),
+                    ))))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut work = InitialIndexWork {
+            day: 1,
+            total: 2,
+            previous: None,
+        };
+        let batch = store
+            .prepare_initial_indexes_bounded(&work, 1, &|| Ok(()))
+            .unwrap();
+        assert!(matches!(batch.keys, InitialIndexKeys::Single(_)));
+        assert_eq!(batch.next.rows, 1);
+        work.previous = Some(batch.next.clone());
+        store.write_initial_indexes(batch).unwrap();
+        assert_eq!(store.snapshot().unwrap().history_index_counts(), (3, 2));
+
+        let batch = store.prepare_initial_indexes(&work, &|| Ok(())).unwrap();
+        assert_eq!(batch.next.rows, 2);
+        store.write_initial_indexes(batch).unwrap();
+        assert_eq!(store.snapshot().unwrap().history_index_counts(), (6, 4));
     }
 }

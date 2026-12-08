@@ -49,6 +49,7 @@ pub struct PreparedSnapshot {
     pub(crate) timings: BuildTimings,
     pub(crate) owner: Arc<()>,
     pub(crate) verified_days: Vec<(i64, market_hub_protocol::sync_blocks::DayCacheRow)>,
+    pub(crate) initial_indexed: bool,
     lease: Option<SnapshotLease>,
 }
 /// A temporary journal; writes seal at handoff and reads drain the remaining live tail.
@@ -302,6 +303,7 @@ impl SnapshotBuilder {
             timings: self.timings,
             owner: self.owner,
             verified_days: Vec::new(),
+            initial_indexed: false,
             lease: Some(self.lease),
         })
     }

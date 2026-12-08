@@ -2,11 +2,13 @@
 use std::sync::Arc;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tonic::Status;
+pub(super) const INDEX_WORKERS: i64 = 2;
 #[derive(Clone)]
 pub(crate) struct StorageJobs {
     tracker: TaskTracker,
     pool: Arc<crate::blocking::BlockingPool>,
     journal: Arc<crate::blocking::BlockingPool>,
+    indexes: Arc<crate::blocking::BlockingPool>,
 }
 impl StorageJobs {
     pub fn new() -> Result<Self, Status> {
@@ -14,17 +16,33 @@ impl StorageJobs {
             tracker: TaskTracker::new(),
             pool: Arc::new(crate::blocking::BlockingPool::new("market-storage", 1)?),
             journal: Arc::new(crate::blocking::BlockingPool::new("market-journal", 1)?),
+            indexes: Arc::new(crate::blocking::BlockingPool::new(
+                "market-index",
+                INDEX_WORKERS as usize,
+            )?),
         })
     }
     pub async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T, Status> + Send + 'static,
     ) -> Result<T, Status> {
+        self.run_on(&self.pool, work).await
+    }
+    pub(super) async fn prepare_indexes<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        self.run_on(&self.indexes, work).await
+    }
+    async fn run_on<T: Send + 'static>(
+        &self,
+        pool: &crate::blocking::BlockingPool,
+        work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
         // Track returned ownership too: abandoned output must release its build
         // lease before recovery can start another snapshot.
         let token = self.tracker.token();
-        let (result, _token) = self
-            .pool
+        let (result, _token) = pool
             .spawn(move || (work(), token))
             .await
             .map_err(|_| Status::unavailable("Replica storage worker stopped"))?;
@@ -68,6 +86,7 @@ impl StorageJobs {
         self.drain().await;
         self.pool.shutdown();
         self.journal.shutdown();
+        self.indexes.shutdown();
     }
 }
 

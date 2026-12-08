@@ -174,6 +174,8 @@ pub struct ReplicaWriter {
     persistence: Option<persistence::Persistence>,
     #[cfg(test)]
     fail_publish_once: bool,
+    #[cfg(test)]
+    serial_initial_indexes: bool,
     // Keep this last: release writer admission after database/publication handles.
     // The lock file itself is never renamed or deleted with a database generation.
     _directory_lock: std::fs::File,
@@ -284,6 +286,8 @@ impl ReplicaWriter {
             persistence: None,
             #[cfg(test)]
             fail_publish_once: false,
+            #[cfg(test)]
+            serial_initial_indexes: false,
             _directory_lock: directory_lock,
         })
     }

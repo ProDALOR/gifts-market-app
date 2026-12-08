@@ -8,6 +8,7 @@ pub(crate) struct ActiveRecovery {
     reader: ReplicaReader,
     view: Arc<ReplicaView>,
     history_paused: bool,
+    history_ready: bool,
 }
 
 impl ActiveRecovery {
@@ -33,8 +34,22 @@ impl ActiveRecovery {
                 updated_at: Some(now()),
             }),
             history_paused: false,
+            history_ready: false,
             reader,
         })
+    }
+
+    pub(crate) fn replace_history(&mut self, mut history: Snapshot) -> Result<(), Status> {
+        // Retain the Watch tail and cursor. A database snapshot adds older
+        // observations while incremental updates continue through the journal.
+        history.pending = self.view.execution_snapshot()?.pending.clone();
+        self.view = Arc::new(ReplicaView {
+            history: Some(history),
+            revisions: self.view.revisions.archive_repaired(),
+            ..self.view.as_ref().clone()
+        });
+        self.history_ready = true;
+        self.publish(true)
     }
 
     pub(crate) fn apply(&mut self, batches: &[w::Batch]) -> Result<Option<bool>, Status> {
@@ -108,10 +123,12 @@ impl ActiveRecovery {
             .active
             .replace(self.view.clone());
         let activated = self.reader.live_state().status.send_if_modified(|status| {
-            if status.active_live {
+            let ready = status.ready || self.history_ready;
+            if status.active_live && ready == status.ready {
                 return false;
             }
             status.active_live = true;
+            status.ready = ready;
             true
         });
         if changed || activated {

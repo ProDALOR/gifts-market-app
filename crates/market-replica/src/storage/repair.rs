@@ -581,31 +581,41 @@ impl<'tx> ExecutionTables<'tx> {
     }
     fn remove(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
         let order = w::Order::decode(payload).map_err(failure)?;
-        let book = order
-            .book
-            .as_ref()
-            .ok_or_else(|| Status::data_loss("execution book missing"))?;
-        for sort in DURABLE_HISTORY_RANKS {
-            let value = ExecutionRank::new(sort, sort.rank(&order, true)?);
-            self.ranked
-                .remove((
-                    sort.criterion(),
-                    book.item_type_id.as_str(),
-                    book.currency_id.as_str(),
-                    value.as_bytes(),
-                    key,
-                ))
-                .map_err(failure)?;
-        }
-        for IndexTerm { kind, path, value } in execution_indexes(&order)? {
-            self.index
-                .remove((kind as u8, path.as_slice(), value.as_slice(), key))
-                .map_err(failure)?;
-        }
+        remove_execution_indexes(&order, key, &mut self.ranked, &mut self.index)?;
         self.executions.remove(key).map_err(failure)?;
         self.identities.remove((key.1, key.2)).map_err(failure)?;
         Ok(())
     }
+}
+
+pub(super) fn remove_execution_indexes(
+    order: &w::Order,
+    key: TimeKey<'_>,
+    ranked: &mut redb::Table<'_, RankedExecution<'static>, ()>,
+    index: &mut redb::Table<'_, IndexKey<'static>, ()>,
+) -> Result<(), Status> {
+    let book = order
+        .book
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("execution book missing"))?;
+    for sort in DURABLE_HISTORY_RANKS {
+        let value = ExecutionRank::new(sort, sort.rank(&order, true)?);
+        ranked
+            .remove((
+                sort.criterion(),
+                book.item_type_id.as_str(),
+                book.currency_id.as_str(),
+                value.as_bytes(),
+                key,
+            ))
+            .map_err(failure)?;
+    }
+    for IndexTerm { kind, path, value } in execution_indexes(order)? {
+        index
+            .remove((kind as u8, path.as_slice(), value.as_slice(), key))
+            .map_err(failure)?;
+    }
+    Ok(())
 }
 
 pub(super) fn pending_savepoint(

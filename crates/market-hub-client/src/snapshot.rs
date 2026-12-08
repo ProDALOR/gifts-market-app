@@ -1,7 +1,12 @@
 //! Selective block downloads from one authenticated, pinned hub view.
 use super::*;
 use market_hub_protocol::sync_blocks::{self, BLOCKS_PER_REQUEST, BlockId};
-use std::{collections::VecDeque, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 impl HubClient {
@@ -124,11 +129,7 @@ impl SnapshotSession {
             } else {
                 &mut snapshot.current
             };
-            lane.blocks.retain(|id| *id != block);
-            lane.blocks.push_front(block);
-            lane.ended = false;
-            lane.resume_after = Some(position);
-            lane.resuming_prefix = true;
+            lane.retained_prefixes.insert(block, position);
         }
         snapshot
     }
@@ -200,7 +201,7 @@ struct Lane {
     retries: u32,
     ended: bool,
     history: bool,
-    resuming_prefix: bool,
+    retained_prefixes: BTreeMap<BlockId, w::SnapshotRowPosition>,
 }
 impl Lane {
     fn new(blocks: VecDeque<BlockId>, history: bool) -> Self {
@@ -215,7 +216,7 @@ impl Lane {
             ended: blocks.is_empty(),
             blocks,
             history,
-            resuming_prefix: false,
+            retained_prefixes: BTreeMap::new(),
         }
     }
 
@@ -254,13 +255,7 @@ impl Lane {
                 sleep_until(at).await;
                 self.retry_at = None;
             }
-            let count = if self.resuming_prefix {
-                // The carried block may sort after newly changed blocks. Resume
-                // it alone, then request the other blocks in their usual order.
-                1
-            } else {
-                self.blocks.len().min(BLOCKS_PER_REQUEST)
-            };
+            let count = self.prepare_request();
             // A ready frame on the other connection can interrupt this poll.
             // Keep the pending RPC so the next poll resumes the same request.
             let opening = self.opening.get_or_insert_with(|| {
@@ -304,6 +299,24 @@ impl Lane {
         }
     }
 
+    fn prepare_request(&mut self) -> usize {
+        let Some(first) = self.blocks.front() else {
+            return 0;
+        };
+        if let Some(prefix) = self.retained_prefixes.remove(first) {
+            self.resume_after = Some(prefix);
+        }
+        // The wire cursor applies only to the first block. Open another
+        // request before a later block with its own retained prefix.
+        1 + self
+            .blocks
+            .iter()
+            .skip(1)
+            .take(BLOCKS_PER_REQUEST - 1)
+            .take_while(|id| !self.retained_prefixes.contains_key(*id))
+            .count()
+    }
+
     fn accept_page(&mut self, page: &w::SnapshotRows) -> Result<(), Status> {
         let id = page
             .block
@@ -325,7 +338,6 @@ impl Lane {
             self.blocks.pop_front();
             self.request_remaining -= 1;
             self.resume_after = None;
-            self.resuming_prefix = false;
             self.retries = 0;
         } else if let Some(last) = page.entities.last() {
             self.resume_after = Some(sync_blocks::row_position(last).map_err(Status::data_loss)?);
@@ -353,6 +365,36 @@ impl Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_retained_prefix_starts_its_own_request_in_block_order() {
+        let blocks = (1..=5).map(BlockId::Executions).collect();
+        let mut lane = Lane::new(blocks, true);
+        for day in [2, 4] {
+            lane.retained_prefixes.insert(
+                BlockId::Executions(day),
+                w::SnapshotRowPosition {
+                    key: None,
+                    executed_at_ms: Some(day * sync_blocks::DAY_MS),
+                },
+            );
+        }
+        assert_eq!(lane.prepare_request(), 1);
+        assert!(lane.resume_after.is_none());
+        lane.blocks.pop_front();
+        assert_eq!(lane.prepare_request(), 2);
+        assert_eq!(
+            lane.resume_after.as_ref().unwrap().executed_at_ms,
+            Some(2 * sync_blocks::DAY_MS)
+        );
+        lane.blocks.drain(..2);
+        lane.resume_after = None;
+        assert_eq!(lane.prepare_request(), 2);
+        assert_eq!(
+            lane.resume_after.as_ref().unwrap().executed_at_ms,
+            Some(4 * sync_blocks::DAY_MS)
+        );
+    }
 
     #[tokio::test]
     async fn staging_backpressure_pauses_read_deadlines_but_not_retry_backoff() {

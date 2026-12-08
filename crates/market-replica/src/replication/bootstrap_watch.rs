@@ -226,10 +226,13 @@ pub(super) struct JournalWatch {
     worker: Option<tokio::task::JoinHandle<Result<BufferedWatch, Status>>>,
     stop: CancellationToken,
     failed: watch::Receiver<Option<Status>>,
-    projection: Option<oneshot::Sender<ProjectionRequest>>,
+    projection: mpsc::Sender<(ProjectionRequest, oneshot::Sender<()>)>,
     pub stats: Arc<IntakeStats>,
 }
-type ProjectionRequest = (StorageValue<ActiveRecovery>, oneshot::Sender<()>);
+enum ProjectionRequest {
+    Start(StorageValue<ActiveRecovery>),
+    History(StorageValue<crate::storage::Snapshot>),
+}
 
 impl JournalWatch {
     pub fn start(mut stream: BufferedWatch, journal: SnapshotJournal, jobs: &StorageJobs) -> Self {
@@ -240,23 +243,31 @@ impl JournalWatch {
         let stats = stream.stats.clone();
         let jobs = jobs.clone();
         let spawning = jobs.clone();
-        let (project, mut projection_request) = oneshot::channel::<ProjectionRequest>();
+        let (project, mut projection_request) =
+            mpsc::channel::<(ProjectionRequest, oneshot::Sender<()>)>(1);
         let worker = spawning.spawn(async move {
             let mut journal = StorageValue::new(journal, &jobs);
             let work = async {
                 let mut pending = None;
                 let mut batches = Vec::new();
-                let mut projection = None;
-                let mut allow_projection = true;
+                let mut projection: Option<StorageValue<ActiveRecovery>> = None;
                 loop {
                     let deliveries = tokio::select! { biased;
                         _ = cancelled.cancelled() => break,
-                        request = &mut projection_request, if allow_projection => {
-                            allow_projection = false;
-                            if let Ok((active, ready)) = request {
-                                projection = Some(catch_up_active(active, journal.get(), &jobs, &cancelled).await?);
-                                let _ = ready.send(());
+                        Some((request, ready)) = projection_request.recv() => {
+                            match request {
+                                ProjectionRequest::Start(active) => {
+                                    projection = Some(catch_up_active(active, journal.get(), &jobs, &cancelled).await?);
+                                }
+                                ProjectionRequest::History(history) => {
+                                    projection = Some(jobs.journal(move || {
+                                        let mut active = projection.ok_or_else(|| Status::internal("missing active book projection"))?;
+                                        active.get().replace_history(history.take())?;
+                                        Ok(active)
+                                    }).await?);
+                                }
                             }
+                            let _ = ready.send(());
                             batches = Vec::new();
                             continue;
                         }
@@ -295,16 +306,25 @@ impl JournalWatch {
             worker: Some(worker),
             stop,
             failed,
-            projection: Some(project),
+            projection: project,
             stats,
         }
     }
     pub async fn project(&mut self, active: StorageValue<ActiveRecovery>) -> Result<(), Status> {
+        self.update_projection(ProjectionRequest::Start(active))
+            .await
+    }
+    pub async fn project_history(
+        &mut self,
+        history: StorageValue<crate::storage::Snapshot>,
+    ) -> Result<(), Status> {
+        self.update_projection(ProjectionRequest::History(history))
+            .await
+    }
+    async fn update_projection(&mut self, request: ProjectionRequest) -> Result<(), Status> {
         let (ready, initialized) = oneshot::channel();
         self.projection
-            .take()
-            .expect("one active book projection")
-            .send((active, ready))
+            .try_send((request, ready))
             .map_err(|_| Status::unavailable("Watch journal worker stopped"))?;
         self.healthy(async {
             initialized

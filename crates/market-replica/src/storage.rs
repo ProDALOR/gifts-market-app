@@ -10,6 +10,7 @@ use redb::{
     Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableDefinition, TableError, TableHandle, WriteTransaction,
 };
+use std::borrow::Cow;
 use std::ops::Bound::{self, Excluded, Included};
 use std::time::{Duration, Instant};
 use std::{collections::BTreeSet, path::Path, sync::Arc};
@@ -17,6 +18,7 @@ use tonic::Status;
 
 mod day_hashes;
 mod initial;
+pub(crate) use initial::{InitialIndexBatch, InitialIndexCursor, InitialIndexWork};
 #[cfg(test)]
 mod recovery_benchmark;
 mod repair;
@@ -477,12 +479,37 @@ fn checkpoint(tx: &WriteTransaction, cursor: &str) -> Result<i64, Status> {
 }
 pub(super) const HISTORY_SORTS: [Sort; 3] = [Sort::PriceAsc, Sort::TimeAsc, Sort::NumberAsc];
 const DURABLE_HISTORY_RANKS: [Sort; 2] = [Sort::PriceAsc, Sort::NumberAsc];
-type OwnedRank<'a> = (Sort, &'a str, &'a str, ExecutionRank, TimeKey<'a>);
-type OwnedFilter<'a> = (u8, Vec<u8>, Vec<u8>, TimeKey<'a>);
+struct IndexOrder<'a> {
+    collection: Cow<'a, str>,
+    currency: Cow<'a, str>,
+    time: i64,
+    venue: Cow<'a, str>,
+    id: Cow<'a, str>,
+}
+impl IndexOrder<'_> {
+    fn key(&self) -> TimeKey<'_> {
+        (self.time, &self.venue, &self.id)
+    }
+
+    fn rank_key<'a>(&'a self, kind: u8, rank: &'a ExecutionRank) -> RankedExecution<'a> {
+        (
+            kind,
+            &self.collection,
+            &self.currency,
+            rank.as_bytes(),
+            self.key(),
+        )
+    }
+}
+
+type HistoryRank = (u8, ExecutionRank, usize);
+type HistoryFilter = (u8, Vec<u8>, Vec<u8>, usize);
+
 #[derive(Default)]
 struct HistoryIndexes<'a> {
-    ranks: Vec<OwnedRank<'a>>,
-    filters: Vec<OwnedFilter<'a>>,
+    orders: Vec<IndexOrder<'a>>,
+    ranks: Vec<HistoryRank>,
+    filters: Vec<HistoryFilter>,
     bytes: usize,
 }
 impl<'a> HistoryIndexes<'a> {
@@ -494,53 +521,137 @@ impl<'a> HistoryIndexes<'a> {
         let time = order
             .executed_at_ms
             .ok_or_else(|| Status::data_loss("missing execution time"))?;
-        let key = (time, book.venue_id.as_str(), order.id.as_str());
-        for sort in DURABLE_HISTORY_RANKS {
-            let rank = ExecutionRank::new(sort, sort.rank(order, true)?);
-            self.bytes += std::mem::size_of::<OwnedRank<'a>>();
-            self.ranks.push((
-                sort,
-                book.item_type_id.as_str(),
-                book.currency_id.as_str(),
-                rank,
-                key,
-            ));
-        }
-        execution_terms(order, &mut |IndexTerm { kind, path, value }| {
-            self.bytes += std::mem::size_of::<OwnedFilter<'a>>() + path.len() + value.len();
-            self.filters.push((kind as u8, path, value, key));
-        })?;
+        self.add_terms(order, usize::MAX)?;
+        self.orders.push(IndexOrder {
+            collection: Cow::Borrowed(&book.item_type_id),
+            currency: Cow::Borrowed(&book.currency_id),
+            time,
+            venue: Cow::Borrowed(&book.venue_id),
+            id: Cow::Borrowed(&order.id),
+        });
         Ok(())
     }
+
+    fn add_terms(&mut self, order: &w::Order, limit: usize) -> Result<(), Status> {
+        let slot = self.orders.len();
+        self.charge(std::mem::size_of::<IndexOrder<'a>>(), limit)?;
+        for sort in DURABLE_HISTORY_RANKS {
+            let rank = ExecutionRank::new(sort, sort.rank(order, true)?);
+            self.charge(std::mem::size_of::<HistoryRank>(), limit)?;
+            self.ranks.push((sort.criterion(), rank, slot));
+        }
+        execution_terms(order, &mut |IndexTerm { kind, path, value }| {
+            self.charge(
+                std::mem::size_of::<HistoryFilter>() + path.len() + value.len(),
+                limit,
+            )?;
+            self.filters.push((kind as u8, path, value, slot));
+            Ok(())
+        })
+    }
+
+    fn charge(&mut self, bytes: usize, limit: usize) -> Result<(), Status> {
+        if bytes > limit.saturating_sub(self.bytes) {
+            return Err(Status::resource_exhausted(
+                "execution index keys exceed the preparation budget",
+            ));
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn sort(&mut self) {
+        let orders = &self.orders;
+        self.ranks.sort_unstable_by(|a, b| {
+            orders[a.2]
+                .rank_key(a.0, &a.1)
+                .cmp(&orders[b.2].rank_key(b.0, &b.1))
+        });
+        let compare_filter = |a: &HistoryFilter, b: &HistoryFilter| {
+            (&a.0, &a.1, &a.2, orders[a.3].key()).cmp(&(&b.0, &b.1, &b.2, orders[b.3].key()))
+        };
+        self.filters.sort_unstable_by(compare_filter);
+        self.filters.dedup_by(|a, b| compare_filter(a, b).is_eq());
+    }
+
+    fn write_sorted(
+        &mut self,
+        ranked: &mut redb::Table<'_, RankedExecution<'static>, ()>,
+        index: &mut redb::Table<'_, IndexKey<'static>, ()>,
+    ) -> Result<(), Status> {
+        for (kind, rank, slot) in self.ranks.drain(..) {
+            ranked
+                .insert(self.orders[slot].rank_key(kind, &rank), ())
+                .map_err(failure)?;
+        }
+        for (kind, path, value, slot) in self.filters.drain(..) {
+            index
+                .insert(
+                    (
+                        kind,
+                        path.as_slice(),
+                        value.as_slice(),
+                        self.orders[slot].key(),
+                    ),
+                    (),
+                )
+                .map_err(failure)?;
+        }
+        self.orders.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+
     fn flush(
         &mut self,
         ranked: &mut redb::Table<'_, RankedExecution<'static>, ()>,
         index: &mut redb::Table<'_, IndexKey<'static>, ()>,
     ) -> Result<(), Status> {
-        // Staging is private: reorder derived writes within the same transaction,
-        // while payload/identity validation remains in original delivery order.
-        self.ranks.sort_unstable_by(|a, b| {
-            (a.0.criterion(), a.1, a.2, &a.3, a.4).cmp(&(b.0.criterion(), b.1, b.2, &b.3, b.4))
-        });
-        self.filters.sort_unstable();
-        self.filters.dedup();
-        for (sort, item_type, currency, rank, key) in self.ranks.drain(..) {
-            ranked
-                .insert(
-                    (sort.criterion(), item_type, currency, rank.as_bytes(), key),
-                    (),
-                )
-                .map_err(failure)?;
-        }
-        for (kind, path, value, key) in self.filters.drain(..) {
-            index
-                .insert((kind, path.as_slice(), value.as_slice(), key), ())
-                .map_err(failure)?;
-        }
-        self.bytes = 0;
-        Ok(())
+        self.sort();
+        self.write_sorted(ranked, index)
     }
 }
+
+impl HistoryIndexes<'static> {
+    fn add_owned(
+        &mut self,
+        order: &mut w::Order,
+        time: i64,
+        budget: usize,
+    ) -> Result<bool, Status> {
+        let before = self.bytes;
+        let rank_count = self.ranks.len();
+        let filter_count = self.filters.len();
+        let book = order
+            .book
+            .as_ref()
+            .ok_or_else(|| Status::data_loss("missing book"))?;
+        let strings =
+            book.item_type_id.len() + book.currency_id.len() + book.venue_id.len() + order.id.len();
+        if let Err(error) = self
+            .charge(strings, budget)
+            .and_then(|()| self.add_terms(order, budget))
+        {
+            self.ranks.truncate(rank_count);
+            self.filters.truncate(filter_count);
+            self.bytes = before;
+            if !self.orders.is_empty() && error.code() == tonic::Code::ResourceExhausted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        let book = order.book.take().expect("validated execution book");
+        self.orders.push(IndexOrder {
+            collection: Cow::Owned(book.item_type_id),
+            currency: Cow::Owned(book.currency_id),
+            time,
+            venue: Cow::Owned(book.venue_id),
+            id: Cow::Owned(std::mem::take(&mut order.id)),
+        });
+        Ok(true)
+    }
+}
+
 fn insert_ranks(
     table: &mut redb::Table<'_, RankedExecution<'static>, ()>,
     order: &w::Order,
@@ -609,10 +720,14 @@ fn execution_indexes(order: &w::Order) -> Result<BTreeSet<IndexTerm>, Status> {
     let mut rows = BTreeSet::new();
     execution_terms(order, &mut |term| {
         rows.insert(term);
+        Ok(())
     })?;
     Ok(rows)
 }
-fn execution_terms(order: &w::Order, emit: &mut impl FnMut(IndexTerm)) -> Result<(), Status> {
+fn execution_terms(
+    order: &w::Order,
+    emit: &mut impl FnMut(IndexTerm) -> Result<(), Status>,
+) -> Result<(), Status> {
     let book = order
         .book
         .as_ref()
@@ -634,12 +749,12 @@ fn execution_terms(order: &w::Order, emit: &mut impl FnMut(IndexTerm)) -> Result
             value: book.currency_id.as_bytes().to_vec(),
         },
     ] {
-        emit(term);
+        emit(term)?;
     }
     fn visit<'a>(
         path: &mut Vec<&'a str>,
         value: &'a w::AttributeValue,
-        emit: &mut impl FnMut(IndexTerm),
+        emit: &mut impl FnMut(IndexTerm) -> Result<(), Status>,
     ) -> Result<(), Status> {
         use w::attribute_value::Value as V;
         match value
@@ -673,7 +788,7 @@ fn execution_terms(order: &w::Order, emit: &mut impl FnMut(IndexTerm)) -> Result
                     kind: IndexKind::Attribute,
                     path: serde_json::to_vec(path).map_err(failure)?,
                     value: value.encode_to_vec(),
-                });
+                })?;
             }
         }
         Ok(())

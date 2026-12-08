@@ -2,6 +2,7 @@
 use crate::{ReplicaWriter, SyncState};
 use futures_util::{FutureExt, Stream, StreamExt};
 use market_hub_client::HubClient;
+use market_hub_protocol::sync_blocks::BlockId;
 use market_hub_protocol::wire as w;
 use prost::Message;
 use std::sync::{Arc, Mutex};
@@ -9,8 +10,12 @@ use std::time::{Duration, Instant};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tonic::Status;
 mod bootstrap_watch;
+mod initial_indexes;
+use initial_indexes::InitialIndexer;
 mod repair;
 mod snapshot;
+#[cfg(test)]
+mod sync_benchmark;
 use bootstrap_watch::{
     BoxWatchEvents, BufferedWatch, IntakeStats, JournalWatch, WatchEvent, follow_journal, phase,
     resumable_intake,
@@ -276,7 +281,7 @@ async fn bootstrap_inner(
     let _guard = cancelled.clone().drop_guard();
     let checking = cancelled.clone();
     let expected = plan.incoming.clone();
-    let (retry, initial) = intake
+    let (retry, initial, index_during_download) = intake
         .healthy(replication.mutate(jobs, move |writer| {
             let retry = writer.sync_download.is_some();
             if !retry {
@@ -294,16 +299,30 @@ async fn bootstrap_inner(
                     "replica refreshed staged snapshot"
                 );
             }
-            Ok((retry, writer.can_install_initial()?))
+            let initial = writer.can_install_initial()?;
+            #[cfg(test)]
+            let index_during_download = initial && !writer.serial_initial_indexes;
+            #[cfg(not(test))]
+            let index_during_download = initial;
+            Ok((retry, initial, index_during_download))
         }))
         .await?;
+    let mut indexer = index_during_download.then(|| InitialIndexer::start(replication, jobs));
+    let mut history_groups = repair::history_groups(plan.incoming.keys()).into_iter();
     let reused = plan.reused;
-    let repair = if retry {
-        // Request both lanes while staging on disk. Leave canonical writes until
-        // all blocks match this session, so they cannot consume its read lease.
+    let repair = if retry && !initial {
+        // Retry established replicas across both lanes. Keep canonical writes
+        // out of transfer and request the newest history group first.
         progress.phase = "snapshot.retry.download";
+        let mut ids = history_groups.next().unwrap_or_default();
+        ids.extend(
+            plan.incoming
+                .keys()
+                .take_while(|id| !matches!(id, BlockId::Executions(_)))
+                .cloned(),
+        );
         let pages = intake
-            .healthy(snapshot_pages(replication, jobs, &plan, &session))
+            .healthy(snapshot_pages(replication, jobs, ids, &session))
             .await?;
         download_blocks(
             replication,
@@ -313,6 +332,7 @@ async fn bootstrap_inner(
             &mut intake,
             journal.get(),
             progress,
+            indexer.as_ref(),
         )
         .await?;
         None
@@ -320,7 +340,12 @@ async fn bootstrap_inner(
         let history = plan.split_history();
         progress.phase = "snapshot.active.download";
         let pages = intake
-            .healthy(snapshot_pages(replication, jobs, &plan, &session))
+            .healthy(snapshot_pages(
+                replication,
+                jobs,
+                plan.incoming.keys().cloned().collect(),
+                &session,
+            ))
             .await?;
         download_blocks(
             replication,
@@ -330,6 +355,7 @@ async fn bootstrap_inner(
             &mut intake,
             journal.get(),
             progress,
+            indexer.as_ref(),
         )
         .await?;
 
@@ -337,7 +363,12 @@ async fn bootstrap_inner(
             None
         } else {
             let mut pages = intake
-                .healthy(snapshot_pages(replication, jobs, &history, &session))
+                .healthy(snapshot_pages(
+                    replication,
+                    jobs,
+                    history_groups.next().unwrap_or_default(),
+                    &session,
+                ))
                 .await?;
             // Prefetch one bounded batch during the active install. The Watch
             // journal remains on its own worker throughout.
@@ -353,7 +384,10 @@ async fn bootstrap_inner(
             let cleanup = jobs.clone();
             let (repair, active) = intake
                 .healthy(replication.mutate(jobs, move |writer| {
-                    let staged = writer.sync_download.as_ref().expect("sync download");
+                    let staged = writer
+                        .sync_download
+                        .as_ref()
+                        .ok_or_else(|| Status::cancelled("snapshot staging ended"))?;
                     staged.verify(blocks.into_iter())?;
                     let staged = staged.staged()?;
                     let check = || sync_running(&checking);
@@ -393,11 +427,53 @@ async fn bootstrap_inner(
                 &mut intake,
                 journal.get(),
                 progress,
+                indexer.as_ref(),
             )
             .await?;
             Some(repair)
         }
     };
+    for ids in history_groups {
+        if let Some(worker) = indexer.take() {
+            progress.phase = "snapshot.history.index";
+            intake.healthy(worker.finish()).await?;
+            let cleanup = jobs.clone();
+            let history = intake
+                .healthy(replication.mutate(jobs, move |writer| {
+                    let staged = writer
+                        .sync_download
+                        .as_ref()
+                        .ok_or_else(|| Status::cancelled("snapshot staging ended"))?;
+                    Ok(staged
+                        .indexed_history()?
+                        .map(|history| StorageValue::new(history, &cleanup)))
+                }))
+                .await?;
+            if let Some(history) = history {
+                intake.project_history(history).await?;
+                tracing::info!(
+                    elapsed_ms = progress.started.elapsed().as_millis(),
+                    "replica recent execution history available; older history loading"
+                );
+            }
+            indexer = Some(InitialIndexer::start(replication, jobs));
+        }
+        progress.phase = "snapshot.history.download";
+        let pages = intake
+            .healthy(snapshot_pages(replication, jobs, ids, &session))
+            .await?;
+        download_blocks(
+            replication,
+            pages,
+            None,
+            jobs,
+            &mut intake,
+            journal.get(),
+            progress,
+            indexer.as_ref(),
+        )
+        .await?;
+    }
     drop(session);
     tracing::info!(
         pages = progress.pages,
@@ -414,6 +490,9 @@ async fn bootstrap_inner(
     } else {
         "snapshot.publish"
     };
+    if let Some(indexer) = indexer {
+        intake.healthy(indexer.finish()).await?;
+    }
     let installing = Instant::now();
     let cleanup = jobs.clone();
     let replace = plan.replace;
@@ -461,16 +540,15 @@ async fn bootstrap_inner(
 async fn snapshot_pages(
     replication: &ReplicationWorker,
     jobs: &StorageJobs,
-    plan: &RepairPlan,
+    ids: Vec<BlockId>,
     session: &market_hub_client::SnapshotSession,
 ) -> Result<SnapshotPages, Status> {
-    let ids: Vec<_> = plan.incoming.keys().cloned().collect();
     let (ids, resume) = replication
         .mutate(jobs, move |writer| {
             Ok(writer
                 .sync_download
                 .as_ref()
-                .expect("sync download")
+                .ok_or_else(|| Status::cancelled("snapshot staging ended"))?
                 .request(ids.into_iter()))
         })
         .await?;
@@ -487,6 +565,7 @@ async fn download_blocks(
     intake: &mut JournalWatch,
     journal: &crate::SnapshotJournal,
     progress: &mut BootstrapProgress,
+    indexer: Option<&InitialIndexer>,
 ) -> Result<(), Status> {
     let mut next = match first {
         Some(batch) => Some(batch),
@@ -497,24 +576,32 @@ async fn download_blocks(
         let page_count = batch.pages.len() as u64;
         let stats = batch.stats;
         let queued = Instant::now();
-        let stage = replication.mutate(jobs, move |writer| {
-            let wait = queued.elapsed();
-            let started = Instant::now();
-            let result = writer
-                .sync_download
-                .as_mut()
-                .expect("sync download")
-                .append(&batch.pages);
-            if result.is_err() {
-                // A failed transaction may have advanced in-memory digests.
-                writer.sync_download = None;
+        let stage = async {
+            let ((timings, history_verified), elapsed, wait) = replication
+                .mutate(jobs, move |writer| {
+                    let wait = queued.elapsed();
+                    let started = Instant::now();
+                    let result = writer
+                        .sync_download
+                        .as_mut()
+                        .ok_or_else(|| Status::cancelled("snapshot staging ended"))?
+                        .append(&batch.pages);
+                    if result.is_err() {
+                        // A failed transaction may have advanced in-memory digests.
+                        writer.sync_download = None;
+                    }
+                    Ok((
+                        result.map_err(|e| phase(e, "snapshot.stage"))?,
+                        started.elapsed(),
+                        wait,
+                    ))
+                })
+                .await?;
+            if history_verified && let Some(indexer) = indexer {
+                indexer.block_verified();
             }
-            Ok((
-                result.map_err(|e| phase(e, "snapshot.stage"))?,
-                started.elapsed(),
-                wait,
-            ))
-        });
+            Ok::<_, Status>((timings, elapsed, wait))
+        };
         let ((timings, elapsed, wait), fetched) = intake
             .healthy(async { tokio::try_join!(stage, async { Ok(pages.next_batch().await) }) })
             .await?;

@@ -1,5 +1,6 @@
 //! Session-independent transfer data. A Watch journal belongs to one snapshot baseline.
 use super::*;
+use crate::storage::{InitialIndexBatch, InitialIndexCursor, InitialIndexWork, WriteTimings};
 use market_hub_protocol::sync_blocks::{self, BlockDigest, BlockId, DayCacheRow, day_cache_row};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,6 +10,8 @@ pub(crate) struct SyncDownload {
     expected: BTreeMap<BlockId, w::SnapshotBlock>,
     complete: BTreeSet<BlockId>,
     partial: BTreeMap<BlockId, Prefix>,
+    pending_indexes: BTreeSet<i64>,
+    indexed: BTreeMap<i64, InitialIndexCursor>,
     timings: BuildTimings,
 }
 
@@ -19,6 +22,11 @@ struct Prefix {
 }
 
 impl SyncDownload {
+    #[cfg(test)]
+    pub(crate) fn indexed_rows(&self, day: i64) -> u64 {
+        self.indexed.get(&day).map_or(0, |cursor| cursor.rows)
+    }
+
     pub(crate) fn open(target: &Path, source: &str) -> Result<Self, Status> {
         let file = Arc::new(StagingFile::new(target, "stage"));
         let store = Store::open(&file.0, source)?;
@@ -28,6 +36,8 @@ impl SyncDownload {
             expected: BTreeMap::new(),
             complete: BTreeSet::new(),
             partial: BTreeMap::new(),
+            pending_indexes: BTreeSet::new(),
+            indexed: BTreeMap::new(),
             timings: BuildTimings::default(),
         })
     }
@@ -44,9 +54,14 @@ impl SyncDownload {
             .filter(|id| expected.get(*id) != self.expected.get(*id))
             .cloned()
             .collect();
-        self.store.discard_sync_blocks(&discard, check)?;
+        self.store
+            .discard_sync_blocks(&discard, &self.indexed, check)?;
         self.complete.retain(|id| !discard.contains(id));
         self.partial.retain(|id, _| !discard.contains(id));
+        self.pending_indexes
+            .retain(|day| !discard.contains(&BlockId::Executions(*day)));
+        self.indexed
+            .retain(|day, _| !discard.contains(&BlockId::Executions(*day)));
         self.expected = expected;
         self.timings = BuildTimings::default();
         let rows = self
@@ -77,7 +92,11 @@ impl SyncDownload {
         (missing, resume)
     }
 
-    pub(crate) fn append(&mut self, pages: &[w::SnapshotRows]) -> Result<BuildTimings, Status> {
+    pub(crate) fn append(
+        &mut self,
+        pages: &[w::SnapshotRows],
+    ) -> Result<(BuildTimings, bool), Status> {
+        let mut history_verified = false;
         let timing = self.store.write_sync_rows(|tables| {
             for page in pages {
                 let id = page
@@ -115,6 +134,10 @@ impl SyncDownload {
                             "downloaded rows differ from snapshot manifest",
                         ));
                     }
+                    if let BlockId::Executions(day) = id {
+                        self.pending_indexes.insert(day);
+                        history_verified = true;
+                    }
                     self.complete.insert(id);
                 } else if let Some(last) = page.entities.last() {
                     prefix.position =
@@ -134,7 +157,43 @@ impl SyncDownload {
         }) {
             self.timings.history_payload += timing.write;
         }
-        Ok(self.timings)
+        Ok((self.timings, history_verified))
+    }
+
+    pub(crate) fn index_work(&self, lane: i64, lanes: i64) -> Option<(Store, InitialIndexWork)> {
+        let &day = self
+            .pending_indexes
+            .iter()
+            .find(|day| day.rem_euclid(lanes) == lane)?;
+        Some((
+            self.store.clone(),
+            InitialIndexWork {
+                day,
+                total: self.expected[&BlockId::Executions(day)].rows,
+                previous: self.indexed.get(&day).cloned(),
+            },
+        ))
+    }
+
+    pub(crate) fn write_indexes(
+        &mut self,
+        work: InitialIndexWork,
+        batch: InitialIndexBatch,
+    ) -> Result<WriteTimings, Status> {
+        if !self.pending_indexes.contains(&work.day)
+            || self.indexed.get(&work.day) != work.previous.as_ref()
+        {
+            return Err(Status::data_loss(
+                "execution index work no longer matches staging",
+            ));
+        }
+        let cursor = batch.next.clone();
+        let timing = self.store.write_initial_indexes(batch)?;
+        if cursor.rows == work.total {
+            self.pending_indexes.remove(&work.day);
+        }
+        self.indexed.insert(work.day, cursor);
+        Ok(timing)
     }
 
     pub(crate) fn verify(&self, ids: impl Iterator<Item = BlockId>) -> Result<(), Status> {
@@ -146,6 +205,21 @@ impl SyncDownload {
 
     pub(crate) fn staged(&self) -> Result<storage::Snapshot, Status> {
         self.store.snapshot()
+    }
+
+    pub(crate) fn indexed_history(&self) -> Result<Option<storage::Snapshot>, Status> {
+        // A retry can retain a prefix in an older group. Never open a public
+        // read transaction containing those still-unverified executions.
+        if self.indexed.is_empty()
+            || !self.pending_indexes.is_empty()
+            || self
+                .partial
+                .keys()
+                .any(|id| matches!(id, BlockId::Executions(_)))
+        {
+            return Ok(None);
+        }
+        self.staged().map(Some)
     }
 
     pub(crate) fn prepare(
@@ -169,6 +243,7 @@ impl SyncDownload {
             #[cfg(test)]
             timings: self.timings,
             verified_days,
+            initial_indexed: self.pending_indexes.is_empty(),
             lease: Some(lease),
         })
     }
@@ -211,6 +286,57 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn rebase_discards_only_indexes_for_changed_days_including_partial_index_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = SyncDownload::open(&dir.path().join("replica.redb"), "retry").unwrap();
+        let rows: Vec<_> = (0..=crate::limits::MAX_SNAPSHOT_ROWS)
+            .map(|n| sale(&format!("sale-{n:05}"), "1", 1))
+            .collect();
+        let kept = sale("kept", "2", 2);
+        let day_one = BlockId::Executions(1);
+        let day_two = BlockId::Executions(2);
+        let mut expected = descriptors(&rows);
+        expected.extend(descriptors(std::slice::from_ref(&kept)));
+        staged.rebase(expected, &|| Ok(())).unwrap();
+        let (prefix, tail) = rows.split_at(crate::limits::MAX_SNAPSHOT_ROWS);
+        staged
+            .append(&[page(day_one.clone(), prefix.to_vec(), false)])
+            .unwrap();
+        assert!(staged.index_work(1, 2).is_none());
+        staged
+            .append(&[
+                page(day_one.clone(), tail.to_vec(), true),
+                page(day_two, vec![kept.clone()], true),
+            ])
+            .unwrap();
+        for lane in [0, 1] {
+            let (store, work) = staged.index_work(lane, 2).unwrap();
+            let batch = store.prepare_initial_indexes(&work, &|| Ok(())).unwrap();
+            staged.write_indexes(work, batch).unwrap();
+        }
+        assert!(
+            staged.index_work(1, 2).is_some(),
+            "day one still has an unindexed suffix"
+        );
+        let changed = sale("sale-00000", "3", 1);
+        staged
+            .rebase(descriptors(&[changed.clone(), kept]), &|| Ok(()))
+            .unwrap();
+        assert_eq!(staged.staged().unwrap().history_index_counts(), (3, 2));
+        assert_eq!(staged.indexed_rows(1), 0);
+        assert_eq!(staged.indexed_rows(2), 1);
+        assert!(staged.index_work(0, 2).is_none());
+
+        staged
+            .append(&[page(day_one, vec![changed], true)])
+            .unwrap();
+        let (store, work) = staged.index_work(1, 2).unwrap();
+        let batch = store.prepare_initial_indexes(&work, &|| Ok(())).unwrap();
+        staged.write_indexes(work, batch).unwrap();
+        assert_eq!(staged.staged().unwrap().history_index_counts(), (6, 4));
     }
 
     #[test]

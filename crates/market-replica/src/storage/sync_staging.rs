@@ -1,6 +1,7 @@
 //! Raw payloads for a transfer in progress. The canonical replica owns indexes and its cursor.
 use super::*;
-use market_hub_protocol::sync_blocks::{BlockId, DAY_MS};
+use market_hub_protocol::sync_blocks::BlockId;
+use std::collections::BTreeMap;
 
 impl Store {
     pub(crate) fn write_sync_rows(
@@ -13,6 +14,7 @@ impl Store {
         tx.set_durability(Durability::None).map_err(failure)?;
         let started = Instant::now();
         write(&mut SyncRows {
+            tx: &tx,
             current: tx.open_table(CURRENT).map_err(failure)?,
             executions: tx.open_table(EXECUTIONS).map_err(failure)?,
             identities: tx.open_table(IDENTITIES).map_err(failure)?,
@@ -32,6 +34,7 @@ impl Store {
     pub(crate) fn discard_sync_blocks(
         &self,
         blocks: &BTreeSet<BlockId>,
+        indexed: &BTreeMap<i64, InitialIndexCursor>,
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<(), Status> {
         if blocks.is_empty() {
@@ -57,16 +60,23 @@ impl Store {
                     }
                 }
             }
+            let mut indexes = if blocks.iter().any(|id| match id {
+                BlockId::Executions(day) => indexed.contains_key(day),
+                _ => false,
+            }) {
+                Some((
+                    tables.tx.open_table(SORTED).map_err(failure)?,
+                    tables.tx.open_table(INDEX).map_err(failure)?,
+                ))
+            } else {
+                None
+            };
             for id in blocks {
                 let BlockId::Executions(day) = id else {
                     continue;
                 };
-                let from = day
-                    .checked_mul(DAY_MS)
-                    .ok_or_else(|| Status::data_loss("invalid execution day"))?;
-                let until = from
-                    .checked_add(DAY_MS)
-                    .ok_or_else(|| Status::data_loss("invalid execution day"))?;
+                let (from, until) = initial::execution_day_bounds(*day)?;
+                let prefix = indexed.get(day);
                 let rows = tables
                     .executions
                     .extract_from_if((from, "", "")..(until, "", ""), |_, _| true)
@@ -75,8 +85,15 @@ impl Store {
                     if index.is_multiple_of(512) {
                         check()?;
                     }
-                    let (key, _) = row.map_err(failure)?;
-                    let (_, venue, order) = key.value();
+                    let (key, payload) = row.map_err(failure)?;
+                    let position = key.value();
+                    if let Some((ranked, index)) = &mut indexes
+                        && prefix.is_some_and(|cursor| position <= cursor.after.stored())
+                    {
+                        let order = w::Order::decode(payload.value()).map_err(failure)?;
+                        repair::remove_execution_indexes(&order, position, ranked, index)?;
+                    }
+                    let (_, venue, order) = position;
                     tables.identities.remove((venue, order)).map_err(failure)?;
                 }
             }
@@ -87,6 +104,7 @@ impl Store {
 }
 
 pub(crate) struct SyncRows<'tx> {
+    tx: &'tx WriteTransaction,
     current: redb::Table<'tx, Identity<'static>, &'static [u8]>,
     executions: redb::Table<'tx, TimeKey<'static>, &'static [u8]>,
     identities: redb::Table<'tx, (&'static str, &'static str), i64>,
