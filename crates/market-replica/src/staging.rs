@@ -15,9 +15,11 @@ use std::{
 use tonic::Status;
 
 mod journal;
+mod sync;
+pub(crate) use sync::SyncDownload;
 pub struct SnapshotBuilder {
     store: Store,
-    file: StagingFile,
+    file: Arc<StagingFile>,
     state: Option<State>,
     timings: BuildTimings,
     lease: SnapshotLease,
@@ -42,7 +44,7 @@ pub(crate) struct Replayed {
 /// An opaque, finalized snapshot that only `ReplicaWriter` can publish.
 pub struct PreparedSnapshot {
     pub(crate) store: Store,
-    _file: StagingFile,
+    _file: Arc<StagingFile>,
     #[cfg(test)]
     pub(crate) timings: BuildTimings,
     pub(crate) owner: Arc<()>,
@@ -92,7 +94,7 @@ pub(crate) fn discard_interrupted(
                     .and_then(|suffix| suffix.strip_suffix(".redb"))
                     .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             });
-        if temporary || name == "building.redb" {
+        if temporary {
             std::fs::remove_file(entry.path()).map_err(storage::failure)?;
             tracing::info!(file = %name, "discarded interrupted replica staging file");
         }
@@ -147,7 +149,7 @@ impl SnapshotBuilder {
         owner: Arc<()>,
         lease: SnapshotLease,
     ) -> Result<Self, Status> {
-        let file = StagingFile::new(target, "stage");
+        let file = Arc::new(StagingFile::new(target, "stage"));
         let store = Store::open(&file.0, source)?;
         Ok(Self {
             lease,
@@ -168,20 +170,27 @@ impl SnapshotBuilder {
     pub fn append(&mut self, changes: &[w::Change]) -> Result<(), Status> {
         self.append_changes(changes)
     }
+    #[cfg(test)]
     pub(crate) fn append_for_sync(&mut self, changes: &[w::Change]) -> Result<(), Status> {
-        let result = self.store.stage_sync_rows(changes);
+        let result = self.store.write_sync_rows(|tables| {
+            for change in changes {
+                let Some(w::change::Change::Upsert(row)) = &change.change else {
+                    return Err(Status::data_loss("invalid snapshot change"));
+                };
+                tables.insert(row)?;
+            }
+            Ok(())
+        });
         if result.is_err() {
             self.state = None;
         }
-        self.record_apply(result?);
+        self.record_write(result?);
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn timings(&self) -> BuildTimings {
         self.timings
-    }
-    pub(crate) fn staged(&self) -> Result<storage::Snapshot, Status> {
-        self.store.snapshot()
     }
     fn append_changes<'a>(
         &mut self,
@@ -201,12 +210,15 @@ impl SnapshotBuilder {
         Ok(())
     }
     fn record_apply(&mut self, applied: storage::Applied) {
+        self.record_write(applied.timings);
+    }
+    fn record_write(&mut self, timings: storage::WriteTimings) {
         self.timings.transactions += 1;
-        self.timings.db_wait += applied.timings.wait;
-        self.timings.db_write += applied.timings.write;
-        self.timings.db_commit += applied.timings.commit;
-        self.timings.history_payload += applied.timings.history_payload;
-        self.timings.history_indexes += applied.timings.history_indexes;
+        self.timings.db_wait += timings.wait;
+        self.timings.db_write += timings.write;
+        self.timings.db_commit += timings.commit;
+        self.timings.history_payload += timings.history_payload;
+        self.timings.history_indexes += timings.history_indexes;
     }
     #[cfg(test)]
     pub fn replay(&mut self, position: u64) -> Result<Option<String>, Status> {
@@ -298,6 +310,10 @@ fn failed_builder() -> Status {
     Status::failed_precondition("snapshot builder must be discarded after a failed batch")
 }
 impl PreparedSnapshot {
+    pub(crate) fn file_path(&self) -> &Path {
+        &self._file.0
+    }
+
     pub(crate) fn take_journal_lease(&mut self) -> SnapshotLease {
         self.lease.take().expect("snapshot journal lease")
     }

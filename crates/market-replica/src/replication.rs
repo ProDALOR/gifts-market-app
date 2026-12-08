@@ -6,7 +6,7 @@ use market_hub_protocol::wire as w;
 use prost::Message;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tonic::Status;
 mod bootstrap_watch;
 mod repair;
@@ -17,7 +17,7 @@ use bootstrap_watch::{
 };
 pub(crate) mod storage_jobs;
 use repair::RepairPlan;
-use snapshot::{SnapshotPages, SnapshotStats};
+use snapshot::{SnapshotBatch, SnapshotPages, SnapshotStats};
 use storage_jobs::{StorageJobs, StorageValue};
 
 /// The single upstream worker with permission to submit replica mutations.
@@ -202,6 +202,12 @@ async fn bootstrap(
     }
     result
 }
+
+enum ProjectedBooks {
+    Initial(crate::state::State),
+    Repair(crate::storage::SnapshotRepair),
+}
+
 async fn bootstrap_inner(
     replication: &ReplicationWorker,
     hub: &HubClient,
@@ -255,7 +261,9 @@ async fn bootstrap_inner(
         intake
             .healthy(replication.mutate(jobs, move |writer| {
                 writer.begin_watch_catch_up();
-                writer.advance_sync_checkpoint(&baseline, &|| sync_running(&cancelled))
+                writer.advance_sync_checkpoint(&baseline, &|| sync_running(&cancelled))?;
+                writer.sync_download = None;
+                Ok(())
             }))
             .await?;
         tracing::info!(
@@ -264,71 +272,131 @@ async fn bootstrap_inner(
         );
         return Ok(follow_journal(journal, 0, jobs, intake, lease));
     }
-    let cleanup = jobs.clone();
-    let mut builder = intake
-        .healthy(replication.mutate(jobs, move |writer| {
-            writer
-                .stage_snapshot(lease.take())
-                .map(|builder| StorageValue::new(builder, &cleanup))
-        }))
-        .await?;
-    let history = plan.split_history();
-    let reused = plan.reused;
-    progress.phase = "snapshot.active.download";
-    builder = download_blocks(
-        builder,
-        &plan,
-        &session,
-        jobs,
-        &mut intake,
-        journal.get(),
-        progress,
-    )
-    .await?;
-
-    // Private CURRENT rows remain covered by the same savepoint as archive repair.
-    // Use their verified RAM root as the base for the journal's live projection.
     let cancelled = CancellationToken::new();
     let _guard = cancelled.clone().drop_guard();
-    let (repair, final_plan) = if history.checkpoint_only() {
-        (None, plan)
-    } else {
-        progress.phase = "snapshot.active.verify";
-        let checking = cancelled.clone();
-        let active_cursor = baseline.clone();
-        let cleanup = jobs.clone();
-        let (staged, repair, active) = intake
-            .healthy(replication.mutate(jobs, move |writer| {
-                let staged = builder.get().staged()?;
-                let check = || sync_running(&checking);
-                plan.verify(&staged, check)?;
-                let (repair, active) =
-                    writer.begin_active_repair(&staged, &plan.replace, active_cursor, &check)?;
-                Ok((
-                    builder,
-                    StorageValue::new(repair, &cleanup),
-                    StorageValue::new(active, &cleanup),
-                ))
-            }))
+    let checking = cancelled.clone();
+    let expected = plan.incoming.clone();
+    let (retry, initial) = intake
+        .healthy(replication.mutate(jobs, move |writer| {
+            let retry = writer.sync_download.is_some();
+            if !retry {
+                writer.sync_download = Some(crate::staging::SyncDownload::open(
+                    &writer.path,
+                    &writer.source,
+                )?);
+            }
+            let staged = writer.sync_download.as_mut().expect("sync download");
+            let (blocks, rows) = staged.rebase(expected, &|| sync_running(&checking))?;
+            if retry {
+                tracing::info!(
+                    retained_blocks = blocks,
+                    retained_rows = rows,
+                    "replica refreshed staged snapshot"
+                );
+            }
+            Ok((retry, writer.can_install_initial()?))
+        }))
+        .await?;
+    let reused = plan.reused;
+    let repair = if retry {
+        // Request both lanes while staging on disk. Leave canonical writes until
+        // all blocks match this session, so they cannot consume its read lease.
+        progress.phase = "snapshot.retry.download";
+        let pages = intake
+            .healthy(snapshot_pages(replication, jobs, &plan, &session))
             .await?;
-        builder = staged;
-        intake.project(active).await?;
-        tracing::info!(
-            elapsed_ms = progress.started.elapsed().as_millis(),
-            "replica active books caught up; repairing execution archive"
-        );
-        progress.phase = "snapshot.history.download";
-        builder = download_blocks(
-            builder,
-            &history,
-            &session,
+        download_blocks(
+            replication,
+            pages,
+            None,
             jobs,
             &mut intake,
             journal.get(),
             progress,
         )
         .await?;
-        (Some(repair), history)
+        None
+    } else {
+        let history = plan.split_history();
+        progress.phase = "snapshot.active.download";
+        let pages = intake
+            .healthy(snapshot_pages(replication, jobs, &plan, &session))
+            .await?;
+        download_blocks(
+            replication,
+            pages,
+            None,
+            jobs,
+            &mut intake,
+            journal.get(),
+            progress,
+        )
+        .await?;
+
+        if history.checkpoint_only() {
+            None
+        } else {
+            let mut pages = intake
+                .healthy(snapshot_pages(replication, jobs, &history, &session))
+                .await?;
+            // Prefetch one bounded batch during the active install. The Watch
+            // journal remains on its own worker throughout.
+            let prefetched = AbortOnDropHandle::new(jobs.spawn(async move {
+                let first = pages.next_batch().await?;
+                Ok::<_, Status>((pages, first))
+            }));
+            progress.phase = "snapshot.active.verify";
+            let checking = cancelled.clone();
+            let active_cursor = baseline.clone();
+            let blocks: Vec<_> = plan.incoming.keys().cloned().collect();
+            let replace = std::mem::replace(&mut plan.replace, history.replace);
+            let cleanup = jobs.clone();
+            let (repair, active) = intake
+                .healthy(replication.mutate(jobs, move |writer| {
+                    let staged = writer.sync_download.as_ref().expect("sync download");
+                    staged.verify(blocks.into_iter())?;
+                    let staged = staged.staged()?;
+                    let check = || sync_running(&checking);
+                    let (repair, active) = if initial {
+                        let (state, active) =
+                            writer.project_initial_books(&staged, active_cursor, &check)?;
+                        (ProjectedBooks::Initial(state), active)
+                    } else {
+                        let (repair, active) =
+                            writer.begin_active_repair(&staged, &replace, active_cursor, &check)?;
+                        (ProjectedBooks::Repair(repair), active)
+                    };
+                    Ok((
+                        StorageValue::new(repair, &cleanup),
+                        StorageValue::new(active, &cleanup),
+                    ))
+                }))
+                .await?;
+            intake.project(active).await?;
+            tracing::info!(
+                elapsed_ms = progress.started.elapsed().as_millis(),
+                "replica active books caught up; repairing execution archive"
+            );
+            progress.phase = "snapshot.history.download";
+            let (pages, first) = intake
+                .healthy(async {
+                    prefetched
+                        .await
+                        .map_err(|_| Status::unavailable("replica archive prefetch stopped"))?
+                })
+                .await?;
+            download_blocks(
+                replication,
+                pages,
+                first,
+                jobs,
+                &mut intake,
+                journal.get(),
+                progress,
+            )
+            .await?;
+            Some(repair)
+        }
     };
     drop(session);
     tracing::info!(
@@ -341,44 +409,40 @@ async fn bootstrap_inner(
         "replica block download completed"
     );
 
-    progress.phase = "snapshot.verify";
-    let verifying = cancelled.clone();
-    let cleanup = jobs.clone();
-    let history_only = repair.is_some();
-    let (mut snapshot, final_plan) = intake
-        .healthy(jobs.run(move || {
-            let mut staged = builder.take().prepare()?;
-            let snapshot = staged.store.snapshot()?;
-            let check = || sync_running(&verifying);
-            staged.verified_days = if history_only {
-                final_plan.verify_blocks(snapshot.execution_blocks(false, check)?)?
-            } else {
-                final_plan.verify(&snapshot, check)?
-            };
-            Ok((StorageValue::new(staged, &cleanup), final_plan))
-        }))
-        .await?;
-
-    progress.phase = "snapshot.publish";
+    progress.phase = if initial {
+        "snapshot.index"
+    } else {
+        "snapshot.publish"
+    };
     let installing = Instant::now();
     let cleanup = jobs.clone();
+    let replace = plan.replace;
     *recovery = Recovery::Resume;
     let lease = intake
         .healthy(replication.mutate(jobs, move |writer| {
             let check = || sync_running(&cancelled);
-            let snapshot = snapshot.get();
+            check()?;
+            let mut snapshot = writer
+                .sync_download
+                .as_ref()
+                .expect("sync download")
+                .prepare(writer.owner.clone(), lease.take())?;
             writer.begin_watch_catch_up();
-            if let Some(repair) = repair {
-                writer.finish_active_repair(
-                    repair.take(),
-                    snapshot,
-                    &final_plan.replace,
-                    &baseline,
-                    &check,
-                )?;
-            } else {
-                writer.repair_snapshot(snapshot, &final_plan.replace, &baseline, &check)?;
+            match repair.map(StorageValue::take) {
+                Some(ProjectedBooks::Repair(repair)) => {
+                    writer.finish_active_repair(repair, &snapshot, &replace, &baseline, &check)?;
+                }
+                Some(ProjectedBooks::Initial(state)) => {
+                    writer.install_initial_snapshot(&snapshot, &baseline, Some(state), &check)?;
+                }
+                None if initial => {
+                    writer.install_initial_snapshot(&snapshot, &baseline, None, &check)?;
+                }
+                None => {
+                    writer.repair_snapshot(&mut snapshot, &replace, &baseline, &check)?;
+                }
             }
+            writer.sync_download = None;
             Ok(StorageValue::new(snapshot.take_journal_lease(), &cleanup))
         }))
         .await?;
@@ -394,60 +458,66 @@ async fn bootstrap_inner(
     Ok(follow_journal(journal, 0, jobs, intake, lease))
 }
 
-async fn download_blocks(
-    mut builder: StorageValue<crate::SnapshotBuilder>,
+async fn snapshot_pages(
+    replication: &ReplicationWorker,
+    jobs: &StorageJobs,
     plan: &RepairPlan,
     session: &market_hub_client::SnapshotSession,
+) -> Result<SnapshotPages, Status> {
+    let ids: Vec<_> = plan.incoming.keys().cloned().collect();
+    let (ids, resume) = replication
+        .mutate(jobs, move |writer| {
+            Ok(writer
+                .sync_download
+                .as_ref()
+                .expect("sync download")
+                .request(ids.into_iter()))
+        })
+        .await?;
+    Ok(SnapshotPages::new(
+        session.clone().read_resuming(ids, resume),
+    ))
+}
+
+async fn download_blocks(
+    replication: &ReplicationWorker,
+    mut pages: SnapshotPages,
+    first: Option<SnapshotBatch>,
     jobs: &StorageJobs,
     intake: &mut JournalWatch,
     journal: &crate::SnapshotJournal,
     progress: &mut BootstrapProgress,
-) -> Result<StorageValue<crate::SnapshotBuilder>, Status> {
-    let history_only = matches!(
-        plan.incoming.keys().next(),
-        Some(market_hub_protocol::sync_blocks::BlockId::Executions(_))
-    );
-    let mut pages = SnapshotPages::new(
-        session
-            .clone()
-            .read(plan.incoming.keys().cloned().collect()),
-    );
-    let mut next = intake.healthy(pages.next_batch()).await?;
-    let mut rows = 0;
-    let mut payload_bytes = 0;
+) -> Result<(), Status> {
+    let mut next = match first {
+        Some(batch) => Some(batch),
+        None => intake.healthy(pages.next_batch()).await?,
+    };
     while let Some(batch) = next {
         let row_count = batch.rows as u64;
-        let stats = batch.stats;
-        rows += row_count;
-        payload_bytes += stats.payload_bytes;
-        if rows > plan.read_rows || payload_bytes > plan.read_bytes {
-            return Err(Status::data_loss(
-                "snapshot transfer exceeds declared manifest size",
-            ));
-        }
-        if stats.executions != if history_only { row_count } else { 0 } {
-            return Err(Status::data_loss(
-                "snapshot row is outside its recovery lane",
-            ));
-        }
         let page_count = batch.pages.len() as u64;
+        let stats = batch.stats;
         let queued = Instant::now();
-        let stage = jobs.run(move || {
+        let stage = replication.mutate(jobs, move |writer| {
             let wait = queued.elapsed();
             let started = Instant::now();
-            let rows = batch.into_changes();
-            builder
-                .get()
-                .append_for_sync(&rows)
-                .map_err(|e| phase(e, "snapshot.stage"))?;
-            drop(rows);
-            Ok((builder, started.elapsed(), wait))
+            let result = writer
+                .sync_download
+                .as_mut()
+                .expect("sync download")
+                .append(&batch.pages);
+            if result.is_err() {
+                // A failed transaction may have advanced in-memory digests.
+                writer.sync_download = None;
+            }
+            Ok((
+                result.map_err(|e| phase(e, "snapshot.stage"))?,
+                started.elapsed(),
+                wait,
+            ))
         });
-        let ((staged, elapsed, wait), fetched) = intake
-            .healthy(async { tokio::try_join!(stage, pages.next_batch()) })
+        let ((timings, elapsed, wait), fetched) = intake
+            .healthy(async { tokio::try_join!(stage, async { Ok(pages.next_batch().await) }) })
             .await?;
-        builder = staged;
-        next = fetched;
         progress.rows += row_count;
         progress.pages += page_count;
         progress.snapshot.add(stats);
@@ -455,11 +525,12 @@ async fn download_blocks(
         progress.batches += 1;
         progress.staging += elapsed;
         progress.worker_wait += wait;
-        progress.build = builder.get().timings();
+        progress.build = timings;
         progress.log();
+        next = fetched?;
     }
     progress.download += pages.download;
-    Ok(builder)
+    Ok(())
 }
 
 fn sync_running(cancelled: &CancellationToken) -> Result<(), Status> {
@@ -626,6 +697,7 @@ async fn session(
             .mutate(jobs, move |writer| {
                 if !deliveries.batches.is_empty() {
                     writer.apply_upstream(deliveries.batches)?;
+                    writer.sync_download = None;
                 }
                 if let Some(replayed) = deliveries.caught_up {
                     writer.promote_active_recovery()?;

@@ -80,7 +80,14 @@ pub(crate) struct RestoredState {
 
 impl Snapshot {
     pub fn state(&self) -> Result<State, Status> {
-        self.restore(&|| Ok(()), false, None)
+        self.restore_state(&|| Ok(()))
+    }
+
+    pub(crate) fn restore_state(
+        &self,
+        check: &impl Fn() -> Result<(), Status>,
+    ) -> Result<State, Status> {
+        self.restore(check, false, None)
             .map(|restored| restored.state)
     }
 

@@ -256,7 +256,6 @@ fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
             replace: plan.replace.clone(),
             reused: 0,
             read_rows: 0,
-            read_bytes: 0
         }
         .verify(&staged_view, || Ok(()))
         .is_err()
@@ -366,7 +365,9 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
     type Stream<T> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
     struct Peer {
         rows: Vec<w::Entity>,
-        requested: Arc<Mutex<BTreeSet<BlockId>>>,
+        requested: Arc<Mutex<BTreeMap<String, BTreeSet<BlockId>>>>,
+        expiring_rows: Option<Vec<w::Entity>>,
+        opened: AtomicBool,
         resumed: tokio::sync::Notify,
         interrupt: AtomicBool,
     }
@@ -381,44 +382,62 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
             &self,
             _: Request<w::Empty>,
         ) -> Result<Response<w::SnapshotSession>, Status> {
+            let expiring =
+                self.expiring_rows.is_some() && !self.opened.swap(true, Ordering::Relaxed);
             Ok(Response::new(w::SnapshotSession {
-                token: "session".into(),
-                cursor: "pinned".into(),
+                token: if expiring { "expiring" } else { "session" }.into(),
+                cursor: if expiring { "old-pin" } else { "pinned" }.into(),
             }))
         }
         async fn get_snapshot_manifest(
             &self,
             request: Request<w::SnapshotToken>,
         ) -> Result<Response<Self::GetSnapshotManifestStream>, Status> {
-            assert_eq!(request.into_inner().token, "session");
+            let expiring = request.into_inner().token == "expiring";
             tokio::time::timeout(Duration::from_secs(3), self.resumed.notified())
                 .await
                 .unwrap();
-            Ok(Response::new(Box::pin(tokio_stream::once(Ok(manifest(
-                &self.rows,
-            ))))))
+            let mut result = manifest(if expiring {
+                self.expiring_rows.as_ref().unwrap()
+            } else {
+                &self.rows
+            });
+            if expiring {
+                result.cursor = "old-pin".into();
+            }
+            Ok(Response::new(Box::pin(tokio_stream::once(Ok(result)))))
         }
         async fn read_snapshot_blocks(
             &self,
             request: Request<w::SnapshotBlocksRequest>,
         ) -> Result<Response<Self::ReadSnapshotBlocksStream>, Status> {
             let request = request.into_inner();
-            assert_eq!(request.token, "session");
+            let expiring = request.token == "expiring";
+            let rows = if expiring {
+                self.expiring_rows.as_ref().unwrap()
+            } else {
+                &self.rows
+            };
             let ids: BTreeSet<_> = request
                 .blocks
                 .iter()
                 .map(|id| BlockId::try_from(id).unwrap())
                 .collect();
-            self.requested.lock().unwrap().extend(ids.iter().cloned());
+            self.requested
+                .lock()
+                .unwrap()
+                .entry(request.token)
+                .or_default()
+                .extend(ids.iter().cloned());
             let mut after = request.resume_after;
             let mut frames = Vec::new();
             for id in ids {
-                let mut entities: Vec<_> = self
-                    .rows
+                let mut entities: Vec<_> = rows
                     .iter()
                     .filter(|row| BlockId::of_entity(row).unwrap() == id)
                     .cloned()
                     .collect();
+                entities.sort_by_key(|entity| crate::state::entity_key(entity).unwrap());
                 if let Some(position) = after.take() {
                     assert_eq!(id, BlockId::Executions(2));
                     assert_eq!(
@@ -426,8 +445,8 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
                         sync_blocks::row_position(&entities.remove(0)).unwrap()
                     );
                 }
-                let interrupted =
-                    id == BlockId::Executions(2) && self.interrupt.swap(false, Ordering::Relaxed);
+                let interrupted = id == BlockId::Executions(2)
+                    && (expiring || self.interrupt.swap(false, Ordering::Relaxed));
                 if interrupted {
                     entities.truncate(1);
                 }
@@ -437,9 +456,11 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
                     block: Some(id.into()),
                 }));
                 if interrupted {
-                    frames.push(Err(Status::unavailable(
-                        "download interrupted after first row",
-                    )));
+                    frames.push(Err(if expiring {
+                        Status::failed_precondition("snapshot session expired; reopen snapshot")
+                    } else {
+                        Status::unavailable("download interrupted after first row")
+                    }));
                     break;
                 }
             }
@@ -469,6 +490,16 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         ) -> Result<Response<Self::WatchStream>, Status> {
             match request.into_inner().after_cursor.as_str() {
                 "expired" => Err(Status::failed_precondition("cursor expired")),
+                "old-pin" => {
+                    self.resumed.notify_one();
+                    Ok(Response::new(Box::pin(
+                        tokio_stream::once(Ok(w::Batch {
+                            cursor: "abandoned".into(),
+                            changes: vec![upsert(execution("old-watch-sale", 6))],
+                        }))
+                        .chain(tokio_stream::pending()),
+                    )))
+                }
                 "pinned" => Ok(Response::new(Box::pin(tokio_stream::iter([
                     Ok(w::Batch {
                         cursor: "seen".into(),
@@ -498,12 +529,25 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         Empty,
         Partial,
         Matching,
+        Expiring,
     }
-    for initial in [Initial::Empty, Initial::Partial, Initial::Matching] {
+    for initial in [
+        Initial::Empty,
+        Initial::Partial,
+        Initial::Matching,
+        Initial::Expiring,
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let market = crate::ReplicaRuntime::open(directory.path(), "test")
             .await
             .unwrap();
+        #[cfg(unix)]
+        let original_inode = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(directory.path().join("replica.redb"))
+                .unwrap()
+                .ino()
+        };
         let rows = [
             catalog_rows(),
             vec![
@@ -522,7 +566,7 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
             ]
             .concat(),
             Initial::Matching => rows.clone(),
-            Initial::Empty => Vec::new(),
+            Initial::Empty | Initial::Expiring => Vec::new(),
         };
         if !local.is_empty() {
             seed(
@@ -536,7 +580,7 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
             .map(|row| BlockId::of_entity(row).unwrap())
             .filter(|id| match initial {
                 Initial::Empty => true,
-                Initial::Partial => matches!(
+                Initial::Partial | Initial::Expiring => matches!(
                     id,
                     BlockId::Book {
                         side: w::OrderMode::Ask,
@@ -546,9 +590,22 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
                 Initial::Matching => false,
             })
             .collect();
-        let requested = Arc::new(Mutex::new(BTreeSet::new()));
+        let expiring_rows = matches!(initial, Initial::Expiring).then(|| {
+            let mut expiring_rows = rows.clone();
+            expiring_rows.retain(|row| order_entity(row).is_none_or(|order| order.id != "listing"));
+            expiring_rows.extend([ask("listing", "4"), execution("absent-in-new-manifest", 0)]);
+            expiring_rows
+        });
+        let expiring_blocks = expiring_rows.as_ref().map(|rows| {
+            rows.iter()
+                .map(|row| BlockId::of_entity(row).unwrap())
+                .collect()
+        });
+        let requested = Arc::new(Mutex::new(BTreeMap::new()));
         let peer = Peer {
             rows,
+            expiring_rows,
+            opened: AtomicBool::new(false),
             requested: requested.clone(),
             resumed: tokio::sync::Notify::new(),
             interrupt: AtomicBool::new(matches!(initial, Initial::Partial)),
@@ -579,7 +636,22 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         })
         .await
         .unwrap();
-        assert_eq!(*requested.lock().unwrap(), expected);
+        {
+            let requests = requested.lock().unwrap();
+            assert_eq!(
+                requests.get("session").cloned().unwrap_or_default(),
+                expected
+            );
+            assert_eq!(requests.get("expiring"), expiring_blocks.as_ref());
+        }
+        let view = market.reader.view().unwrap();
+        let key = crate::state::entity_key(&ask("listing", "5")).unwrap();
+        assert_eq!(
+            order_entity(view.state.entity(&key).unwrap())
+                .unwrap()
+                .price,
+            "5"
+        );
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), changes.recv())
                 .await
@@ -609,6 +681,26 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         stop.cancel();
         task.await.unwrap().unwrap();
         server.await.unwrap().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(directory.path().join("replica.redb"))
+                .unwrap()
+                .ino();
+            assert_eq!(
+                inode == original_inode,
+                matches!(initial, Initial::Partial | Initial::Matching)
+            );
+        }
+        drop((view, market.reader));
+        let reopened = ReplicaWriter::open(directory.path(), "test").unwrap();
+        assert_eq!(reopened.cursor().unwrap(), "live");
+        let mut query = crate::test_support::read(0, true);
+        query.limit = 10;
+        assert_eq!(
+            crate::test_support::ids(&reopened.reader().read(query).unwrap().page),
+            ids
+        );
     }
 }
 
@@ -825,6 +917,11 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
             &[ask("listing", "1"), execution("old-history", 1)],
             "before",
         );
+        let held = {
+            let mut writer = replica.replication.writer.lock().unwrap();
+            writer.local_sync_manifest(|| Ok(())).unwrap();
+            writer.store.hold_write_for_test()
+        };
         let reader = replica.reader;
         let original = reader.view().unwrap();
         let mut events = reader.entity_changes();
@@ -872,7 +969,15 @@ async fn books_and_watch_updates_are_visible_while_archive_transfer_is_blocked()
         tokio::time::timeout(wait, archive_started.notified())
             .await
             .unwrap();
-        assert!(status.borrow().active_live);
+        assert!(
+            !status.borrow().active_live,
+            "archive opens while active writes are blocked"
+        );
+        drop(held);
+        tokio::time::timeout(wait, status.wait_for(|status| status.active_live))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(status.borrow().state, SyncState::Syncing);
         let repaired = reader.view().unwrap();
         assert_eq!(repaired.cursor, "pinned");

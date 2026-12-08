@@ -9,7 +9,6 @@ use tonic::Status;
 #[derive(Clone, Copy, Default)]
 pub(super) struct SnapshotStats {
     pub bytes: u64,
-    pub payload_bytes: u64,
     pub catalog: u64,
     pub feeds: u64,
     pub asks: u64,
@@ -19,7 +18,6 @@ pub(super) struct SnapshotStats {
 impl SnapshotStats {
     pub fn add(&mut self, other: Self) {
         self.bytes += other.bytes;
-        self.payload_bytes += other.payload_bytes;
         self.catalog += other.catalog;
         self.feeds += other.feeds;
         self.asks += other.asks;
@@ -63,14 +61,6 @@ impl SnapshotBatch {
         self.bytes += page.bytes;
         self.stats.bytes += page.bytes as u64;
         for entity in &page.page.entities {
-            self.stats.payload_bytes += match entity.entity.as_ref() {
-                Some(w::entity::Entity::Order(order))
-                    if order.mode == w::OrderMode::Executed as i32 =>
-                {
-                    order.encoded_len()
-                }
-                _ => entity.encoded_len(),
-            } as u64;
             match entity.entity.as_ref() {
                 Some(w::entity::Entity::Order(order)) => match w::OrderMode::try_from(order.mode) {
                     Ok(w::OrderMode::Ask) => self.stats.asks += 1,
@@ -88,6 +78,7 @@ impl SnapshotBatch {
     fn full(&self) -> bool {
         self.rows == MAX_SNAPSHOT_ROWS || self.bytes == MAX_SNAPSHOT_BYTES
     }
+    #[cfg(test)]
     pub fn into_changes(self) -> Vec<w::Change> {
         let mut changes = Vec::with_capacity(self.rows);
         changes.extend(
@@ -137,8 +128,15 @@ impl SnapshotPages {
                 page
             } else {
                 let started = std::time::Instant::now();
-                let page = self.source.next().await?;
+                let page = self.source.next().await;
                 self.download += started.elapsed();
+                let page = match page {
+                    Err(error) if !self.batch.pages.is_empty() => {
+                        self.failed = Some(error);
+                        break;
+                    }
+                    result => result?,
+                };
                 let Some(page) = page else { break };
                 BufferedPage::new(page)?
             };

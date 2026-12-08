@@ -11,6 +11,7 @@ use std::{
 };
 
 impl Snapshot {
+    #[cfg(test)]
     pub(crate) fn blocks(
         &self,
         check: impl Fn() -> Result<(), Status>,
@@ -189,7 +190,14 @@ pub(crate) struct SnapshotRepair {
 
 impl Store {
     pub(crate) fn recover_repair(&self) -> Result<(), Status> {
-        rollback_repair(&self.0, self.1).map(|_| ())
+        let pending = {
+            let read = self.0.begin_read().map_err(failure)?;
+            pending_savepoint(&read.open_table(META).map_err(failure)?)?
+        };
+        if let Some(id) = pending {
+            restore_savepoint(&self.0, self.1, id)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn repair_snapshot(
@@ -257,7 +265,7 @@ impl Store {
         if result.is_err() {
             // A failed final commit may already have taken effect. The marker
             // atomically records whether an incomplete repair needs rollback.
-            rollback_repair(&self.0, self.1)?;
+            self.recover_repair()?;
         }
         result
     }
@@ -448,19 +456,32 @@ impl Store {
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         let mut written = 0;
-        let mut last_log = Instant::now();
+        let started = Instant::now();
+        let mut last_log = started;
+        let mut write_time = Duration::ZERO;
+        let mut commit_time = Duration::ZERO;
         let mut commit = |batch: &mut Vec<T>| -> Result<(), Status> {
             if batch.is_empty() {
                 return Ok(());
             }
             check()?;
             let len = batch.len();
+            let writing = Instant::now();
             let tx = self.begin_write()?;
             apply(&tx, batch.drain(..))?;
+            write_time += writing.elapsed();
+            let committing = Instant::now();
             tx.commit().map_err(failure)?;
+            commit_time += committing.elapsed();
             written += len;
             if last_log.elapsed() >= Duration::from_secs(5) {
-                tracing::info!(stage, rows = written, "replica repair storage progress");
+                tracing::info!(
+                    stage,
+                    rows = written,
+                    write_ms = write_time.as_millis(),
+                    commit_ms = commit_time.as_millis(),
+                    "replica repair storage progress"
+                );
                 last_log = Instant::now();
             }
             Ok(())
@@ -478,7 +499,18 @@ impl Store {
             batch.push(row);
             bytes += weight;
         }
-        commit(&mut batch)
+        commit(&mut batch)?;
+        if written != 0 {
+            tracing::info!(
+                stage,
+                rows = written,
+                write_ms = write_time.as_millis(),
+                commit_ms = commit_time.as_millis(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "replica repair storage completed"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -508,14 +540,14 @@ fn differing_executions<'a>(
     })
 }
 
-pub(super) struct ExecutionTables<'tx> {
+struct ExecutionTables<'tx> {
     executions: redb::Table<'tx, TimeKey<'static>, &'static [u8]>,
     identities: redb::Table<'tx, (&'static str, &'static str), i64>,
     index: redb::Table<'tx, IndexKey<'static>, ()>,
     ranked: redb::Table<'tx, RankedExecution<'static>, ()>,
 }
 impl<'tx> ExecutionTables<'tx> {
-    pub(super) fn open(tx: &'tx WriteTransaction) -> Result<Self, Status> {
+    fn open(tx: &'tx WriteTransaction) -> Result<Self, Status> {
         Ok(Self {
             executions: tx.open_table(EXECUTIONS).map_err(failure)?,
             identities: tx.open_table(IDENTITIES).map_err(failure)?,
@@ -523,11 +555,7 @@ impl<'tx> ExecutionTables<'tx> {
             ranked: tx.open_table(SORTED).map_err(failure)?,
         })
     }
-    pub(super) fn contains(&self, order: &w::Order, venue: &str, id: &str) -> Result<bool, Status> {
-        contains_execution(&self.identities, &self.executions, order, venue, id)
-    }
-
-    pub(super) fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
+    fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
         if self
             .identities
             .get((key.1, key.2))
@@ -580,23 +608,27 @@ impl<'tx> ExecutionTables<'tx> {
     }
 }
 
-/// Repair batches commit privately. Restore the old database before startup
-/// exposes a partially repaired file or reads its checkpoint.
-pub(super) fn rollback_repair(database: &Database, commits: CommitMode) -> Result<bool, Status> {
-    let read = database.begin_read().map_err(failure)?;
-    let meta = read.open_table(META).map_err(failure)?;
-    let Some(record) = meta.get(REPAIR_MARKER).map_err(failure)? else {
-        return Ok(false);
-    };
-    let id = u64::from_be_bytes(
-        record
-            .value()
-            .try_into()
-            .map_err(|_| Status::data_loss("invalid history repair marker"))?,
-    );
-    drop(record);
-    drop(meta);
-    drop(read);
+pub(super) fn pending_savepoint(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Option<u64>, Status> {
+    meta.get(REPAIR_MARKER)
+        .map_err(failure)?
+        .map(|record| {
+            record
+                .value()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| Status::data_loss("invalid history repair marker"))
+        })
+        .transpose()
+}
+
+/// Restore privately committed repair batches before exposing the checkpoint.
+pub(super) fn restore_savepoint(
+    database: &Database,
+    commits: CommitMode,
+    id: u64,
+) -> Result<(), Status> {
     let mut tx = commits.begin(database)?;
     let savepoint = tx.get_persistent_savepoint(id).map_err(failure)?;
     tx.restore_savepoint(&savepoint).map_err(failure)?;
@@ -607,7 +639,7 @@ pub(super) fn rollback_repair(database: &Database, commits: CommitMode) -> Resul
     }
     tx.commit().map_err(failure)?;
     tracing::info!("rolled back incomplete replica history repair");
-    Ok(true)
+    Ok(())
 }
 
 fn invalid_day() -> Status {
@@ -689,14 +721,21 @@ mod tests {
         let staging = Store::open(&directory.path().join("staging.redb"), "cached").unwrap();
         let rows: Vec<_> = (0..520)
             .map(|n| {
-                upsert(entity(w::entity::Entity::Order(order(
+                entity(w::entity::Entity::Order(order(
                     &format!("sale-{n:04}"),
                     "1",
                     Some(DAY_MS),
-                ))))
+                )))
             })
             .collect();
-        staging.stage_sync_rows(&rows).unwrap();
+        staging
+            .write_sync_rows(|tables| {
+                for row in &rows {
+                    tables.insert(row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
         let staged = staging.snapshot().unwrap();
         let blocks = staged.blocks(|| Ok(())).unwrap();
         let verified = [(1, day_cache_row(0, &blocks[0]))];
@@ -727,6 +766,30 @@ mod tests {
             "already verified when installing the repair"
         );
         assert_eq!(pinned.checkpoint().unwrap().cursor, "pinned");
+    }
+
+    #[test]
+    fn startup_rejects_an_invalid_repair_marker_without_changing_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica.redb");
+        let store = Store::open(&path, "recovery").unwrap();
+        store.apply(&catalog(), Some("saved")).unwrap();
+        let tx = store.begin_write().unwrap();
+        tx.open_table(META)
+            .unwrap()
+            .insert(REPAIR_MARKER, b"invalid".as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(store);
+
+        let error = Store::open(&path, "recovery").err().unwrap();
+        assert_eq!(error.code(), tonic::Code::DataLoss);
+        assert_eq!(error.message(), "invalid history repair marker");
+        let db = Database::open(&path).unwrap();
+        let read = db.begin_read().unwrap();
+        let meta = read.open_table(META).unwrap();
+        assert_eq!(value(&meta, "cursor").unwrap(), b"saved");
+        assert_eq!(value(&meta, REPAIR_MARKER).unwrap(), b"invalid");
     }
 
     #[test]

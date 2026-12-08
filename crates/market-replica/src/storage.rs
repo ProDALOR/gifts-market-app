@@ -16,11 +16,13 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 use tonic::Status;
 
 mod day_hashes;
+mod initial;
 #[cfg(test)]
 mod recovery_benchmark;
 mod repair;
 mod restore;
 mod schema;
+mod sync_staging;
 pub(crate) use repair::SnapshotRepair;
 #[cfg(test)]
 use restore::{RESTORE_SAMPLE_STRIDE, RestoreTimings};
@@ -118,13 +120,6 @@ fn value(
         .map(|v| v.value().to_vec())
         .unwrap_or_default())
 }
-#[derive(Clone, Copy)]
-enum IndexWrites {
-    Sorted,
-    Incremental,
-    Omit,
-}
-
 impl Store {
     pub fn open(path: &Path, source: &str) -> Result<Self, Status> {
         Self::open_checked(path, source, &|| Ok(()))
@@ -172,14 +167,17 @@ impl Store {
             "replica database opened"
         );
         check()?;
-        let schema = schema::inspect(&database, source)?;
-        let schema = if schema != Schema::Empty && repair::rollback_repair(&database, commits)? {
-            schema::inspect(&database, source)?
-        } else {
-            schema
-        };
-        if schema != Schema::Current {
-            schema::upgrade(&database, source, schema, commits, check)?;
+        match schema::inspect(&database, source)? {
+            Schema::Empty => schema::initialize(&database, source, commits, check)?,
+            Schema::InterruptedRepair(id) => {
+                repair::restore_savepoint(&database, commits, id)?;
+                if schema::inspect(&database, source)? != Schema::Current {
+                    return Err(Status::data_loss(
+                        "replica repair did not restore a complete schema",
+                    ));
+                }
+            }
+            Schema::Current => {}
         }
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
@@ -239,22 +237,6 @@ impl Store {
         cursor: Option<&str>,
         bulk: bool,
     ) -> Result<Applied, ApplyError> {
-        let indexes = if bulk {
-            IndexWrites::Sorted
-        } else {
-            IndexWrites::Incremental
-        };
-        self.apply_indexed(changes, cursor, indexes)
-    }
-    pub(crate) fn stage_sync_rows(&self, changes: &[w::Change]) -> Result<Applied, ApplyError> {
-        self.apply_indexed(changes, None, IndexWrites::Omit)
-    }
-    fn apply_indexed<'a>(
-        &self,
-        changes: impl IntoIterator<Item = &'a w::Change>,
-        cursor: Option<&str>,
-        indexes: IndexWrites,
-    ) -> Result<Applied, ApplyError> {
         let waiting = Instant::now();
         let mut tx = if cursor.is_some() {
             self.begin_write()?
@@ -287,7 +269,7 @@ impl Store {
             let mut index = tx.open_table(INDEX).map_err(failure)?;
             let mut ranked = tx.open_table(SORTED).map_err(failure)?;
             let mut encoded = Vec::new();
-            let mut pending = matches!(indexes, IndexWrites::Sorted).then(HistoryIndexes::default);
+            let mut pending = bulk.then(HistoryIndexes::default);
             for change in changes {
                 match change
                     .change
@@ -333,9 +315,7 @@ impl Store {
                                 .map_err(failure)?;
                             applied.data_changed = true;
                             applied.history_changed = true;
-                            if !matches!(indexes, IndexWrites::Omit) {
-                                changed_days.insert(market_hub_protocol::sync_blocks::day(time));
-                            }
+                            changed_days.insert(market_hub_protocol::sync_blocks::day(time));
                             identities.insert((venue, id), time).map_err(failure)?;
                             applied.timings.history_payload += payload_started.elapsed();
                             let indexes_started = Instant::now();
@@ -344,7 +324,7 @@ impl Store {
                                 if pending.bytes >= crate::limits::MAX_HISTORY_INDEX_BYTES {
                                     pending.flush(&mut ranked, &mut index)?;
                                 }
-                            } else if matches!(indexes, IndexWrites::Incremental) {
+                            } else {
                                 insert_ranks(&mut ranked, order)?;
                                 for IndexTerm { kind, path, value } in execution_indexes(order)? {
                                     index
@@ -1267,9 +1247,7 @@ mod tests {
         assert!(!terms.is_empty());
         println!("2 MiB execution index scalar: {stats:?}");
     }
-    #[test]
-    #[ignore = "manual sorted history indexing benchmark; use --test-threads=1"]
-    fn history_index_batching_benchmark() {
+    fn history_fixture() -> Vec<w::Change> {
         let mut rows = crate::benchmarks::fixture(120_000);
         for (i, row) in rows.iter_mut().enumerate() {
             if let Some(w::change::Change::Upsert(w::Entity {
@@ -1295,6 +1273,13 @@ mod tests {
                 }
             }
         }
+        rows
+    }
+
+    #[test]
+    #[ignore = "manual sorted history indexing benchmark; use --test-threads=1"]
+    fn history_index_batching_benchmark() {
+        let rows = history_fixture();
         let mut expected = None;
         for mode in ["incremental", "sorted_batch"] {
             let mut samples = Vec::new();
@@ -1335,175 +1320,56 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn legacy_database_tuple_keys_remain_readable_and_writable() {
-        let directory = tempfile::tempdir().unwrap();
-        let book = w::BookKey {
-            venue_id: "venue".into(),
-            item_type_id: "gift".into(),
-            currency_id: "GRAM".into(),
-        };
-        let active = w::Order {
-            id: "active".into(),
-            book: Some(book.clone()),
-            mode: 1,
-            price: "1.25".into(),
-            quantity: "1".into(),
-            ..Default::default()
-        };
-        let executed = w::Order {
-            id: "old".into(),
-            mode: 3,
-            executed_at_ms: Some(10),
-            ..active.clone()
-        };
-        // Write the old persisted representation directly, independently of typed key conversion.
-        {
-            let database = Database::create(directory.path().join("replica.redb")).unwrap();
-            let tx = database.begin_write().unwrap();
-            {
-                let mut meta = tx.open_table(META).unwrap();
-                meta.insert("source", b"legacy-source".as_slice()).unwrap();
-                meta.insert("cursor", b"legacy-checkpoint".as_slice())
-                    .unwrap();
-                let mut current = tx.open_table(CURRENT).unwrap();
-                for (kind, id, venue, entity) in [
-                    (
-                        1,
-                        "venue",
-                        "",
-                        w::entity::Entity::Venue(w::Venue {
-                            id: "venue".into(),
-                            name: "Venue".into(),
-                        }),
-                    ),
-                    (
-                        2,
-                        "GRAM",
-                        "",
-                        w::entity::Entity::Currency(w::Currency {
-                            id: "GRAM".into(),
-                            name: "Gram".into(),
-                            decimals: 9,
-                        }),
-                    ),
-                    (
-                        3,
-                        "gift",
-                        "",
-                        w::entity::Entity::ItemType(w::ItemType {
-                            id: "gift".into(),
-                            name: "Gift".into(),
-                            quantity_step: "1".into(),
-                            ..Default::default()
-                        }),
-                    ),
-                    (
-                        7,
-                        "active",
-                        "venue",
-                        w::entity::Entity::Order(active.clone()),
-                    ),
-                ] {
-                    current
-                        .insert(
-                            (kind, venue, id),
-                            w::Entity {
-                                entity: Some(entity),
-                            }
-                            .encode_to_vec()
-                            .as_slice(),
-                        )
+    #[ignore = "manual initial replica install benchmark; use --test-threads=1"]
+    fn initial_history_install_benchmark() {
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        let _logs = tracing::subscriber::set_default(subscriber);
+        let rows = history_fixture();
+        let mut expected = None;
+        for promote in [false, true] {
+            let mode = if promote { "promote" } else { "merge" };
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                let directory = tempfile::tempdir().unwrap();
+                let mut writer =
+                    crate::ReplicaWriter::open(directory.path(), "initial-benchmark").unwrap();
+                let mut builder = writer.begin_snapshot().unwrap();
+                for batch in rows.chunks(crate::limits::MAX_SNAPSHOT_ROWS) {
+                    builder.append_for_sync(batch).unwrap();
+                }
+                let mut snapshot = builder.prepare().unwrap();
+                let started = Instant::now();
+                if promote {
+                    writer
+                        .install_initial_snapshot(&snapshot, "initial", None, &|| Ok(()))
+                        .unwrap();
+                } else {
+                    writer
+                        .repair_snapshot(&mut snapshot, &BTreeSet::new(), "initial", &|| Ok(()))
                         .unwrap();
                 }
-                tx.open_table(EXECUTIONS)
-                    .unwrap()
-                    .insert((10, "venue", "old"), executed.encode_to_vec().as_slice())
-                    .unwrap();
-                tx.open_table(IDENTITIES)
-                    .unwrap()
-                    .insert(("venue", "old"), 10)
-                    .unwrap();
-                tx.open_table(INDEX)
-                    .unwrap()
-                    .insert(
-                        (
-                            2,
-                            b"gift".as_slice(),
-                            b"GRAM".as_slice(),
-                            (10, "venue", "old"),
-                        ),
-                        (),
-                    )
-                    .unwrap();
-                tx.open_table(schema::OBSOLETE_JOURNAL).unwrap();
+                samples.push(started.elapsed());
+                let snapshot = writer.store.snapshot().unwrap();
+                let counts = (
+                    snapshot.read.open_table(EXECUTIONS).unwrap().len().unwrap(),
+                    snapshot.read.open_table(INDEX).unwrap().len().unwrap(),
+                    snapshot.read.open_table(SORTED).unwrap().len().unwrap(),
+                );
+                assert_eq!(counts, (120_000, 840_000, 240_000));
+                assert_eq!(*expected.get_or_insert(counts), counts);
+                assert_eq!(snapshot.checkpoint().unwrap().cursor, "initial");
             }
-            tx.commit().unwrap();
-        }
-        let mut writer = crate::ReplicaWriter::open(directory.path(), "legacy-source").unwrap();
-        let replica = writer.reader.clone();
-        let query = |mode, sort| w::ReadRequest {
-            selection: Some(w::Selection {
-                source: Some(w::selection::Source::Scope(w::Scope {
-                    item_type_id: Some("gift".into()),
-                    currency_id: Some("GRAM".into()),
-                    modes: vec![mode],
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }),
-            sort,
-            ..Default::default()
-        };
-        assert_eq!(
-            state::order(&replica.read(query(1, 1)).unwrap().page.entities[0])
-                .unwrap()
-                .id,
-            "active"
-        );
-        assert_eq!(
-            state::order(&replica.read(query(3, 0)).unwrap().page.entities[0])
-                .unwrap()
-                .id,
-            "old"
-        );
-        for sort in [1, 2, 3, 4, 5, 6] {
-            assert_eq!(
-                state::order(
-                    &replica
-                        .read_with_options(
-                            query(3, 0),
-                            crate::ReadOptions {
-                                sort: Some(crate::Sort::try_from(sort).unwrap()),
-                                ..Default::default()
-                            }
-                        )
-                        .unwrap()
-                        .page
-                        .entities[0]
-                )
-                .unwrap()
-                .id,
-                "old",
-                "legacy history index backfill, sort {sort}"
+            samples.sort_unstable();
+            println!(
+                "initial history install {mode}: median={:?}; samples={samples:?}",
+                samples[1]
             );
         }
-        writer
-            .apply(w::Batch {
-                cursor: "typed-checkpoint".into(),
-                changes: vec![w::Change {
-                    change: Some(w::change::Change::Upsert(w::Entity {
-                        entity: Some(w::entity::Entity::Order(w::Order {
-                            mode: 3,
-                            executed_at_ms: Some(20),
-                            ..active
-                        })),
-                    })),
-                }],
-            })
-            .unwrap();
-        assert!(replica.read(query(1, 1)).unwrap().page.entities.is_empty());
-        assert_eq!(replica.read(query(3, 0)).unwrap().page.entities.len(), 2);
     }
 }
 

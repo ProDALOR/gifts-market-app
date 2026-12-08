@@ -169,6 +169,8 @@ pub struct ReplicaWriter {
     publication: PublicationState,
     activity_observation: ActivityObservation,
     sync_manifest: Option<CachedManifest>,
+    sync_download: Option<staging::SyncDownload>,
+    pending_directory_sync: Option<std::fs::File>,
     persistence: Option<persistence::Persistence>,
     #[cfg(test)]
     fail_publish_once: bool,
@@ -277,6 +279,8 @@ impl ReplicaWriter {
             publication: PublicationState::Current,
             activity_observation: ActivityObservation::Live,
             sync_manifest,
+            sync_download: None,
+            pending_directory_sync: None,
             persistence: None,
             #[cfg(test)]
             fail_publish_once: false,
@@ -460,6 +464,7 @@ impl ReplicaWriter {
         self.store.cursor()
     }
     fn resume_cursor(&mut self) -> Result<String, Status> {
+        self.sync_promoted_directory()?;
         if let Err(error) = self.finish_persistence() {
             tracing::warn!(%error, "recovering replica from its durable checkpoint");
             self.publication = PublicationState::Uncertain;
@@ -470,12 +475,14 @@ impl ReplicaWriter {
             self.publish_prepared(availability)?;
             return Ok(cursor);
         }
-        if matches!(self.publication, PublicationState::Uncertain) {
+        if matches!(
+            self.publication,
+            PublicationState::Uncertain | PublicationState::Repairing
+        ) {
             self.store.recover_repair()?;
-        }
-        if matches!(self.publication, PublicationState::Repairing) {
-            self.store.recover_repair()?;
-            self.publication = PublicationState::Current;
+            if matches!(self.publication, PublicationState::Repairing) {
+                self.publication = PublicationState::Current;
+            }
         }
         let history = self.store.snapshot()?;
         let checkpoint = history.checkpoint()?;
@@ -512,9 +519,11 @@ impl ReplicaWriter {
     pub fn expire_views(&self) {
         self.reader.expire();
     }
+    /// Build a local fixture through the same snapshot installation code.
+    #[doc(hidden)]
     pub fn begin_snapshot(&mut self) -> Result<SnapshotBuilder, Status> {
         let lease = self.begin_sync_journal()?;
-        self.stage_snapshot(lease)
+        SnapshotBuilder::open(&self.path, &self.source, self.owner.clone(), lease)
     }
     fn begin_sync_journal(&mut self) -> Result<staging::SnapshotLease, Status> {
         if self.staging.upgrade().is_some() {
@@ -529,9 +538,6 @@ impl ReplicaWriter {
         let lease = staging::SnapshotLease::open(&self.path, token.clone())?;
         self.staging = Arc::downgrade(&token);
         Ok(lease)
-    }
-    fn stage_snapshot(&self, lease: staging::SnapshotLease) -> Result<SnapshotBuilder, Status> {
-        SnapshotBuilder::open(&self.path, &self.source, self.owner.clone(), lease)
     }
     fn local_sync_manifest(
         &mut self,
@@ -1103,6 +1109,7 @@ mod benchmarks;
 
 mod blocking;
 mod execution;
+mod initial_install;
 pub use execution::{ReadBudget, ReadExecutor, ReadPermit, ReadRuntime};
 pub mod catalog_read;
 

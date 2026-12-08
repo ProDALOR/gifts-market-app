@@ -1,6 +1,6 @@
 //! Compare a pinned hub manifest against the durable local replica.
 use market_hub_protocol::{
-    sync_blocks::{self, BlockId, DayCacheRow, day_cache_row},
+    sync_blocks::{self, BlockId},
     wire as w,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,6 @@ pub(super) struct RepairPlan {
     pub incoming: BTreeMap<BlockId, w::SnapshotBlock>,
     pub reused: u64,
     pub read_rows: u64,
-    pub read_bytes: u64,
 }
 
 impl RepairPlan {
@@ -33,7 +32,6 @@ impl RepairPlan {
             incoming: BTreeMap::new(),
             reused: 0,
             read_rows: 0,
-            read_bytes: 0,
         };
         // Local descriptors are unique by construction. Only remote entries
         // need the lookup map because unchanged entries are removed from it.
@@ -51,20 +49,17 @@ impl RepairPlan {
                 .read_rows
                 .checked_add(block.rows)
                 .ok_or_else(|| Status::data_loss("snapshot row count overflow"))?;
-            plan.read_bytes = plan
-                .read_bytes
-                .checked_add(block.bytes)
-                .ok_or_else(|| Status::data_loss("snapshot byte count overflow"))?;
         }
         plan.incoming = remote;
         Ok(plan)
     }
 
+    #[cfg(test)]
     pub(super) fn verify(
         &self,
         snapshot: &crate::storage::Snapshot,
         check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<(i64, DayCacheRow)>, Status> {
+    ) -> Result<Vec<(i64, sync_blocks::DayCacheRow)>, Status> {
         self.verify_blocks(snapshot.blocks(check)?)
     }
 
@@ -74,22 +69,20 @@ impl RepairPlan {
         let replace = self.replace.split_off(&first_day);
         // Both sums are subsets of the already checked totals.
         let read_rows = history.values().map(|block| block.rows).sum();
-        let read_bytes = history.values().map(|block| block.bytes).sum();
         self.read_rows -= read_rows;
-        self.read_bytes -= read_bytes;
         Self {
             incoming: history,
             replace,
             reused: 0,
             read_rows,
-            read_bytes,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn verify_blocks(
         &self,
         blocks: Vec<w::SnapshotBlock>,
-    ) -> Result<Vec<(i64, DayCacheRow)>, Status> {
+    ) -> Result<Vec<(i64, sync_blocks::DayCacheRow)>, Status> {
         if !blocks.iter().eq(self.incoming.values()) {
             return Err(Status::data_loss(
                 "downloaded rows differ from snapshot manifest",
@@ -99,7 +92,7 @@ impl RepairPlan {
             .incoming
             .iter()
             .filter_map(|(id, block)| match id {
-                BlockId::Executions(day) => Some((*day, day_cache_row(0, block))),
+                BlockId::Executions(day) => Some((*day, sync_blocks::day_cache_row(0, block))),
                 _ => None,
             })
             .collect())

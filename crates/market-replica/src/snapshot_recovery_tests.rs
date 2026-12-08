@@ -16,6 +16,11 @@ fn assert_staging_removed(directory: &Path) {
 
 fn build(writer: &mut ReplicaWriter, name: &str) -> SnapshotBuilder {
     let mut builder = writer.begin_snapshot().unwrap();
+    builder.append(&fixture(name)).unwrap();
+    builder
+}
+
+fn fixture(name: &str) -> Vec<w::Change> {
     let mut rows = catalog();
     for row in &mut rows {
         if let Some(w::change::Change::Upsert(w::Entity {
@@ -37,8 +42,7 @@ fn build(writer: &mut ReplicaWriter, name: &str) -> SnapshotBuilder {
             Some(10),
         )))),
     ]);
-    builder.append(&rows).unwrap();
-    builder
+    rows
 }
 
 fn install(writer: &mut ReplicaWriter, name: &str) {
@@ -125,7 +129,9 @@ fn directory_writer_lock_survives_repairs_and_needs_no_stale_cleanup() {
             "directory admission must stay locked across repair"
         );
     }
-    let building = directory.path().join("building.redb");
+    let building = directory
+        .path()
+        .join(format!("building-stage-{}.redb", uuid::Uuid::new_v4()));
     std::fs::write(&building, b"unpublished sentinel").unwrap();
     assert!(ReplicaWriter::open(directory.path(), "writer-lock").is_err());
     assert_eq!(std::fs::read(&building).unwrap(), b"unpublished sentinel");
@@ -237,6 +243,54 @@ fn process_crashes_recover_a_complete_old_or_new_replica_at_every_boundary() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn initial_promotion_crashes_reopen_either_empty_or_fully_indexed() {
+    for phase in ["initial-before-rename", "initial-after-rename"] {
+        let directory = tempfile::tempdir().unwrap();
+        crash_replica_at(phase, directory.path());
+        let mut writer = ReplicaWriter::open(directory.path(), "crash-test").unwrap();
+        if phase == "initial-before-rename" {
+            assert!(writer.can_install_initial().unwrap());
+            assert_eq!(writer.cursor().unwrap(), "");
+            assert!(writer.reader().view().is_err());
+        } else {
+            assert!(!writer.can_install_initial().unwrap());
+            verify(&writer.reader(), "new", "new-cursor", "1");
+            for sort in [
+                crate::Sort::PriceAsc,
+                crate::Sort::TimeDesc,
+                crate::Sort::NumberAsc,
+            ] {
+                let sales = writer
+                    .reader()
+                    .read_with_options(
+                        read(1, true),
+                        crate::ReadOptions {
+                            sort: Some(sort),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(ids(&sales.page), ["new-sale"]);
+            }
+            writer
+                .apply(w::Batch {
+                    cursor: "next".into(),
+                    changes: vec![upsert(entity(w::entity::Entity::Order(order(
+                        "after-restart",
+                        "3",
+                        Some(11),
+                    ))))],
+                })
+                .unwrap();
+            writer.finish_persistence().unwrap();
+            assert_eq!(writer.cursor().unwrap(), "next");
+        }
+        assert_staging_removed(directory.path());
+    }
+}
+
 #[test]
 fn database_repair_logs_progress_and_reopens_the_committed_replica() {
     let directory = tempfile::tempdir().unwrap();
@@ -286,6 +340,29 @@ fn crash_child() {
     };
     let directory = std::env::var_os("MARKET_REPLICA_CRASH_DIRECTORY").unwrap();
     let mut writer = ReplicaWriter::open(Path::new(&directory), "crash-test").unwrap();
+    if phase.starts_with("initial-") {
+        let mut builder = writer.begin_snapshot().unwrap();
+        builder.append_for_sync(&fixture("new")).unwrap();
+        let snapshot = builder.prepare().unwrap();
+        let check = || {
+            let renamed = !snapshot.file_path().exists();
+            let ready = snapshot.store.cursor()? == "new-cursor";
+            if ready
+                && match phase.as_str() {
+                    "initial-before-rename" => !renamed,
+                    "initial-after-rename" => renamed,
+                    _ => false,
+                }
+            {
+                std::process::exit(86);
+            }
+            Ok(())
+        };
+        writer
+            .install_initial_snapshot(&snapshot, "new-cursor", None, &check)
+            .unwrap();
+        panic!("expected to exit at initial promotion");
+    }
     install(&mut writer, "old");
     if phase == "unclean-close" {
         // Finish a normal redb commit, then skip the clean database close.

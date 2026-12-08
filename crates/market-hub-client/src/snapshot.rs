@@ -99,17 +99,38 @@ impl SnapshotSession {
         })
     }
 
-    pub fn read(self, mut ids: Vec<BlockId>) -> Snapshot {
+    pub fn read(self, ids: Vec<BlockId>) -> Snapshot {
+        self.read_resuming(ids, [])
+    }
+
+    pub fn read_resuming(
+        self,
+        mut ids: Vec<BlockId>,
+        resume: impl IntoIterator<Item = (BlockId, w::SnapshotRowPosition)>,
+    ) -> Snapshot {
         ids.sort_unstable();
         let (history, current) = ids
             .into_iter()
             .partition(|id| matches!(id, BlockId::Executions(_)));
-        Snapshot {
+        let mut snapshot = Snapshot {
             session: self,
             current: Lane::new(current, false),
             history: Lane::new(history, true),
             paused_at: None,
+        };
+        for (block, position) in resume {
+            let lane = if matches!(block, BlockId::Executions(_)) {
+                &mut snapshot.history
+            } else {
+                &mut snapshot.current
+            };
+            lane.blocks.retain(|id| *id != block);
+            lane.blocks.push_front(block);
+            lane.ended = false;
+            lane.resume_after = Some(position);
+            lane.resuming_prefix = true;
         }
+        snapshot
     }
 }
 impl Drop for PinnedSnapshot {
@@ -179,6 +200,7 @@ struct Lane {
     retries: u32,
     ended: bool,
     history: bool,
+    resuming_prefix: bool,
 }
 impl Lane {
     fn new(blocks: VecDeque<BlockId>, history: bool) -> Self {
@@ -193,6 +215,7 @@ impl Lane {
             ended: blocks.is_empty(),
             blocks,
             history,
+            resuming_prefix: false,
         }
     }
 
@@ -211,7 +234,7 @@ impl Lane {
                 match page {
                     Ok(Some(page)) => {
                         self.accept_page(&page)?;
-                        if !page.entities.is_empty() {
+                        if !page.entities.is_empty() || page.complete {
                             return Ok(Some(page));
                         }
                     }
@@ -231,7 +254,13 @@ impl Lane {
                 sleep_until(at).await;
                 self.retry_at = None;
             }
-            let count = self.blocks.len().min(BLOCKS_PER_REQUEST);
+            let count = if self.resuming_prefix {
+                // The carried block may sort after newly changed blocks. Resume
+                // it alone, then request the other blocks in their usual order.
+                1
+            } else {
+                self.blocks.len().min(BLOCKS_PER_REQUEST)
+            };
             // A ready frame on the other connection can interrupt this poll.
             // Keep the pending RPC so the next poll resumes the same request.
             let opening = self.opening.get_or_insert_with(|| {
@@ -296,6 +325,7 @@ impl Lane {
             self.blocks.pop_front();
             self.request_remaining -= 1;
             self.resume_after = None;
+            self.resuming_prefix = false;
             self.retries = 0;
         } else if let Some(last) = page.entities.last() {
             self.resume_after = Some(sync_blocks::row_position(last).map_err(Status::data_loss)?);

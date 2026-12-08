@@ -88,6 +88,35 @@ pub enum BlockId {
 }
 
 impl BlockId {
+    pub fn contains(&self, entity: &w::Entity) -> bool {
+        match (self, &entity.entity) {
+            (Self::Catalog, Some(row)) => !matches!(row, w::entity::Entity::Order(_)),
+            (
+                Self::Book {
+                    venue,
+                    collection,
+                    currency,
+                    side,
+                },
+                Some(w::entity::Entity::Order(order)),
+            ) => {
+                order.mode == *side as i32
+                    && order.book.as_ref().is_some_and(|book| {
+                        book.venue_id == *venue
+                            && book.item_type_id == *collection
+                            && book.currency_id == *currency
+                    })
+            }
+            (Self::Executions(expected), Some(w::entity::Entity::Order(order))) => {
+                order.mode == w::OrderMode::Executed as i32
+                    && order
+                        .executed_at_ms
+                        .is_some_and(|time| time >= 0 && day(time) == *expected)
+            }
+            _ => false,
+        }
+    }
+
     pub fn of_entity(entity: &w::Entity) -> Result<Self, &'static str> {
         match entity.entity.as_ref().ok_or("empty snapshot row")? {
             w::entity::Entity::Order(order) => match w::OrderMode::try_from(order.mode) {
@@ -191,6 +220,10 @@ impl Default for BlockDigest {
     }
 }
 impl BlockDigest {
+    pub fn size(&self) -> (u64, u64) {
+        (self.rows, self.bytes)
+    }
+
     /// Hash canonical protobuf payloads in primary-key order.
     pub fn push(&mut self, payload: &[u8]) {
         self.hash.update((payload.len() as u64).to_be_bytes());
