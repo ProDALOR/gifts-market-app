@@ -13,19 +13,19 @@ const query = {
 };
 const leases = new Set();
 const socket = new WebSocket(new URL("/ws", base).href.replace(/^http/, "ws"));
-async function api(method, body, expected = 200) {
+async function queryOrders(body, expected = 200) {
   const response = await fetch(new URL("/orders/query", base), {
-    method,
+    method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(5000),
   });
-  const data = response.status === 204 ? null : await response.json();
+  const data = await response.json();
   assert.equal(response.status, expected, JSON.stringify(data));
   return data;
 }
 async function freeze(query, snapshot = null) {
-  const data = await api("POST", {
+  const data = await queryOrders({
     ...query,
     view: { kind: "snapshot", id: snapshot },
   });
@@ -33,7 +33,14 @@ async function freeze(query, snapshot = null) {
   return data;
 }
 async function release(snapshot) {
-  await api("DELETE", { snapshot }, 204);
+  const response = await fetch(
+    new URL(`/orders/snapshots/${encodeURIComponent(snapshot)}`, base),
+    {
+      method: "DELETE",
+      signal: AbortSignal.timeout(5000),
+    },
+  );
+  assert.equal(response.status, 204);
   leases.delete(snapshot);
 }
 async function timeout(work) {
@@ -98,7 +105,7 @@ try {
       socket.addEventListener("error", reject, { once: true });
     }),
   );
-  const latest = await api("POST", query);
+  const latest = await queryOrders(query);
   assert.equal(latest.snapshot, undefined);
   assert.ok(latest.data.length >= 3, "Seed at least three listings");
   const oneShot = await receive("read", () =>
@@ -117,14 +124,13 @@ try {
   const first = await freeze(query);
   const selected = first.data[1];
   await release(first.snapshot);
-  const expired = await api(
-    "POST",
+  const expired = await queryOrders(
     { ...query, view: { kind: "snapshot", id: first.snapshot } },
     409,
   );
   assert.equal(expired.error.code, "restart_read");
   const seeded = await watch("seed", { ...query, limit: 1 });
-  const finiteSeed = await api("POST", { ...query, limit: 1 });
+  const finiteSeed = await queryOrders({ ...query, limit: 1 });
   for (const field of ["data", "range"])
     assert.deepEqual(seeded[field], finiteSeed[field]);
   socket.send(JSON.stringify({ type: "cancel", id: "seed" }));

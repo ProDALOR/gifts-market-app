@@ -25,7 +25,7 @@ function reference(value: unknown): string {
   )
     return fail("Invalid catalog reference");
   if (value.startsWith("@")) {
-    const match = /^@([A-Za-z0-9._-]{1,64}):(.+)$/.exec(value);
+    const match = /^@(slug|name):(.+)$/.exec(value);
     if (
       !match ||
       match[2].trim() !== match[2] ||

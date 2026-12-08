@@ -179,7 +179,7 @@ function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
   t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
     if (!frozen) assert.fail("Live orders use WebSocket queries");
     if (init.method === "DELETE") {
-      releases.push(JSON.parse(String(init.body)).snapshot);
+      releases.push(decodeURIComponent(String(_path).split("/").at(-1)!));
       return new Response(null, { status: 204 });
     }
     const q = JSON.parse(String(init.body));
@@ -449,11 +449,11 @@ test("explicitly paused history rebuilds frozen pages after lease expiry", async
     released: string[] = [];
   const rows = Array.from({ length: 220 }, (_, i) => row(i));
   t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
-    const body = JSON.parse(String(init.body));
     if (init.method === "DELETE") {
-      released.push(body.snapshot);
+      released.push(decodeURIComponent(String(_path).split("/").at(-1)!));
       return new Response(null, { status: 204 });
     }
+    const body = JSON.parse(String(init.body));
     bodies.push(body);
     if (!expired && body.view.id === "lease1" && body.range.start) {
       expired = true;
@@ -520,7 +520,7 @@ test("closed paused history releases a late snapshot without publishing stale ro
   const released: string[] = [];
   t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
     if (init.method === "DELETE") {
-      released.push(JSON.parse(String(init.body)).snapshot);
+      released.push(decodeURIComponent(String(_path).split("/").at(-1)!));
       return new Response(null, { status: 204 });
     }
     await pending;

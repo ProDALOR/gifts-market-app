@@ -16,19 +16,11 @@ import {
   portfolioVersion,
 } from "./portfolio-fixture.mjs";
 const item = (number: number, estimate?: string) => ({
-  gift: {
-    gift: {
-      id: String(number),
-      slug: `Gift-${number}`,
-      number,
-      collection: "1",
-      model: "2",
-    },
-    relation: "owned",
-  },
-  resolved: {
-    id: String(number),
-    number,
+  id: String(number),
+  slug: `Gift-${number}`,
+  number,
+  relation: "owned",
+  attributes: {
     collection_id: "gift",
     traits: { model: "m", backdrop: "b" },
   },
@@ -157,7 +149,8 @@ test("summary frames reject malformed identities, counts and legacy full invento
 test("page frames validate bounded items and keep unpriced/unverified gifts", () => {
   const source = report(2);
   source.valuation.items[1].estimate = undefined;
-  source.valuation.items[1].gift.relation = "unverified";
+  source.valuation.items[1].relation = "unverified";
+  delete source.valuation.items[1].attributes;
   const page = portfolioPage(source, { ...query, limit: 100 });
   const frame = {
     type: "result",
@@ -173,7 +166,7 @@ test("page frames validate bounded items and keep unpriced/unverified gifts", ()
       p.items[0].estimate = "bad";
     },
     (p) => {
-      p.items[0].gift.gift.number = 0;
+      p.items[0].number = 0;
     },
     (p) => {
       p.items = Array.from({ length: 101 }, (_, i) => item(i + 1));
@@ -211,7 +204,7 @@ test("first load is 100 rows, scroll demand appends without changing full totals
   assert.equal(calls.length, 2);
   assert.equal(calls[1].offset, 100);
   assert.deepEqual(
-    pager.current().items.map((i) => i.gift.gift.number),
+    pager.current().items.map((i) => i.number),
     Array.from({ length: 200 }, (_, i) => i + 1),
   );
   const initial = pager.current();
@@ -238,7 +231,7 @@ test("server filtering finds gifts beyond the first page", async () => {
   });
   pager.update(portfolioVersion(source));
   await settled(pager);
-  assert.equal(pager.current().items[0].gift.gift.number, 5999);
+  assert.equal(pager.current().items[0].number, 5999);
   assert.equal(pager.current().selection!.count, 1);
   assert.equal(pager.current().hasMore, false);
   pager.dispose();
@@ -281,7 +274,7 @@ test("changed versions refresh only visited coverage atomically with bounded con
   assert.equal(calls.length - before, 4);
   assert.equal(committed.length - commits, 1);
   assert.equal(pager.current().items.length, 400);
-  assert.equal(pager.current().items[0].gift.gift.number, 6000);
+  assert.equal(pager.current().items[0].number, 6000);
   assert(maximum <= 2);
   pager.dispose();
 });
@@ -465,7 +458,7 @@ test("refresh during a pending append preserves coverage and ignores late rows",
     [0, 100, 0, 100],
   );
   assert.equal(pager.current().items.length, 200);
-  assert.equal(pager.current().items[0].gift.gift.number, 6000);
+  assert.equal(pager.current().items[0].number, 6000);
   const rows = pager.current();
   finish();
   await new Promise((resolve) => setTimeout(resolve, 0));

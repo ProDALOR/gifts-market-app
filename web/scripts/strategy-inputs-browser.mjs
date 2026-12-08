@@ -73,8 +73,7 @@ try {
     purpose: row.purpose ?? "estimate",
     name: row.id,
     description: row.id,
-    documentation_url: "/guides/" + row.id,
-    documentation_revision: "one",
+    documentation: { url: "/guides/" + row.id, revision: "one" },
     revision: "r1",
     display: {
       fields: [

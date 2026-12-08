@@ -12,7 +12,7 @@ import React,{useState}from'react';import{createRoot}from'react-dom/client';
 import{Quote}from'/src/ui/market-controls.tsx';import{FloorValue}from'/src/orderbook/floor-value.tsx';import{ExecutionTime}from'/src/orderbook/execution-time.tsx';import{OrderValuationSummary}from'/src/orderbook/order-valuation.tsx';
 const at=new Date(Date.now()-3*3600000).toISOString();
 const result={strategy:'fixture',revision:'r1',data:{floor:{value:'12.50'}}};
-const strategy={id:'fixture',name:'Gift floor',description:'Fixture',purpose:'estimate',input:{targets:['gift'],period:'unsupported'},documentation_url:'/guide',documentation_revision:'1',revision:'r1',display:{fields:[{id:'floor',label:'Estimate',primary:true,format:{kind:'currency',decimals:2}}],evidence:[],note:''}};
+const strategy={id:'fixture',name:'Gift floor',description:'Fixture',purpose:'estimate',input:{targets:['gift'],period:'unsupported'},documentation: { url: '/guide', revision: '1' },revision:'r1',display:{fields:[{id:'floor',label:'Estimate',primary:true,format:{kind:'currency',decimals:2}}],evidence:[],note:''}};
 const fields=[{id:'floor',label:'Estimate',primary:true,value:{kind:'currency',amount:'12.50',currency_id:'GRAM'}}];
 const state={key:'fixture',report:{target:{kind:'gift',gift:{id:'g',number:1,collection_id:'c',traits:{}}},currency_id:'GRAM',evaluated_at:at,stale:false,results:[result]},valuations:[{strategy,result,fields,evidence:[],primaryFields:fields,stale:false}],available:true,loading:false};
 function App(){const[kind,setKind]=useState('value'),[view,setView]=useState({mode:'ask',price:'12.50',amount:'12.50',multiple:false,stale:false});window.setEstimateView=value=>setView(previous=>({...previous,...value}));

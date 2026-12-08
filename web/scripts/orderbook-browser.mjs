@@ -352,8 +352,7 @@ try {
           },
           name: "Gift floor",
           description: "Gift floor estimate",
-          documentation_url: "/valuations/strategies/gift_floor/documentation",
-          documentation_revision: "r1",
+          documentation: { url: "/valuations/strategies/gift_floor/documentation", revision: "r1" },
         },
         {
           purpose: "reference",
@@ -363,8 +362,7 @@ try {
           input: { targets: ["selection"], period: "unsupported" },
           name: "Matching asks",
           description: "Matching selection",
-          documentation_url: "/guide/ask_floor",
-          documentation_revision: "r1",
+          documentation: { url: "/guide/ask_floor", revision: "r1" },
         },
       ],
     }),
@@ -398,12 +396,17 @@ try {
   );
   const snapshots = new Map();
   let snapshotSequence = 0;
+  await page.route("**/orders/snapshots/*", (route) => {
+    assert.equal(route.request().method(), "DELETE");
+    assert.equal(route.request().postData(), null);
+    const id = decodeURIComponent(
+      new URL(route.request().url()).pathname.split("/").at(-1),
+    );
+    snapshots.delete(id);
+    return route.fulfill({ status: 204 });
+  });
   await page.route("**/orders/query", (route) => {
     const body = route.request().postDataJSON();
-    if (route.request().method() === "DELETE") {
-      snapshots.delete(body.snapshot);
-      return route.fulfill({ status: 204 });
-    }
     const id = body.view?.id ?? `snapshot.${++snapshotSequence}`;
     if (!snapshots.has(id))
       snapshots.set(id, result({ ...body, limit: 10000 }).data);

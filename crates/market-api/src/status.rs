@@ -30,9 +30,11 @@ pub struct MarketAvailability {
 }
 impl From<&market_gifts::SyncStatus> for MarketAvailability {
     fn from(status: &market_gifts::SyncStatus) -> Self {
+        let market = MarketStatus::from(status);
         Self {
-            status: status.into(),
-            orders: status.active_live.then_some(MarketStatus::Available),
+            status: market,
+            orders: (status.active_live && market != MarketStatus::Available)
+                .then_some(MarketStatus::Available),
         }
     }
 }

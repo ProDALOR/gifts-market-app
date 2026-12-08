@@ -29,10 +29,7 @@ test("Rust and TypeScript share the readable grammar, escaping and legacy fixtur
     assert.equal(filterLine(s), f.line, f.name);
     assert.deepEqual(selectionFromParams(selectionParams(s)), s, f.name);
     const choice = selectionChoice(s);
-    assert.deepEqual(
-      choiceSelection(choice).filters,
-      s.filters,
-    );
+    assert.deepEqual(choiceSelection(choice).filters, s.filters);
   }
 });
 test("bad expressions fail atomically instead of broadening a selection", () => {
@@ -51,6 +48,8 @@ test("bad expressions fail atomically instead of broadening a selection", () => 
     "n=5..1",
     "c=a,b",
     "b=@slug:Has%20Space",
+    "c=@tg.slug:Gift",
+    "b=@tg:42",
   ]) {
     assert.throws(
       () => selectionFromParams(new URLSearchParams({ f })),

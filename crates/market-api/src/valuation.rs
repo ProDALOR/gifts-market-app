@@ -93,20 +93,33 @@ impl From<market_valuation::InputContract> for InputRequirements {
 }
 /// Public presentation adds HTTP links to transport-independent strategy metadata.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct StrategyResponse {
+pub struct StrategyDefinitionResponse {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    pub revision: String,
-    pub display: market_valuation::DisplayDefinition,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result_display: Option<market_valuation::ResultDisplay>,
-    pub documentation_url: String,
-    pub documentation_revision: String,
-    pub input: InputRequirements,
     pub purpose: market_valuation::StrategyPurpose,
+    pub input: InputRequirements,
     pub snapshot: StrategySnapshot,
+    /// Revision associated with the typed calculation results.
+    pub revision: String,
+    pub display: StrategyDisplay,
+    pub documentation: StrategyDocumentation,
 }
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StrategyDisplay {
+    #[serde(flatten)]
+    pub fields_and_evidence: market_valuation::DisplayDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<market_valuation::ResultDisplay>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct StrategyDocumentation {
+    pub url: String,
+    pub revision: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StrategySnapshot {
@@ -121,29 +134,36 @@ impl From<market_valuation::SnapshotPolicy> for StrategySnapshot {
         }
     }
 }
-impl From<&market_valuation::StrategyMetadata> for StrategyResponse {
+impl From<&market_valuation::StrategyMetadata> for StrategyDefinitionResponse {
     fn from(metadata: &market_valuation::StrategyMetadata) -> Self {
+        let input = InputRequirements::from(metadata.input);
+        let display = StrategyDisplay {
+            fields_and_evidence: metadata.display,
+            result: metadata.result_display,
+        };
+        let revision = content_revision(
+            &serde_json::to_vec(&(
+                metadata.name,
+                &input,
+                &display,
+                metadata.purpose,
+                metadata.snapshot,
+            ))
+            .expect("static strategy contract serializes"),
+        );
         Self {
             id: metadata.id,
             name: metadata.name,
             description: metadata.description,
-            revision: content_revision(
-                &serde_json::to_vec(&(
-                    InputRequirements::from(metadata.input),
-                    metadata.display,
-                    metadata.result_display,
-                    metadata.purpose,
-                    metadata.snapshot,
-                ))
-                .expect("static strategy contract serializes"),
-            ),
-            display: metadata.display,
-            result_display: metadata.result_display,
-            input: metadata.input.into(),
             purpose: metadata.purpose,
+            input,
             snapshot: metadata.snapshot.into(),
-            documentation_revision: content_revision(metadata.documentation.as_bytes()),
-            documentation_url: format!("/valuations/strategies/{}/documentation", metadata.id),
+            revision,
+            display,
+            documentation: StrategyDocumentation {
+                revision: content_revision(metadata.documentation.as_bytes()),
+                url: format!("/valuations/strategies/{}/documentation", metadata.id),
+            },
         }
     }
 }
@@ -187,7 +207,7 @@ impl StrategyCatalog {
         let mut guides = std::collections::BTreeMap::new();
         let mut revisions = std::collections::BTreeMap::new();
         for metadata in metadata {
-            let row = StrategyResponse::from(metadata);
+            let row = StrategyDefinitionResponse::from(metadata);
             revisions.insert(metadata.id, row.revision.clone());
             rows.push(row);
             guides.insert(
@@ -214,7 +234,7 @@ fn catalog() -> &'static StrategyCatalog {
     static CATALOG: std::sync::OnceLock<StrategyCatalog> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| StrategyCatalog::new(market_valuation::strategies()))
 }
-#[utoipa::path(get,path="/valuations/strategies",tag="Valuations",summary="Discover valuation strategies and supported targets",description="IDs match strategy fields in valuation responses. Each entry advertises one input descriptor with targets and a required or unsupported period. These capabilities are derived from the internal typed input contract. Each strategy owns its display name, description, static display definition and Markdown documentation with LaTeX math. Display field IDs select top-level typed metrics by default. An optional RFC 6901 path selects another metric; an empty path selects the flat root metric used by ask_floor. Discovery classifies strategies by purpose as estimate, reference or directly observed quote. Field formats define decimal precision (midpoint-to-even), currency or numeric suffix and primary emphasis. Evidence paths are RFC 6901 JSON pointers into strategy data; absent evidence is omitted. revision identifies the input/display/purpose contract and matches each query/watch result. Follow documentation_url to fetch the guide. documentation_revision changes with guide content. Both discovery and documentation support ETag revalidation.",responses((status=200,body=Vec<StrategyResponse>,headers(("ETag"=String,description="Strategy catalog content revision"))),(status=304,description="Strategy catalog is unchanged")))]
+#[utoipa::path(get,path="/valuations/strategies",tag="Valuations",summary="Discover valuation strategies and supported targets",description="IDs match strategy fields in valuation responses. Each entry advertises one input descriptor with targets and a required or unsupported period. These capabilities are derived from the internal typed input contract. Each strategy owns its display name, description, static display definition and Markdown documentation with LaTeX math. Display field IDs select top-level typed metrics by default. An optional RFC 6901 path selects another metric; an empty path selects the flat root metric used by ask_floor. Discovery classifies strategies by purpose as estimate, reference or directly observed quote. Field formats define decimal precision (midpoint-to-even), currency or numeric suffix and primary emphasis. Evidence paths are RFC 6901 JSON pointers into strategy data; absent evidence is omitted. revision identifies the input/display/purpose contract and matches each query/watch result. Follow documentation.url to fetch the guide. documentation.revision changes with guide content. Optional display.result rules control how clients present specific outcomes. Both discovery and documentation support ETag revalidation.",responses((status=200,body=Vec<StrategyDefinitionResponse>,headers(("ETag"=String,description="Strategy catalog content revision"))),(status=304,description="Strategy catalog is unchanged")))]
 pub(crate) async fn strategies(req: actix_web::HttpRequest) -> actix_web::HttpResponse {
     catalog().index.response(&req)
 }
@@ -225,13 +245,12 @@ pub(crate) async fn documentation(
     strategy: actix_web::web::Path<market_valuation::StrategyId>,
     req: actix_web::HttpRequest,
 ) -> crate::error::Result<actix_web::HttpResponse> {
-    let guide = catalog()
-        .guides
-        .get(strategy.as_str())
-        .ok_or_else(|| crate::error::ApiError {
-            code: crate::error::ErrorCode::NotFound,
-            message: "Strategy documentation is unavailable".into(),
-        })?;
+    let guide = catalog().guides.get(strategy.as_str()).ok_or_else(|| {
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::NotFound,
+            "Strategy documentation is unavailable",
+        )
+    })?;
     Ok(guide.response(&req))
 }
 
@@ -252,8 +271,18 @@ mod tests {
                 .iter()
                 .any(|part| part["properties"]["revision"].is_object())
         );
-        assert!(schemas["StrategyResponse"]["properties"]["display"].is_object());
-        assert!(schemas["StrategyResponse"]["properties"]["result_display"].is_object());
+        assert!(schemas["StrategyDefinitionResponse"]["properties"]["display"].is_object());
+        assert!(schemas["StrategyDefinitionResponse"]["properties"]["documentation"].is_object());
+        assert!(
+            schemas["StrategyDefinitionResponse"]["properties"]
+                .get("result_display")
+                .is_none()
+        );
+        assert!(
+            schemas["StrategyDisplay"]
+                .to_string()
+                .contains(r#""result""#)
+        );
         assert!(schemas["StrategyFailure"]["properties"]["retry_after_ms"].is_object());
     }
     #[actix_web::test]
@@ -289,7 +318,7 @@ mod tests {
             changed.guides["one"].etag,
             format!(
                 "\"{}\"",
-                rows[0]["documentation_revision"].as_str().unwrap()
+                rows[0]["documentation"]["revision"].as_str().unwrap()
             )
         );
         let app = test::init_service(App::new().configure(crate::configure)).await;
@@ -318,19 +347,19 @@ mod tests {
         let base = *market_valuation::strategy("ask_floor").unwrap();
         let mut changed = base;
         changed.documentation = "New guide content";
-        let original = StrategyResponse::from(&base);
-        let docs = StrategyResponse::from(&changed);
+        let original = StrategyDefinitionResponse::from(&base);
+        let docs = StrategyDefinitionResponse::from(&changed);
         assert_eq!(original.revision, docs.revision);
-        assert_ne!(original.documentation_revision, docs.documentation_revision);
+        assert_ne!(original.documentation.revision, docs.documentation.revision);
         changed = base;
         const FIELDS: &[market_valuation::FieldDefinition] =
             &[market_valuation::FieldDefinition::currency("price", "Estimate", Some(2)).primary()];
         changed.display.fields = FIELDS;
-        let display = StrategyResponse::from(&changed);
+        let display = StrategyDefinitionResponse::from(&changed);
         assert_ne!(original.revision, display.revision);
         assert_eq!(
-            original.documentation_revision,
-            display.documentation_revision
+            original.documentation.revision,
+            display.documentation.revision
         );
         let old_catalog = StrategyCatalog::new([&base]);
         let new_catalog = StrategyCatalog::new([&changed]);
@@ -341,21 +370,33 @@ mod tests {
         );
         changed = base;
         changed.input = market_valuation::InputContract::GiftAttributes;
-        assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
+        assert_ne!(
+            original.revision,
+            StrategyDefinitionResponse::from(&changed).revision
+        );
         changed = base;
         changed.purpose = market_valuation::StrategyPurpose::Estimate;
-        assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
+        assert_ne!(
+            original.revision,
+            StrategyDefinitionResponse::from(&changed).revision
+        );
         changed = base;
         changed.display.evidence = &[market_valuation::EvidenceDefinition {
             path: "/count",
             label: "unique gifts",
         }];
-        assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
+        assert_ne!(
+            original.revision,
+            StrategyDefinitionResponse::from(&changed).revision
+        );
         changed = base;
         changed.result_display = market_valuation::strategy("sales_mark")
             .unwrap()
             .result_display;
-        assert_ne!(original.revision, StrategyResponse::from(&changed).revision);
+        assert_ne!(
+            original.revision,
+            StrategyDefinitionResponse::from(&changed).revision
+        );
     }
     #[actix_web::test]
     async fn discovered_metadata_links_to_each_strategys_own_guide_without_market_state() {
@@ -382,7 +423,7 @@ mod tests {
             let response = test::call_service(
                 &app,
                 test::TestRequest::get()
-                    .uri(row["documentation_url"].as_str().unwrap())
+                    .uri(row["documentation"]["url"].as_str().unwrap())
                     .to_request(),
             )
             .await;

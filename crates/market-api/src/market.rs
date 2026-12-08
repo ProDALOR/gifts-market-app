@@ -124,9 +124,7 @@ impl MarketApi {
         let rates = self.rates.snapshot();
         let body = self
             .encode_response(move |writer| {
-                let mut response = crate::orders::OrderReadResponse::from(&read);
-                response.orders = response.orders.with_rates(&rates);
-                serialize(writer, response)
+                serialize(writer, crate::orders::OrderReadResponse::new(&read, &rates))
             })
             .await?;
         Ok((body, lease))

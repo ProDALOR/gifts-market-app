@@ -150,7 +150,7 @@ pub(crate) fn write_order_update(
             &ServerFrame::OrdersSnapshot {
                 id,
                 sequence,
-                data: crate::orders::OrderSnapshotResponse::from(current).with_rates(rates),
+                data: crate::orders::OrderPageResponse::new(current, rates),
             },
         );
     };
@@ -266,18 +266,15 @@ mod tests {
                     let frame = match kind {
                         1 => ServerFrame::Result(ApiResult::PortfolioRefresh {
                             id: &id,
-                            data: crate::portfolio::PortfolioResponse::from(data.as_ref()),
+                            data: crate::portfolio::PortfolioSummaryResponse::from(data.as_ref()),
                         }),
                         2 => ServerFrame::PortfolioSnapshot {
                             id: &id,
-                            data: crate::portfolio::PortfolioResponse::from(data.as_ref()),
+                            data: crate::portfolio::PortfolioSummaryResponse::from(data.as_ref()),
                         },
                         _ => ServerFrame::PortfolioProgress {
                             id: &id,
-                            refresh_id: data.refresh_id,
-                            progress: &data.progress,
-                            refresh_after: data.refresh_after,
-                            error: data.error.as_deref(),
+                            refresh: data.as_ref().into(),
                         },
                     };
                     serde_json::to_writer(w, &frame)
@@ -291,7 +288,7 @@ mod tests {
             } else {
                 assert_eq!(
                     frame,
-                    json!({"type":"portfolio.progress","id":"portfolio.1","refresh_id":3,"progress":rest["progress"],"refresh_after":null,"error":null})
+                    json!({"type":"portfolio.progress","id":"portfolio.1","refresh_id":3,"progress":rest["progress"]})
                 );
             }
         }

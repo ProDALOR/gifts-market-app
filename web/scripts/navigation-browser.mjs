@@ -74,20 +74,11 @@ const models = [
   ],
   patterns = [];
 const item = (number) => ({
-  gift: {
-    gift: {
-      id: String(number),
-      slug: `Gift-${number}`,
-      number,
-      collection: "1",
-      model: "2",
-      backdrop: 3,
-    },
-    relation: "owned",
-  },
-  resolved: {
-    id: String(number),
-    number,
+  id: String(number),
+  slug: `Gift-${number}`,
+  number,
+  relation: "owned",
+  attributes: {
     collection_id: "gift",
     traits: { model: "model", backdrop: "back" },
   },
@@ -251,8 +242,7 @@ try {
               period: "unsupported",
             },
             display: fixtureDisplay("gift_floor"),
-            documentation_url: "/guide",
-            documentation_revision: "r1",
+            documentation: { url: "/guide", revision: "r1" },
           },
           {
             id: "best_bid",
@@ -265,8 +255,7 @@ try {
               period: "unsupported",
             },
             display: fixtureDisplay("best_bid"),
-            documentation_url: "/guide",
-            documentation_revision: "r1",
+            documentation: { url: "/guide", revision: "r1" },
           },
         ],
       }),

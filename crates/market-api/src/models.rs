@@ -7,7 +7,7 @@ pub use crate::catalog::{
     GiftCatalog, GiftCollection, GiftCollectionCatalog, GiftMedia, GiftModel, GiftPattern,
 };
 pub use crate::orders::{
-    OrderIdentity, OrderReadResponse, OrderResponse, OrderSnapshotResponse, OrderTargetResponse,
+    OrderIdentity, OrderPageResponse, OrderReadResponse, OrderResponse, OrderTargetResponse,
     OrderedOrderResponse,
 };
 pub use crate::protocol::OperationId;
@@ -117,16 +117,13 @@ pub enum ServerFrame<'a> {
     #[serde(rename = "portfolio.snapshot")]
     PortfolioSnapshot {
         id: &'a OperationId,
-        data: crate::portfolio::PortfolioResponse<'a>,
+        data: crate::portfolio::PortfolioSummaryResponse<'a>,
     },
     #[serde(rename = "portfolio.progress")]
     PortfolioProgress {
         id: &'a OperationId,
-        refresh_id: u64,
-        progress: &'a market_portfolio::PortfolioProgress,
-        #[schema(value_type=Option<String>,format=DateTime)]
-        refresh_after: Option<jiff::Timestamp>,
-        error: Option<&'a str>,
+        #[serde(flatten)]
+        refresh: crate::portfolio::PortfolioRefreshState<'a>,
     },
     #[serde(rename = "valuation.snapshot")]
     ValuationSnapshot {
@@ -146,7 +143,7 @@ pub enum ServerFrame<'a> {
         id: &'a OperationId,
         sequence: u64,
         #[serde(flatten)]
-        data: crate::orders::OrderSnapshotResponse<'a>,
+        data: crate::orders::OrderPageResponse<'a>,
     },
     #[serde(rename = "orders.changed")]
     OrdersChanged {
@@ -182,12 +179,12 @@ pub enum ApiResult<'a> {
     #[serde(rename = "portfolio.query")]
     PortfolioQuery {
         id: &'a OperationId,
-        data: &'a market_portfolio::PortfolioPage,
+        data: crate::portfolio::PortfolioPageResponse<'a>,
     },
     #[serde(rename = "portfolio.refresh")]
     PortfolioRefresh {
         id: &'a OperationId,
-        data: crate::portfolio::PortfolioResponse<'a>,
+        data: crate::portfolio::PortfolioSummaryResponse<'a>,
     },
     #[serde(rename = "valuation.batch")]
     ValuationBatch {

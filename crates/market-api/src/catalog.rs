@@ -15,38 +15,40 @@ pub struct GiftMedia {
 }
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GiftCollection {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<gifts::GiftAlias>,
     pub id: gifts::CollectionId,
     pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<gifts::GiftAlias>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub slug: Option<gifts::CollectionSlug>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<GiftMedia>,
 }
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GiftModel {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<gifts::GiftAlias>,
     pub id: gifts::ModelId,
     pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<gifts::GiftAlias>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<GiftMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rarity: Option<gifts::GiftRarity>,
 }
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GiftPattern {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<gifts::GiftAlias>,
     pub id: gifts::PatternId,
     pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<gifts::GiftAlias>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<GiftMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rarity: Option<gifts::GiftRarity>,
 }
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GiftCatalog {
-    #[serde(default)]
     pub backdrops: Arc<Vec<gifts::GiftBackdrop>>,
-    #[serde(default)]
     pub patterns: Arc<Vec<GiftPattern>>,
     pub collections: Arc<Vec<GiftCollection>>,
     pub venues: Arc<Vec<gifts::Venue>>,
@@ -95,6 +97,28 @@ impl From<gifts::GiftCollection> for GiftCollection {
         }
     }
 }
+impl From<&gifts::GiftModel> for GiftModel {
+    fn from(value: &gifts::GiftModel) -> Self {
+        Self {
+            id: value.id.clone(),
+            name: value.name.clone(),
+            aliases: value.aliases.clone(),
+            media: value.media.clone().map(Into::into),
+            rarity: value.rarity,
+        }
+    }
+}
+impl From<&gifts::GiftPattern> for GiftPattern {
+    fn from(value: &gifts::GiftPattern) -> Self {
+        Self {
+            id: value.id.clone(),
+            name: value.name.clone(),
+            aliases: value.aliases.clone(),
+            media: value.media.clone().map(Into::into),
+            rarity: value.rarity,
+        }
+    }
+}
 impl From<gifts::GiftCatalog> for GiftCatalog {
     fn from(value: gifts::GiftCatalog) -> Self {
         Self {
@@ -102,12 +126,9 @@ impl From<gifts::GiftCatalog> for GiftCatalog {
             patterns: value
                 .patterns
                 .iter()
-                .map(|p| GiftPattern {
-                    aliases: p.aliases.clone(),
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    media: p.media.clone().map(Into::into),
+                .map(|pattern| GiftPattern {
                     rarity: None,
+                    ..GiftPattern::from(pattern)
                 })
                 .collect::<Vec<_>>()
                 .into(),
@@ -131,25 +152,13 @@ impl From<gifts::GiftCollectionCatalog> for GiftCollectionCatalog {
             models: value
                 .models
                 .iter()
-                .map(|m| GiftModel {
-                    aliases: m.aliases.clone(),
-                    id: m.id.clone(),
-                    name: m.name.clone(),
-                    media: m.media.clone().map(Into::into),
-                    rarity: m.rarity,
-                })
+                .map(GiftModel::from)
                 .collect::<Vec<_>>()
                 .into(),
             patterns: value
                 .patterns
                 .iter()
-                .map(|p| GiftPattern {
-                    aliases: p.aliases.clone(),
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    media: p.media.clone().map(Into::into),
-                    rarity: p.rarity,
-                })
+                .map(GiftPattern::from)
                 .collect::<Vec<_>>()
                 .into(),
             backdrops: value.backdrops,
@@ -157,7 +166,7 @@ impl From<gifts::GiftCollectionCatalog> for GiftCollectionCatalog {
     }
 }
 /// Internal representation namespace; update if URL/JSON mapping changes.
-const REPRESENTATION: &[u8] = b"gift-catalog:slug-name\0";
+const REPRESENTATION: &[u8] = b"gift-catalog:optional-media\0";
 /// A stable 128-bit cache validator; tokens are opaque and provide no authentication.
 pub(crate) fn revision(domain: &str) -> String {
     revision_for_preview(domain, market_media::PREVIEW_VERSION)

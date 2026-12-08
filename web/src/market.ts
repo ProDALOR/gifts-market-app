@@ -3,7 +3,7 @@ import { giftPresentation, type PreviewOrder } from "./order-target.ts";
 export { ApiFailure } from "./api-error.ts";
 import { liveSocket } from "./live-socket.ts";
 import type { components } from "./gen/api";
-export type ValuationStrategy = components["schemas"]["StrategyResponse"];
+export type ValuationStrategy = components["schemas"]["StrategyDefinitionResponse"];
 export const valuationStrategies = (
   signal?: AbortSignal,
 ): Promise<ValuationStrategy[]> =>
@@ -73,6 +73,7 @@ export async function request<T>(
     throw new ApiFailure(
       value.error?.code || "unavailable",
       value.error?.message || "Market data is unavailable",
+      value.error?.retry_after_ms,
     );
   // Catalog manifests carry the same opaque token without HTTP's ETag quotes.
   const etag = response.headers.get("etag")?.match(/^(?:W\/)?"([^"]*)"$/);

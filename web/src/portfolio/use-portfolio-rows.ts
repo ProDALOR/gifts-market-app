@@ -70,9 +70,7 @@ export function usePortfolioRows(
     // Keep the inspected card stable until details close; its valuation has its own lifecycle.
     if (
       (hold &&
-        pager.current
-          ?.current()
-          .items.some((item) => item.gift.gift.id === hold)) ||
+        pager.current?.current().items.some((item) => item.id === hold)) ||
       !ready ||
       !summary?.version
     ) {

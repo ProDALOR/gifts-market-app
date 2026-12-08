@@ -1,6 +1,5 @@
 use crate::{LinkError, Result};
 use market_gifts::*;
-use market_gifts_hub::input::{GiftFilters, GiftOrderQuery};
 use serde::{Deserialize, Serialize};
 /// Navigation state only. The existing REST/WS order query contracts are unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

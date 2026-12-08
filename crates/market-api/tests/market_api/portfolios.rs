@@ -106,10 +106,40 @@ async fn portfolio_rest_and_ws_share_inventory_progress_and_reconnect_cache() {
             .to_request(),
     )
     .await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
-    let idle: serde_json::Value = test::read_body_json(response).await;
-    assert_eq!(idle["progress"]["stage"], "idle");
+    assert_eq!(response.status(), 404);
+    let missing: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(missing["error"]["code"], "not_found");
+    assert_eq!(
+        missing["error"]["message"],
+        "Portfolio has not been checked"
+    );
+    for (offset, version, status) in [
+        (0, None, 404),
+        (1, Some("11111111111111111111111111111111"), 409),
+    ] {
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/portfolios/query")
+                .set_json(serde_json::json!({
+                    "user_id": 7, "currency_id": "GRAM", "offset": offset, "version": version
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    }
+    assert!(matches!(
+        portfolio
+            .handle
+            .cached(market_portfolio::PortfolioQuery {
+                user_id: market_portfolio::UserId::new(7).unwrap(),
+                currency_id: "GRAM".into(),
+            })
+            .await,
+        Err(market_portfolio::PortfolioError::NotChecked)
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     for user in [
         "0",
@@ -208,18 +238,33 @@ async fn portfolio_rest_and_ws_share_inventory_progress_and_reconnect_cache() {
     assert_eq!(finite["data"]["version"], ready["valuation"]["version"]);
     assert_eq!(finite["data"]["items"], serde_json::json!([]));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/portfolios/7/refresh")
-                .set_json(serde_json::json!({"currency_id":"GRAM"}))
-                .to_request()
-        )
-        .await
-        .status(),
-        429
-    );
+    let cooldown = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/portfolios/7/refresh")
+            .set_json(serde_json::json!({"currency_id":"GRAM"}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(cooldown.status(), 429);
+    let seconds: u32 = cooldown
+        .headers()
+        .get("retry-after")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=300).contains(&seconds));
+    let http_error: serde_json::Value = test::read_body_json(cooldown).await;
+    assert_eq!(http_error["error"]["retry_after_ms"], seconds * 1000);
+    bid_filters::send(
+        &mut socket,
+        serde_json::json!({"type":"request","id":"cooldown","method":"portfolio.refresh","params":params}),
+    ).await;
+    let ws_error = bid_filters::frame(&mut socket, "cooldown", "error").await;
+    assert_eq!(ws_error["error"]["code"], "capacity_exceeded");
+    assert!(ws_error["error"]["retry_after_ms"].as_u64().unwrap() > 0);
     socket.close(None).await.unwrap();
     api_stop.cancel();
     job.await.unwrap().unwrap();
@@ -353,7 +398,10 @@ async fn large_portfolio_watch_stays_small_and_rest_ws_pages_share_global_filter
     assert_eq!(response.status(), 200);
     let rest: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(rest["items"].as_array().unwrap().len(), 100);
-    assert_eq!(rest["items"][0]["gift"]["gift"]["number"], 5900);
+    assert_eq!(rest["items"][0]["number"], 5900);
+    assert_eq!(rest["items"][0]["attributes"]["collection_id"], "gift");
+    assert!(rest["items"][0].get("gift").is_none());
+    assert!(rest["items"][0].get("resolved").is_none());
     assert_eq!(rest["selection"]["count"], 6000);
     bid_filters::send(
         &mut socket,
@@ -500,7 +548,7 @@ async fn alias_filtered_portfolio_pages_reject_changed_selection_without_recheck
             .configure(configure),
     )
     .await;
-    let mut query = serde_json::json!({"user_id":7,"currency_id":"GRAM","version":base,"filters":{"collection_id":"@tg.slug:One","models":["@name:Dogfather"]},"limit":100});
+    let mut query = serde_json::json!({"user_id":7,"currency_id":"GRAM","version":base,"filters":{"collection_id":"@slug:One","models":["@name:Dogfather"]},"limit":100});
     let first: serde_json::Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::post()
@@ -555,10 +603,7 @@ async fn alias_filtered_portfolio_pages_reject_changed_selection_without_recheck
     )
     .await;
     assert_ne!(changed["version"], first["version"]);
-    assert_ne!(
-        changed["items"][0]["gift"]["gift"]["number"],
-        first["items"][0]["gift"]["gift"]["number"]
-    );
+    assert_ne!(changed["items"][0]["number"], first["items"][0]["number"]);
     assert_eq!(calls.load(Ordering::SeqCst), initial_inventory_reads);
     drop(watch);
     portfolio.task.shutdown().await.unwrap();

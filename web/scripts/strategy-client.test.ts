@@ -10,8 +10,7 @@ const row = (id: string, revision = "r1"): ValuationStrategy => ({
   name: id,
   description: "description",
   input: { targets: ["selection"], period: "unsupported" },
-  documentation_url: `/guides/${id}`,
-  documentation_revision: revision,
+  documentation: { url: `/guides/${id}`, revision: revision },
   revision,
   display: { fields: [], evidence: [], note: "" },
 });
@@ -46,7 +45,7 @@ test("strategy metadata shares requests, survives one cancelled consumer and exp
   now = 60_000;
   const refreshed = client.list(signal());
   release([row("one", "r2")]);
-  assert.equal((await refreshed)[0].documentation_revision, "r2");
+  assert.equal((await refreshed)[0].documentation.revision, "r2");
   assert.equal(calls, 2);
 });
 

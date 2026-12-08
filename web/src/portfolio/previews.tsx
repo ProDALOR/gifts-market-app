@@ -7,11 +7,7 @@ import { GiftDetailsView } from "../previews/gift-details";
 import { useOrderValuation } from "../valuation/use-order-valuation";
 import { formatGiftNumber } from "../amount";
 import { CurrencySymbol, SharedIcon } from "../ui/icons";
-function RelationIcon({
-  relation,
-}: {
-  relation: PortfolioItem["gift"]["relation"];
-}) {
+function RelationIcon({ relation }: { relation: PortfolioItem["relation"] }) {
   return relation === "unverified" ? (
     <CurrencySymbol currency="GRAM" />
   ) : (
@@ -22,16 +18,21 @@ export function portfolioSubject(
   item: PortfolioItem,
   currency: string,
 ): ValuationSubject | undefined {
-  const g = item.resolved;
+  const g = item.attributes;
   return g
     ? {
         book: { collection_id: g.collection_id, currency_id: currency },
-        target: { kind: "gift", id: g.id, number: g.number, traits: g.traits },
+        target: {
+          kind: "gift",
+          id: item.id,
+          number: item.number,
+          traits: g.traits,
+        },
       }
     : undefined;
 }
 function modelMedia(item: PortfolioItem): GiftMedia | undefined {
-  const id = item.resolved?.traits.model;
+  const id = item.attributes?.traits.model;
   if (!id) return;
   const base = `/media/models/${encodeURIComponent(id)}`;
   return {
@@ -59,7 +60,7 @@ export function PortfolioDetails({
 }) {
   const gift = portfolioSubject(item, currency)!;
   const valuation = useOrderValuation(gift);
-  const relation = portfolioRelation(item.gift.relation);
+  const relation = portfolioRelation(item.relation);
   return (
     <GiftDetailsView
       subject={gift}
@@ -67,19 +68,19 @@ export function PortfolioDetails({
       notice={
         relation && (
           <p className="portfolio-ownership-note">
-            <RelationIcon relation={item.gift.relation} />
+            <RelationIcon relation={item.relation} />
             {relation.description}
           </p>
         )
       }
       collectionId={gift.book.collection_id}
       currency={currency}
-      collectionName={item.gift.gift.slug.split("-")[0]}
+      collectionName={item.slug.split("-")[0]}
       options={options}
       names={names}
       collectionPreview={collectionPreview}
       giftPreview={modelMedia(item)}
-      slug={item.gift.gift.slug}
+      slug={item.slug}
       close={close}
       share={share}
     />
@@ -107,17 +108,17 @@ export const PortfolioGiftCard = memo(function PortfolioGiftCard({
   total: number;
 }) {
   const gift = portfolioSubject(item, currency);
-  const relation = portfolioRelation(item.gift.relation);
+  const relation = portfolioRelation(item.relation);
   return (
     <GiftCardView
       subject={gift}
       options={options}
       collectionName={
-        names.get(item.resolved?.collection_id || "") ||
-        item.gift.gift.slug.split("-")[0]
+        names.get(item.attributes?.collection_id || "") ||
+        item.slug.split("-")[0]
       }
       media={modelMedia(item)}
-      identity={`#${formatGiftNumber(item.gift.gift.number)}`}
+      identity={`#${formatGiftNumber(item.number)}`}
       meta={
         relation && (
           <span
@@ -126,7 +127,7 @@ export const PortfolioGiftCard = memo(function PortfolioGiftCard({
             title={relation.description}
             aria-label={relation.description}
           >
-            <RelationIcon relation={item.gift.relation} />
+            <RelationIcon relation={item.relation} />
           </span>
         )
       }
@@ -141,15 +142,15 @@ export const PortfolioGiftCard = memo(function PortfolioGiftCard({
         gift ? (
           <button
             className="card-open"
-            aria-label={`View ${item.gift.gift.slug}`}
-            onClick={() => select(item.gift.gift.id)}
+            aria-label={`View ${item.slug}`}
+            onClick={() => select(item.id)}
             aria-haspopup="dialog"
           />
         ) : (
           <a
             className="card-open"
-            aria-label={`Open ${item.gift.gift.slug} in Telegram`}
-            href={`https://t.me/nft/${encodeURIComponent(item.gift.gift.slug)}`}
+            aria-label={`Open ${item.slug} in Telegram`}
+            href={`https://t.me/nft/${encodeURIComponent(item.slug)}`}
             target="_blank"
             rel="noreferrer"
           />

@@ -1,5 +1,5 @@
 import type { components } from "../gen/api";
-export type PortfolioPage = components["schemas"]["PortfolioPage"];
+export type PortfolioPage = components["schemas"]["PortfolioPageResponse"];
 export type PortfolioReadQuery = components["schemas"]["PortfolioReadQuery"];
 export type PortfolioRows = {
   items: PortfolioPage["items"];
@@ -44,7 +44,7 @@ export class PortfolioPager {
   constructor(private options: Options) {
     this.rows = options.initial ?? emptyRows();
     this.desired = Math.max(PAGE_SIZE, this.rows.items.length);
-    this.ids = new Set(this.rows.items.map((item) => item.gift.gift.id));
+    this.ids = new Set(this.rows.items.map((item) => item.id));
   }
   current() {
     return this.rows;
@@ -182,7 +182,7 @@ export class PortfolioPager {
         if (page.selection.count !== first.selection.count)
           throw new Error("Portfolio count changed within one version");
         for (const item of page.items) {
-          const id = item.gift.gift.id;
+          const id = item.id;
           if (addedIds.has(id) || (!reset && this.ids.has(id)))
             throw new Error("Portfolio pages contained duplicate gifts");
           addedIds.add(id);

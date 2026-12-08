@@ -275,12 +275,6 @@ pub enum ReadView {
     Latest {},
     Snapshot { id: Option<crate::ReadSnapshotId> },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
-pub struct ReleaseReadSnapshot {
-    pub snapshot: crate::ReadSnapshotId,
-}
 
 impl Default for ReadView {
     fn default() -> Self {

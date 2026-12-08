@@ -46,7 +46,7 @@ impl ValuationSnapshot {
         use crate::{ResolvedTarget as R, ValuationTarget as T};
         let collection = |id: &CollectionRef| -> Result<CollectionId> {
             match id {
-                market_gifts_hub::input::CatalogSelector::Ref(CatalogRef::Id(id)) => Ok(id.clone()),
+                CatalogRef::Id(id) => Ok(id.clone()),
                 _ => self.alias_catalog()?.collection(id).map_err(alias_status),
             }
         };

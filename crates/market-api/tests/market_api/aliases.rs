@@ -111,7 +111,7 @@ fn fixture() -> w::Page {
     data
 }
 fn query(source: &str, collection: Option<&str>) -> serde_json::Value {
-    serde_json::json!({"filters":{"collection_id":collection,"currency_id":"GRAM","venue_id":null,"models":[],"backdrops":["@tg:42"],"patterns":[],"number":null,"price":null},"source":source,"bid_match":if source=="bids"{"all"}else{"any"},"limit":100})
+    serde_json::json!({"filters":{"collection_id":collection,"currency_id":"GRAM","venue_id":null,"models":[],"backdrops":["@name:Black"],"patterns":[],"number":null,"price":null},"source":source,"bid_match":if source=="bids"{"all"}else{"any"},"limit":100})
 }
 #[actix_web::test]
 async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
@@ -134,7 +134,7 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
     let collection: serde_json::Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::get()
-            .uri("/collections/%40tg.slug%3AOne")
+            .uri("/collections/%40slug%3AOne")
             .to_request(),
     )
     .await;
@@ -158,6 +158,25 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
         .await
         .unwrap();
+    for legacy in ["@tg:42", "@partner:42"] {
+        let mut params = query("asks", Some("c1"));
+        params["filters"]["backdrops"] = serde_json::json!([legacy]);
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/orders/query")
+                .set_json(&params)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), 400);
+        bid_filters::send(
+            &mut socket,
+            serde_json::json!({"type":"request","id":"legacy","method":"orders.query","params":params}),
+        ).await;
+        let error = bid_filters::frame(&mut socket, "legacy", "error").await;
+        assert_eq!(error["error"]["code"], "invalid_query");
+    }
     for (source, expected) in [
         ("asks", vec!["ask2", "ask1"]),
         ("bids", vec!["bid2", "bid1"]),
@@ -209,7 +228,7 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
         .await;
         assert_eq!(next["data"][0]["id"], expected[1]);
     }
-    for selector in ["@slug:One", "@tg.slug:One"] {
+    for selector in ["@slug:One", "@name:One"] {
         let mut scoped = query("asks", Some(selector));
         scoped["filters"]["backdrops"] = serde_json::json!(["@name:Black"]);
         scoped["filters"]["models"] = serde_json::json!(["@name:dogfather"]);
@@ -225,9 +244,9 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
         let response: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(response["data"][0]["id"], "ask1");
     }
-    let mut scoped = query("asks", Some("@tg.slug:One"));
+    let mut scoped = query("asks", Some("@slug:One"));
     scoped["filters"]["models"] = serde_json::json!(["@name:Dogfather"]);
-    scoped["filters"]["patterns"] = serde_json::json!(["@tg:77"]);
+    scoped["filters"]["patterns"] = serde_json::json!(["@name:Crown"]);
     let value: serde_json::Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::post()
@@ -251,7 +270,7 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
         .status(),
         400
     );
-    let valuation = serde_json::json!({"currency_id":"GRAM","strategies":["ask_floor"],"target":{"kind":"selection","collection_id":"@tg.slug:One","criteria":{"models":["@name:Dogfather"],"backdrops":["@tg:42"]}}});
+    let valuation = serde_json::json!({"currency_id":"GRAM","strategies":["ask_floor"],"target":{"kind":"selection","collection_id":"@slug:One","criteria":{"models":["@name:Dogfather"],"backdrops":["@name:Black"]}}});
     let value: serde_json::Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::post()
@@ -264,8 +283,8 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
     assert_eq!(value["results"][0]["data"]["value"], "4");
     // Every valuation input resolves through the same typed alias boundary, with native output.
     for target in [
-        serde_json::json!({"kind":"gift_attributes","collection_id":"@tg.slug:One","traits":{"model":"@name:Dogfather","backdrop":"@tg:42","pattern":"@tg:77"}}),
-        serde_json::json!({"kind":"catalog","collection_ids":["@tg.slug:One"],"details":{"collection_id":"@tg.slug:One","pair":{"model_id":"@name:Dogfather","backdrop_id":"@tg:42"}}}),
+        serde_json::json!({"kind":"gift_attributes","collection_id":"@slug:One","traits":{"model":"@name:Dogfather","backdrop":"@name:Black","pattern":"@name:Crown"}}),
+        serde_json::json!({"kind":"catalog","collection_ids":["@slug:One"],"details":{"collection_id":"@slug:One","pair":{"model_id":"@name:Dogfather","backdrop_id":"@name:Black"}}}),
     ] {
         let request = serde_json::json!({"currency_id":"GRAM","strategies":[if target["kind"] == "catalog" {"catalog_floor"} else {"gift_floor"}],"target":target});
         let response = test::call_service(
@@ -302,10 +321,10 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
     let (mut catalog_socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
         .await
         .unwrap();
-    bid_filters::send(&mut catalog_socket,serde_json::json!({"type":"catalog.watch","id":"alias-catalog","collection_ids":["@tg.slug:One"]})).await;
+    bid_filters::send(&mut catalog_socket,serde_json::json!({"type":"catalog.watch","id":"alias-catalog","collection_ids":["@slug:One"]})).await;
     let manifest =
         bid_filters::frame(&mut catalog_socket, "alias-catalog", "catalog.versions").await;
-    assert!(manifest["versions"]["collections"]["@tg.slug:One"].is_string());
+    assert!(manifest["versions"]["collections"]["@slug:One"].is_string());
     let watch = query("asks", Some("@slug:One"));
     bid_filters::send(
         &mut socket,
@@ -336,8 +355,8 @@ async fn aliases_share_catalog_rest_ws_matching_and_global_history_ordering() {
     let changed_manifest =
         bid_filters::frame(&mut catalog_socket, "alias-catalog", "catalog.versions").await;
     assert_ne!(
-        changed_manifest["versions"]["collections"]["@tg.slug:One"],
-        manifest["versions"]["collections"]["@tg.slug:One"]
+        changed_manifest["versions"]["collections"]["@slug:One"],
+        manifest["versions"]["collections"]["@slug:One"]
     );
     let update = bid_filters::frame(&mut socket, "alias-live", "orders.changed").await;
     assert!(

@@ -245,8 +245,7 @@ mod tests {
     fn native_queries_compile_once_and_alias_feeds_share_canonical_selections() {
         let native = GiftOrderQuery::new(GiftFilters::new("gift".into(), "GRAM".into()));
         assert!(matches!(compile(native).unwrap().0, OrderQuery::Native(_)));
-        let mut query =
-            GiftOrderQuery::new(GiftFilters::new("@tg.slug:Gift".into(), "GRAM".into()));
+        let mut query = GiftOrderQuery::new(GiftFilters::new("@slug:Gift".into(), "GRAM".into()));
         query.filters.models = vec!["@name:B".into(), "@name:A".into(), "@name:B".into()];
         let first = compile(query.clone()).unwrap().0;
         assert!(matches!(first, OrderQuery::Aliased(_)));

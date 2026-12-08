@@ -2230,7 +2230,6 @@ name = "market-links"
 version = "0.1.0"
 dependencies = [
  "market-gifts",
- "market-gifts-hub",
  "percent-encoding",
  "serde",
  "serde_json",

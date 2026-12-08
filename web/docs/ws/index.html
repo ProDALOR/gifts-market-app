@@ -122,7 +122,7 @@
             <code>orders.query</code> and <code>POST /orders/query</code> share
             the query model. Paused views and history use finite queries with
             <code>view: {kind: "snapshot"}</code> and reuse the returned
-            snapshot ID; release it with <code>DELETE /orders/query</code>.
+            snapshot ID; release it with <code>DELETE /orders/snapshots/{id}</code>.
           </li>
           <li>
             A snapshot replaces subscribed state. Apply

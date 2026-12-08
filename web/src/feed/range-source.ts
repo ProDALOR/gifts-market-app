@@ -3,7 +3,7 @@ import { WatchedOrders } from "./watched-orders.ts";
 import { liveSocket } from "../live-socket.ts";
 import { request, ApiFailure, type OrderQuery } from "../market.ts";
 import type { components } from "../gen/api.ts";
-export type OrderData = components["schemas"]["OrderSnapshotResponse"];
+export type OrderData = components["schemas"]["OrderPageResponse"];
 export type Snapshot = components["schemas"]["OrderReadResponse"];
 export type Callbacks = {
   result: (result: OrderData, requested?: OrderData["range"]) => void;
@@ -96,7 +96,11 @@ export class LiveRanges {
           this.recovery = undefined;
           this.state.clear();
           this.callbacks.error(
-            new ApiFailure(frame.error.code, frame.error.message),
+            new ApiFailure(
+              frame.error.code,
+              frame.error.message,
+              frame.error.retry_after_ms ?? undefined,
+            ),
           );
         }
       },
@@ -123,10 +127,8 @@ export class LiveRanges {
   }
 }
 export const release = (snapshot: string) => {
-  void fetch("/orders/query", {
+  void fetch(`/orders/snapshots/${encodeURIComponent(snapshot)}`, {
     method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ snapshot }),
     keepalive: true,
   }).catch(() => {});
 };

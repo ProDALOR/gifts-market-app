@@ -15,8 +15,7 @@ const strategy: ValuationStrategy = {
   description: "Future calculation",
   input: { targets: ["gift"], period: "unsupported" },
   revision: "r1",
-  documentation_url: "/guide",
-  documentation_revision: "d1",
+  documentation: { url: "/guide", revision: "d1" },
   display: {
     fields: [
       {
@@ -46,7 +45,9 @@ const outcome = (data: unknown): Result =>
 test("discovered result rules hide redundant results and supply alternate titles", () => {
   const metadata: ValuationStrategy = {
     ...strategy,
-    result_display: {
+    display: {
+      ...strategy.display,
+      result: {
       path: "/basis",
       variants: [
         { value: "floor_only" },
@@ -54,6 +55,7 @@ test("discovered result rules hide redundant results and supply alternate titles
       ],
       hide_errors: true,
       compact: true,
+    },
     },
   };
   validateDefinitions([metadata]);

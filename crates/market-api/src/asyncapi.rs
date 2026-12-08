@@ -188,7 +188,7 @@ fn examples(name: &str) -> serde_json::Result<Vec<Value>> {
         "orders.snapshot" => serde_json::to_value(ServerFrame::OrdersSnapshot {
             id: &"orders.1".into(),
             sequence: 0,
-            data: OrderSnapshotResponse {
+            data: OrderPageResponse {
                 data: vec![],
                 range: crate::orders::OrderRangeResponse {
                     start: None,

@@ -93,10 +93,10 @@ pub(crate) async fn get(
 ) -> Result<HttpResponse> {
     let (target, kind) = path.into_inner().target()?;
     let Some(media) = media else {
-        return Ok(failure(MediaError::Unavailable));
+        return Err(failure(MediaError::Unavailable));
     };
     let Ok(_slot) = media.slots.try_acquire() else {
-        return Ok(failure(MediaError::Busy));
+        return Err(failure(MediaError::Busy));
     };
     let asset = match target {
         Target::Icon(icon) => media.cache.preview(icon.definition().document).await,
@@ -105,7 +105,7 @@ pub(crate) async fn get(
                 Ok(document) => {
                     market_media::DocumentId::new(document.get()).ok_or_else(ApiError::not_found)?
                 }
-                Err(error) => return Ok(error_response(error, None)),
+                Err(error) => return Err(with_media_retry(error)),
             };
             match kind {
                 MediaKind::Thumbnail => media.cache.get(MediaKey::thumbnail(document)).await,
@@ -117,7 +117,7 @@ pub(crate) async fn get(
     };
     let image = match asset {
         Ok(image) => image,
-        Err(error) => return Ok(failure(error)),
+        Err(error) => return Err(failure(error)),
     };
     let (mut response, unchanged) =
         crate::http::conditional(&request, image.etag(), "public,max-age=86400");
@@ -138,48 +138,33 @@ pub(crate) async fn get(
     }
 }
 
-fn failure(error: MediaError) -> HttpResponse {
-    let (code, message, retry) = match error {
+fn failure(error: MediaError) -> ApiError {
+    match error {
         MediaError::NotFound | MediaError::InvalidMedia => {
-            (ErrorCode::NotFound, "Gift media is unavailable", None)
+            ApiError::new(ErrorCode::NotFound, "Gift media is unavailable")
         }
-        MediaError::Busy => (ErrorCode::CapacityExceeded, "Media service is busy", None),
-        MediaError::RetryAfter(seconds) => (
-            ErrorCode::Unavailable,
+        MediaError::Busy => with_media_retry(ApiError::capacity("Media service is busy")),
+        MediaError::RetryAfter(seconds) => {
+            ApiError::unavailable("Gift media is temporarily unavailable")
+                .retry_in(std::time::Duration::from_secs(seconds))
+        }
+        MediaError::Unavailable => with_media_retry(ApiError::unavailable(
             "Gift media is temporarily unavailable",
-            Some(seconds),
-        ),
-        MediaError::Unavailable => (
-            ErrorCode::Unavailable,
-            "Gift media is temporarily unavailable",
-            None,
-        ),
-    };
-    error_response(
-        ApiError {
-            code,
-            message: message.into(),
-        },
-        retry,
-    )
+        )),
+    }
 }
-fn error_response(error: ApiError, retry: Option<u64>) -> HttpResponse {
-    use actix_web::ResponseError;
-    let retry = retry.or_else(|| {
-        matches!(
+
+fn with_media_retry(error: ApiError) -> ApiError {
+    if error.retry_after_ms.is_none()
+        && matches!(
             error.code,
             ErrorCode::CapacityExceeded | ErrorCode::Unavailable | ErrorCode::TimedOut
         )
-        .then_some(2)
-    });
-    let mut response = error.error_response();
-    if let Some(seconds) = retry {
-        response.headers_mut().insert(
-            header::RETRY_AFTER,
-            header::HeaderValue::from_str(&seconds.to_string()).unwrap(),
-        );
+    {
+        error.retry_in(std::time::Duration::from_secs(2))
+    } else {
+        error
     }
-    response
 }
 
 #[cfg(test)]

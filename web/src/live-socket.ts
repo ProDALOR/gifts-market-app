@@ -358,7 +358,11 @@ export class LiveSocket {
       if (operation.kind === "request") {
         if (value.type === "error")
           operation.finish(
-            new ApiFailure(value.error.code, value.error.message),
+            new ApiFailure(
+              value.error.code,
+              value.error.message,
+              value.error.retry_after_ms ?? undefined,
+            ),
           );
         else if (
           value.type === "result" &&

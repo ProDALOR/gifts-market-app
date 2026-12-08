@@ -243,8 +243,10 @@ async fn bid_matching_is_shared_by_rest_websocket_pagination_and_live_updates() 
         let release = test::call_service(
             &app,
             test::TestRequest::delete()
-                .uri("/orders/query")
-                .set_json(serde_json::json!({"snapshot":frozen["snapshot"]}))
+                .uri(&format!(
+                    "/orders/snapshots/{}",
+                    frozen["snapshot"].as_str().unwrap()
+                ))
                 .to_request(),
         )
         .await;

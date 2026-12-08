@@ -285,8 +285,7 @@ try {
     input: { targets: ["gift", "gift_attributes"], period: "unsupported" },
     name: "Fixture floor",
     description: "Discovered strategy description.",
-    documentation_url: "/__fixture_strategy.md",
-    documentation_revision: "r1",
+    documentation: { url: "/__fixture_strategy.md", revision: "r1" },
     revision: "r1",
     display: {
       fields: [
@@ -368,7 +367,7 @@ try {
               contentType: "text/markdown; charset=utf-8",
               body:
                 methodology +
-                `\n\nGuide revision ${strategyMetadata.documentation_revision}.\n` +
+                `\n\nGuide revision ${strategyMetadata.documentation.revision}.\n` +
                 "\n<script>window.guideExecuted=true</script>\n\n[Unsafe](javascript:alert(1))",
             },
       );
@@ -1065,7 +1064,7 @@ try {
     "Reopening details reuses rendered math without a new download",
   );
   await closeDetails();
-  strategyMetadata.documentation_revision = "r2";
+  strategyMetadata.documentation.revision = "r2";
   strategyMetadata.name = "Updated fixture floor";
   await page.clock.runFor(60_001);
   const abortedGuidesBefore = abortedGuides;

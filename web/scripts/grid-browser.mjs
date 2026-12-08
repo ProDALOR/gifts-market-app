@@ -330,13 +330,18 @@ try {
   let nextSnapshot = 0;
   const released = [];
   const frozenRequests = [];
+  await page.route("**/orders/snapshots/*", (route) => {
+    assert.equal(route.request().method(), "DELETE");
+    assert.equal(route.request().postData(), null);
+    const id = decodeURIComponent(
+      new URL(route.request().url()).pathname.split("/").at(-1),
+    );
+    released.push(id);
+    frozen.delete(id);
+    return route.fulfill({ status: 204 });
+  });
   await page.route("**/orders/query", (route) => {
     const body = route.request().postDataJSON();
-    if (route.request().method() === "DELETE") {
-      released.push(body.snapshot);
-      frozen.delete(body.snapshot);
-      return route.fulfill({ status: 204 });
-    }
     frozenRequests.push(body);
     const snapshot = body.view?.id ?? `snapshot.${++nextSnapshot}`;
     if (!frozen.has(snapshot)) frozen.set(snapshot, rows.slice());

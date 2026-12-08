@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-schema = ["dep:utoipa", "market-gifts/schema", "market-gifts-hub/schema"]
+schema = ["dep:utoipa", "market-gifts/schema"]
 
 [dependencies]
 market-gifts.workspace = true
-market-gifts-hub.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true

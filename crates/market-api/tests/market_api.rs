@@ -695,7 +695,7 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
             .get("SubscriptionStatus")
             .is_none()
     );
-    let snapshot = &schema["components"]["schemas"]["OrderSnapshotResponse"]["properties"];
+    let snapshot = &schema["components"]["schemas"]["OrderPageResponse"]["properties"];
     assert!(snapshot.get("data").is_some());
     assert!(snapshot.get("range").is_some());
     assert!(snapshot.get("next").is_none());
@@ -718,7 +718,7 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
                         !properties.contains_key("revision")
                             || matches!(
                                 path.split('/').nth(3),
-                                Some("StrategyResponse" | "StrategyOutcomeResponse")
+                                Some("StrategyDefinitionResponse" | "StrategyOutcomeResponse")
                             ),
                         "Operational revision at {path}"
                     );
@@ -738,9 +738,30 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
     }
     assert_app_facing(&schema, "");
     assert!(
-        schema["paths"]["/orders/query"]["delete"]["responses"]
+        schema["paths"]["/orders/snapshots/{id}"]["delete"]["responses"]
             .get("503")
             .is_some()
+    );
+    assert!(schema["paths"]["/orders/query"].get("delete").is_none());
+    assert!(
+        schema["paths"]["/orders/snapshots/{id}"]["delete"]
+            .get("requestBody")
+            .is_none()
+    );
+    assert!(
+        schema["components"]["schemas"]
+            .get("ReleaseReadSnapshot")
+            .is_none()
+    );
+    assert!(
+        schema["components"]["schemas"]
+            .get("InventoryValue")
+            .is_none()
+    );
+    assert!(
+        schema["components"]["schemas"]
+            .get("TelegramGiftDetails")
+            .is_none()
     );
     assert!(schema.get("x-read-limits").is_none());
     assert!(schema["paths"].get("/capabilities").is_none());
@@ -754,9 +775,9 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|variant| variant.to_string().contains("OrderSnapshotResponse"))
+        .find(|variant| variant.to_string().contains("OrderPageResponse"))
         .unwrap();
-    assert!(frame.to_string().contains("OrderSnapshotResponse"));
+    assert!(frame.to_string().contains("OrderPageResponse"));
 
     for name in [
         "ValuationErrorContext",
@@ -2838,8 +2859,10 @@ async fn unified_query_uses_source_defaults_one_key_and_explicit_snapshot_leases
     let response = test::call_service(
         &app,
         test::TestRequest::delete()
-            .uri("/orders/query")
-            .set_json(serde_json::json!({"snapshot":frozen["snapshot"]}))
+            .uri(&format!(
+                "/orders/snapshots/{}",
+                frozen["snapshot"].as_str().unwrap()
+            ))
             .to_request(),
     )
     .await;

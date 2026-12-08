@@ -8,12 +8,11 @@ export function selection(items) {
     count: items.length,
     priced: priced.length,
     unpriced: items.length - priced.length,
-    unverified: items.filter((item) => item.gift.relation === "unverified")
-      .length,
+    unverified: items.filter((item) => item.relation === "unverified").length,
     collections: [
       ...new Set(
         items.flatMap((item) =>
-          item.resolved ? [item.resolved.collection_id] : [],
+          item.attributes ? [item.attributes.collection_id] : [],
         ),
       ),
     ],
@@ -41,11 +40,11 @@ export function portfolioPage(report, params) {
     throw { code: "restart_read", message: "Portfolio changed" };
   const filters = params.filters || {};
   const items = report.valuation.items.filter((item) => {
-    const gift = item.resolved;
+    const gift = item.attributes;
     return (
       (!filters.collection_id ||
         gift?.collection_id === filters.collection_id) &&
-      (!filters.number || item.gift.gift.number === filters.number) &&
+      (!filters.number || item.number === filters.number) &&
       [
         ["models", "model"],
         ["backdrops", "backdrop"],
@@ -73,8 +72,7 @@ export function portfolioPage(report, params) {
         if (left !== right) return (left < right ? -1 : 1) * (asc ? 1 : -1);
       }
       return (
-        (a.gift.gift.number - b.gift.gift.number) *
-        (sort.startsWith("number") && !asc ? -1 : 1)
+        (a.number - b.number) * (sort.startsWith("number") && !asc ? -1 : 1)
       );
     });
   const offset = params.offset || 0,

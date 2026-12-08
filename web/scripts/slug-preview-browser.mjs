@@ -49,8 +49,7 @@ try {
           description: "Estimate",
           purpose: "estimate",
           revision: "r1",
-          documentation_revision: "d1",
-          documentation_url: "/guide",
+          documentation: { url: "/guide", revision: "d1" },
           input: {
             targets: ["gift", "gift_attributes"],
             period: "unsupported",

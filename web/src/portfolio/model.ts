@@ -1,7 +1,7 @@
 import type { components } from "../gen/api";
 import type { TraitFilters } from "../market";
-export type PortfolioState = components["schemas"]["PortfolioResponse"];
-export type PortfolioItem = components["schemas"]["InventoryValue"];
+export type PortfolioState = components["schemas"]["PortfolioSummaryResponse"];
+export type PortfolioItem = components["schemas"]["PortfolioItemResponse"];
 export const portfolioRelations = {
   hosted: { label: "Hosted", description: "Hosted on this Telegram profile." },
   unverified: {
@@ -9,7 +9,7 @@ export const portfolioRelations = {
     description: "On-chain",
   },
 };
-export function portfolioRelation(relation: PortfolioItem["gift"]["relation"]) {
+export function portfolioRelation(relation: PortfolioItem["relation"]) {
   return relation === "owned" ? undefined : portfolioRelations[relation];
 }
 export type PortfolioSort =

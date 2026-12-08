@@ -80,8 +80,11 @@ impl MiniAppApi {
 }
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TelegramConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bot_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
     pub auth_enabled: bool,
 }
@@ -91,10 +94,7 @@ pub struct SignIn {
     pub init_data: String,
 }
 fn unavailable() -> ApiError {
-    ApiError {
-        code: ErrorCode::Unavailable,
-        message: "Telegram sign-in is not configured".into(),
-    }
+    ApiError::new(ErrorCode::Unavailable, "Telegram sign-in is not configured")
 }
 #[utoipa::path(get,path="/telegram",tag="telegram",responses((status=200,body=TelegramConfig)))]
 pub async fn config(state: Option<web::Data<MiniAppApi>>) -> Result<web::Json<TelegramConfig>> {
@@ -119,14 +119,12 @@ pub async fn sign_in(
     if input.init_data.len() > 16 * 1024 {
         return Err(ApiError::invalid("Telegram sign-in data is too large"));
     }
-    let permit = state
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError {
-            code: ErrorCode::CapacityExceeded,
-            message: "Sign-in is busy. Please try again".into(),
-        })?;
+    let permit = state.slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            ErrorCode::CapacityExceeded,
+            "Sign-in is busy. Please try again",
+        )
+    })?;
     let input = input.into_inner();
     let session = tokio::task::spawn_blocking(move || {
         let _permit = permit;

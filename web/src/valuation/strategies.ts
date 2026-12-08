@@ -42,7 +42,7 @@ export function compatibleStrategies(
   );
 }
 export const guideKey = (strategy: ValuationStrategy) =>
-  JSON.stringify([strategy.documentation_url, strategy.documentation_revision]);
+  JSON.stringify([strategy.documentation.url, strategy.documentation.revision]);
 
 /** Gift previews include observed quotes without bringing back reference-only floor strategies. */
 export function previewStrategies(

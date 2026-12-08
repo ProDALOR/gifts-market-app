@@ -21,20 +21,27 @@ pub enum ErrorCode {
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u32>,
 }
 pub type Result<T> = std::result::Result<T, ApiError>;
 impl ApiError {
-    pub(crate) fn timed_out(message: impl Into<String>) -> Self {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
-            code: ErrorCode::TimedOut,
+            code,
             message: message.into(),
+            retry_after_ms: None,
         }
     }
+    pub(crate) fn retry_in(mut self, delay: std::time::Duration) -> Self {
+        self.retry_after_ms = Some(u32::try_from(delay.as_millis()).unwrap_or(u32::MAX).max(1));
+        self
+    }
+    pub(crate) fn timed_out(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::TimedOut, message)
+    }
     pub fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::InvalidQuery,
-            message: message.into(),
-        }
+        Self::new(ErrorCode::InvalidQuery, message)
     }
 }
 impl From<market_actors::error::DataError> for ApiError {
@@ -48,12 +55,12 @@ impl From<market_actors::error::DataError> for ApiError {
             DataErrorCode::Unavailable => ErrorCode::Unavailable,
             DataErrorCode::TimedOut => ErrorCode::TimedOut,
         };
-        let message = if matches!(code, ErrorCode::Unavailable) {
+        let message: String = if matches!(code, ErrorCode::Unavailable) {
             "Market data service is unavailable".into()
         } else {
             error.message().to_owned()
         };
-        Self { code, message }
+        Self::new(code, message)
     }
 }
 impl From<market_feed::FeedError> for ApiError {
@@ -65,10 +72,7 @@ impl From<market_feed::FeedError> for ApiError {
             F::Capacity => ErrorCode::CapacityExceeded,
             F::Stopped => ErrorCode::Unavailable,
         };
-        Self {
-            code,
-            message: error.to_string(),
-        }
+        Self::new(code, error.to_string())
     }
 }
 impl From<market_valuation::ValuationError> for ApiError {
@@ -85,12 +89,16 @@ impl From<market_valuation::ValuationError> for ApiError {
             V::UnsupportedStrategy => ErrorCode::InvalidQuery,
             V::UnsupportedTarget => ErrorCode::InvalidQuery,
         };
-        let message = if matches!(code, ErrorCode::Unavailable) {
+        let message: String = if matches!(code, ErrorCode::Unavailable) {
             "Market data service is unavailable".into()
         } else {
             error.message().into()
         };
-        Self { code, message }
+        let response = Self::new(code, message);
+        match error.retry_after() {
+            Some(delay) => response.retry_in(delay),
+            None => response,
+        }
     }
 }
 impl std::fmt::Display for ApiError {
@@ -117,7 +125,15 @@ impl ResponseError for ApiError {
         }
     }
     fn error_response(&self) -> HttpResponse {
-        HttpResponse::build(self.status_code()).json(ErrorResponse {
+        let mut response = HttpResponse::build(self.status_code());
+        response.insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"));
+        if let Some(delay) = self.retry_after_ms {
+            response.insert_header((
+                actix_web::http::header::RETRY_AFTER,
+                delay.div_ceil(1000).to_string(),
+            ));
+        }
+        response.json(ErrorResponse {
             error: self.clone(),
         })
     }
@@ -131,37 +147,22 @@ pub struct ErrorResponse {
 #[cfg(feature = "miniapp")]
 impl From<market_miniapp::auth::AuthError> for ApiError {
     fn from(error: market_miniapp::auth::AuthError) -> Self {
-        Self {
-            code: ErrorCode::Unauthorized,
-            message: error.to_string(),
-        }
+        Self::new(ErrorCode::Unauthorized, error.to_string())
     }
 }
 
 impl ApiError {
     pub fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::Unavailable,
-            message: message.into(),
-        }
+        Self::new(ErrorCode::Unavailable, message)
     }
     pub fn capacity(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::CapacityExceeded,
-            message: message.into(),
-        }
+        Self::new(ErrorCode::CapacityExceeded, message)
     }
     pub fn forbidden(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::Forbidden,
-            message: message.into(),
-        }
+        Self::new(ErrorCode::Forbidden, message)
     }
     pub fn not_found() -> Self {
-        Self {
-            code: ErrorCode::NotFound,
-            message: "Route not found".into(),
-        }
+        Self::new(ErrorCode::NotFound, "Route not found")
     }
 }
 pub(crate) fn configure_extractors(cfg: &mut actix_web::web::ServiceConfig, limit: usize) {
@@ -172,14 +173,13 @@ pub(crate) fn configure_extractors(cfg: &mut actix_web::web::ServiceConfig, limi
             .error_handler(|error, _| {
                 match error {
                     JsonPayloadError::Overflow { .. }
-                    | JsonPayloadError::OverflowKnownLength { .. } => ApiError {
-                        code: ErrorCode::PayloadTooLarge,
-                        message: "JSON payload exceeds the request limit".into(),
-                    },
-                    JsonPayloadError::ContentType => ApiError {
-                        code: ErrorCode::UnsupportedMediaType,
-                        message: "Expected application/json".into(),
-                    },
+                    | JsonPayloadError::OverflowKnownLength { .. } => ApiError::new(
+                        ErrorCode::PayloadTooLarge,
+                        "JSON payload exceeds the request limit",
+                    ),
+                    JsonPayloadError::ContentType => {
+                        ApiError::new(ErrorCode::UnsupportedMediaType, "Expected application/json")
+                    }
                     _ => ApiError::invalid("invalid JSON query"),
                 }
                 .into()
@@ -222,10 +222,7 @@ pub(crate) fn normalize<B: 'static>(
         500..=599 => ErrorCode::Internal,
         _ => ErrorCode::InvalidQuery,
     };
-    let error = ApiError {
-        code,
-        message: status.canonical_reason().unwrap_or("Request failed").into(),
-    };
+    let error = ApiError::new(code, status.canonical_reason().unwrap_or("Request failed"));
     let mut builder = HttpResponse::build(status);
     for (name, value) in response.headers() {
         if name != header::CONTENT_TYPE

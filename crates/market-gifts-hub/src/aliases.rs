@@ -1,5 +1,5 @@
-//! One pure resolver for native IDs, explicit source aliases and scoped name lookups.
-use crate::input::{CatalogSelector, CollectionRef, GiftFilters, SourceAlias};
+//! Resolves public gift references and groups shared traits by source identity.
+
 use crate::{BACKDROP, CollectionChoices, PATTERN};
 use market_gifts::*;
 use market_hub_protocol::wire as w;
@@ -18,24 +18,36 @@ pub fn aliases(values: &[w::ExternalId]) -> Vec<GiftAlias> {
     result.dedup();
     result
 }
-fn source_aliases(values: &[w::ExternalId]) -> Vec<SourceAlias> {
+fn telegram_keys(values: &[w::ExternalId]) -> impl Iterator<Item = String> + '_ {
     values
         .iter()
-        .filter_map(|a| SourceAlias::new(&a.namespace, &a.id).ok())
-        .collect()
+        .filter(|alias| {
+            alias.namespace == "tg"
+                && !alias.id.is_empty()
+                && alias.id.len() <= 252
+                && alias.id.trim() == alias.id
+                && !alias.id.chars().any(char::is_control)
+        })
+        .map(|alias| format!("@tg:{}", alias.id))
+}
+fn trait_alias_keys(values: &[w::ExternalId]) -> impl Iterator<Item = String> + '_ {
+    aliases(values)
+        .into_iter()
+        .map(|alias| alias.lookup_key())
+        .chain(telegram_keys(values))
 }
 #[derive(Clone)]
 struct Entry {
     id: String,
     name: String,
-    aliases: Vec<SourceAlias>,
+    aliases: Vec<GiftAlias>,
 }
 impl Entry {
     fn matches(&self, selector: &CollectionRef) -> bool {
         if let Some(id) = selector.as_id() {
             return self.id == id.as_str();
         }
-        if let CatalogSelector::Ref(CatalogRef::Name(name)) = selector
+        if let CatalogRef::Name(name) = selector
             && self.name.eq_ignore_ascii_case(name.as_str())
         {
             return true;
@@ -93,7 +105,7 @@ impl AliasCatalog {
                         Entry {
                             id: v.id.clone(),
                             name: v.name.clone(),
-                            aliases: source_aliases(&v.aliases),
+                            aliases: aliases(&v.aliases),
                         },
                         CollectionChoices::new(v).map_err(|_| {
                             AliasError::InvalidCatalog("invalid collection choices")
@@ -140,11 +152,7 @@ impl AliasCatalog {
                                 .into_iter()
                                 .map(|v| v.lookup_key()),
                         )
-                        .chain(
-                            source_aliases(&option.aliases)
-                                .into_iter()
-                                .map(|v| v.lookup_key()),
-                        );
+                        .chain(trait_alias_keys(&option.aliases));
                     for selector in selectors {
                         links += 1;
                         if links > 1_000_000 {
@@ -167,15 +175,11 @@ impl AliasCatalog {
         for option in options.iter().filter(|o| o.attribute_id == BACKDROP) {
             check()?;
             if let Some(palette) = crate::palette(option) {
-                for key in source_aliases(&option.aliases)
-                    .into_iter()
-                    .map(|a| a.lookup_key())
-                    .chain(
-                        GiftAlias::new("name", option.name.clone())
-                            .ok()
-                            .map(|a| a.lookup_key()),
-                    )
-                {
+                for key in trait_alias_keys(&option.aliases).chain(
+                    GiftAlias::new("name", option.name.clone())
+                        .ok()
+                        .map(|a| a.lookup_key()),
+                ) {
                     if palettes
                         .get(&key)
                         .is_some_and(|previous| previous != &palette)
@@ -210,9 +214,7 @@ impl AliasCatalog {
             let name_entries = name
                 .as_ref()
                 .and_then(|name| result.lookup.get(&(kind, name.lookup_key())));
-            let source = source_aliases(&option.aliases)
-                .into_iter()
-                .find(|a| a.namespace() == "tg" && !result.conflicts.contains(&a.lookup_key()));
+            let source = telegram_keys(&option.aliases).find(|key| !result.conflicts.contains(key));
             let safe = |alias: &GiftAlias| {
                 !result.conflicts.contains(&alias.lookup_key())
                     && result
@@ -229,7 +231,7 @@ impl AliasCatalog {
                             && name_entries.is_some_and(|entries| {
                                 source
                                     .as_ref()
-                                    .and_then(|a| result.lookup.get(&(kind, a.lookup_key())))
+                                    .and_then(|key| result.lookup.get(&(kind, key.clone())))
                                     .is_some_and(|source| source == entries)
                             })
                     })
@@ -298,7 +300,7 @@ impl AliasCatalog {
         &self,
         kind: GiftTraitKind,
         collection: Option<&CollectionId>,
-        selectors: &[CatalogSelector<I>],
+        selectors: &[CatalogRef<I>],
     ) -> Result<Vec<String>, AliasError> {
         if selectors.is_empty() {
             return Ok(vec![]);
@@ -445,10 +447,10 @@ mod tests {
     fn aliases_are_scoped_by_kind_and_models_require_a_collection() {
         let (items, options) = fixture();
         let catalog = AliasCatalog::new(&items, &options).unwrap();
-        let mut filters = GiftFilters::new("@tg.slug:oNe".into(), "GRAM".into());
+        let mut filters = GiftFilters::new("@slug:oNe".into(), "GRAM".into());
         filters.models = vec!["@name:dogfather".into()];
-        filters.backdrops = vec!["@tg:42".into()];
-        filters.patterns = vec!["@tg:42".into()];
+        filters.backdrops = vec!["@name:Black".into()];
+        filters.patterns = vec!["@name:Crown".into()];
         let native = catalog.filters(&filters).unwrap();
         assert_eq!(native.collection_id.unwrap().as_str(), "c1");
         assert_eq!(native.models[0].as_str(), "m1");
@@ -551,7 +553,7 @@ mod tests {
         options.push(duplicate);
         let catalog = AliasCatalog::new(&items, &options).unwrap();
         let mut filters = GiftFilters::new("c1".into(), "GRAM".into());
-        filters.models = vec!["@tg:101".into()];
+        filters.models = vec!["@name:Dogfather".into()];
         assert!(
             catalog
                 .filters(&filters)
@@ -562,12 +564,12 @@ mod tests {
         filters.models = vec!["m1".into()];
         assert!(catalog.filters(&filters).is_ok());
         filters.models.clear();
-        filters.backdrops = vec!["@tg:missing".into()];
+        filters.backdrops = vec!["@name:missing".into()];
         assert!(catalog.filters(&filters).is_err());
         assert!(BackdropRef::new("@malformed").is_err());
         items[1].aliases = items[0].aliases.clone();
         let catalog = AliasCatalog::new(&items, &options).unwrap();
-        assert!(catalog.collection(&"@tg.slug:One".into()).is_err());
+        assert!(catalog.collection(&"@slug:One".into()).is_err());
     }
     #[test]
     fn catalog_preparation_honors_cancellation_before_building_shared_indexes() {
@@ -603,11 +605,10 @@ mod tests {
         assert_eq!(catalog.backdrops.len(), 2);
         assert!(catalog.backdrops.iter().all(|v| v.aliases.is_empty()));
         let mut filters = GiftFilters::new("c1".into(), "GRAM".into());
-        filters.backdrops = vec!["@tg:42".into()];
+        filters.backdrops = vec!["@name:Black".into()];
         assert!(catalog.filters(&filters).is_ok());
         filters.collection_id = None;
         assert!(catalog.filters(&filters).is_err());
-        filters.backdrops = vec!["@name:Black".into()];
         assert_eq!(
             catalog.filters(&filters),
             Err(AliasError::ConflictingBackdrop)
@@ -629,7 +630,7 @@ mod typed_errors {
         );
         let mut filters: GiftFilters = GiftFilters::new("unused".into(), "GRAM".into());
         filters.collection_id = None;
-        filters.patterns = vec!["@tg:42".into()];
+        filters.patterns = vec!["@name:Crown".into()];
         assert_eq!(
             catalog.filters(&filters),
             Err(AliasError::UnknownTrait(GiftTraitKind::Pattern))

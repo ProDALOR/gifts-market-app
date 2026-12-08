@@ -147,21 +147,28 @@ pub struct OrderRangeResponse<'a> {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OrderReadResponse<'a> {
     #[serde(flatten)]
-    pub orders: OrderSnapshotResponse<'a>,
+    pub page: OrderPageResponse<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<&'a market_gifts::ReadSnapshotId>,
 }
 /// Ordered rows and the exact coverage reconciled by this result.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct OrderSnapshotResponse<'a> {
+pub struct OrderPageResponse<'a> {
     pub data: Vec<OrderedOrderResponse<'a>>,
     #[schema(value_type=market_gifts::OrderRange)]
     pub range: OrderRangeResponse<'a>,
 }
-impl<'a> From<&'a market_actors::OrderResult> for OrderSnapshotResponse<'a> {
-    fn from(result: &'a market_actors::OrderResult) -> Self {
+impl<'a> OrderPageResponse<'a> {
+    pub(crate) fn new(
+        result: &'a market_actors::OrderResult,
+        rates: &market_rates::RateSeries,
+    ) -> Self {
         Self {
-            data: result.data.iter().map(Into::into).collect(),
+            data: result
+                .data
+                .iter()
+                .map(|row| OrderedOrderResponse::from(row).with_rates(rates))
+                .collect(),
             range: OrderRangeResponse {
                 start: result.range.start.as_ref(),
                 end: result.range.end.as_ref(),
@@ -169,22 +176,16 @@ impl<'a> From<&'a market_actors::OrderResult> for OrderSnapshotResponse<'a> {
         }
     }
 }
-impl<'a> From<&'a market_actors::OrderRead> for OrderReadResponse<'a> {
-    fn from(read: &'a market_actors::OrderRead) -> Self {
+
+impl<'a> OrderReadResponse<'a> {
+    pub(crate) fn new(
+        read: &'a market_actors::OrderRead,
+        rates: &market_rates::RateSeries,
+    ) -> Self {
         Self {
-            orders: (&read.result).into(),
+            page: OrderPageResponse::new(&read.result, rates),
             snapshot: read.snapshot.as_ref(),
         }
-    }
-}
-impl OrderSnapshotResponse<'_> {
-    pub(crate) fn with_rates(mut self, rates: &market_rates::RateSeries) -> Self {
-        self.data = self
-            .data
-            .into_iter()
-            .map(|row| row.with_rates(rates))
-            .collect();
-        self
     }
 }
 #[derive(Debug, Serialize, ToSchema)]
@@ -212,7 +213,7 @@ mod tests {
             },
             snapshot: Some(id.to_owned().try_into().unwrap()),
         };
-        let response = OrderReadResponse::from(&read);
+        let response = OrderReadResponse::new(&read, &market_rates::RateSeries::default());
         assert!(std::ptr::eq(
             response.snapshot.unwrap(),
             read.snapshot.as_ref().unwrap()
@@ -225,10 +226,13 @@ mod tests {
         );
         read.snapshot = None;
         assert!(
-            serde_json::to_value(OrderReadResponse::from(&read))
-                .unwrap()
-                .get("snapshot")
-                .is_none()
+            serde_json::to_value(OrderReadResponse::new(
+                &read,
+                &market_rates::RateSeries::default()
+            ))
+            .unwrap()
+            .get("snapshot")
+            .is_none()
         );
     }
 

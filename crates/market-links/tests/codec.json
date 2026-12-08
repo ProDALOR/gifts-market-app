@@ -16,8 +16,8 @@
   },
   {
     "name": "legacy",
-    "query": "collection=%40tg.slug%3AGift&currency=GRAM&filters=%7B%22models%22%3A%5B%22%40name%3AA%7CB%22%2C%22native%2C%2B%25%22%2C%22%40name%3ALiteral+%252C%22%5D%2C%22backdrops%22%3A%5B%22%40tg%3A42%22%5D%2C%22patterns%22%3A%5B%22%40partner%3Av2%3A123%22%5D%7D",
-    "line": "c=@tg.slug:Gift|m=@name:A%7CB,native%2C%2B%25,@name:Literal%20%252C|b=@tg:42|s=@partner:v2:123"
+    "query": "collection=%40slug%3AGift&currency=GRAM&filters=%7B%22models%22%3A%5B%22%40name%3AA%7CB%22%2C%22native%2C%2B%25%22%2C%22%40name%3ALiteral+%252C%22%5D%2C%22backdrops%22%3A%5B%22%40name%3ABlack%22%5D%2C%22patterns%22%3A%5B%22%40slug%3ACrown%22%5D%7D",
+    "line": "c=@slug:Gift|m=@name:A%7CB,native%2C%2B%25,@name:Literal%20%252C|b=@name:Black|s=@slug:Crown"
   },
   {
     "name": "readable-wins",

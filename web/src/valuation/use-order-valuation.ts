@@ -248,7 +248,7 @@ export function useOrderValuation(
           if (error instanceof ApiFailure && error.code === "invalid_query")
             strategyClient.invalidate();
           if (error instanceof ApiFailure && retryableCode(error.code))
-            retrySoon();
+            retrySoon(error.retryAfterMs);
           setState((previous) => ({
             ...(previous.key === key ? previous : { key }),
             pending: false,

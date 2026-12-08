@@ -366,10 +366,10 @@ mod typed_targets {
     #[test]
     fn input_targets_keep_the_existing_json_but_resolved_targets_cannot_contain_aliases() {
         for input in [
-            serde_json::json!({"kind":"selection","collection_id":"@tg.slug:One","criteria":{"models":["@name:Model"],"backdrops":[],"patterns":[]}}),
-            serde_json::json!({"kind":"gift_attributes","collection_id":"@tg.slug:One","traits":{"model":"@tg:123","backdrop":"@name:Black","pattern":"@tg:42"}}),
-            serde_json::json!({"kind":"catalog","collection_ids":["@tg.slug:One"],"details":{"collection_id":"@tg.slug:One","pair":{"model_id":"@name:Model","backdrop_id":"@tg:42"}}}),
-            serde_json::json!({"kind":"gift","gift":{"collection_id":"@tg.slug:One","number":7}}),
+            serde_json::json!({"kind":"selection","collection_id":"@slug:One","criteria":{"models":["@name:Model"],"backdrops":[],"patterns":[]}}),
+            serde_json::json!({"kind":"gift_attributes","collection_id":"@slug:One","traits":{"model":"@name:Model","backdrop":"@name:Black","pattern":"@name:Crown"}}),
+            serde_json::json!({"kind":"catalog","collection_ids":["@slug:One"],"details":{"collection_id":"@slug:One","pair":{"model_id":"@name:Model","backdrop_id":"@name:Black"}}}),
+            serde_json::json!({"kind":"gift","gift":{"collection_id":"@slug:One","number":7}}),
         ] {
             let target: ValuationTarget = serde_json::from_value(input.clone()).unwrap();
             assert_eq!(serde_json::to_value(&target).unwrap(), input);

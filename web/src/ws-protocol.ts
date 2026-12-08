@@ -38,6 +38,14 @@ const id = (value: unknown) =>
   text(value) && /^[A-Za-z0-9_.-]{1,64}$/.test(value);
 const integer = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const retryHint = (value: unknown) =>
+  value === undefined ||
+  (typeof value === "number" && integer(value) && value <= 0xffff_ffff);
+const failure = (value: unknown) =>
+  record(value) &&
+  text(value.code) &&
+  text(value.message) &&
+  retryHint(value.retry_after_ms);
 const marketStatus = (value: unknown) =>
   oneOf(value, ["available", "delayed", "unavailable"]);
 const traits = (value: unknown) =>
@@ -135,14 +143,7 @@ function valuationReport(d: unknown) {
         row.revision.length <= 64 &&
         !Object.hasOwn(row, "display") &&
         ((record(row.data) && !Object.hasOwn(row, "error")) ||
-          (record(row.error) &&
-            text(row.error.code) &&
-            text(row.error.message) &&
-            (row.error.retry_after_ms === undefined ||
-              (typeof row.error.retry_after_ms === "number" &&
-                integer(row.error.retry_after_ms) &&
-                row.error.retry_after_ms <= 0xffff_ffff)) &&
-            !Object.hasOwn(row, "data"))),
+          (failure(row.error) && !Object.hasOwn(row, "data"))),
     ) &&
     new Set(d.results.map((row) => record(row) && row.strategy)).size ===
       d.results.length
@@ -281,16 +282,21 @@ const portfolioSelection = (s: unknown) =>
   Array.isArray(s.collections) &&
   s.collections.every(text) &&
   (s.total == null || money(s.total));
-function portfolioItem(item: unknown) {
+function portfolioItem(item: unknown): item is { id: string } {
   return (
     record(item) &&
-    record(item.gift) &&
-    oneOf(item.gift.relation, ["owned", "hosted", "unverified"]) &&
-    record(item.gift.gift) &&
-    text(item.gift.gift.id) &&
-    text(item.gift.gift.slug) &&
-    integer(item.gift.gift.number) &&
-    (item.resolved == null || gift(item.resolved)) &&
+    !Object.hasOwn(item, "gift") &&
+    !Object.hasOwn(item, "resolved") &&
+    oneOf(item.relation, ["owned", "hosted", "unverified"]) &&
+    text(item.id) &&
+    text(item.slug) &&
+    typeof item.number === "number" &&
+    integer(item.number) &&
+    item.number <= 0xffff_ffff &&
+    (item.attributes == null ||
+      (record(item.attributes) &&
+        text(item.attributes.collection_id) &&
+        traits(item.attributes.traits))) &&
     (item.estimate == null || money(item.estimate))
   );
 }
@@ -304,11 +310,7 @@ function portfolioPage(p: unknown) {
     Array.isArray(p.items) &&
     p.items.length <= 100 &&
     p.items.every(portfolioItem) &&
-    new Set(
-      p.items.map(
-        (item) => (item as { gift: { gift: { id: string } } }).gift.gift.id,
-      ),
-    ).size === p.items.length
+    new Set(p.items.map((item) => item.id)).size === p.items.length
   );
 }
 function portfolio(d: unknown) {
@@ -398,9 +400,8 @@ export function parseFrame(raw: unknown): LiveFrame {
     case "command_error":
     case "error":
       valid =
+        failure(value.error) &&
         record(value.error) &&
-        text(value.error.code) &&
-        text(value.error.message) &&
         !Object.hasOwn(value.error, "details");
       break;
     case "market.status":
@@ -484,9 +485,7 @@ export function parseFrame(raw: unknown): LiveFrame {
                         record(item) &&
                         (item.data != null
                           ? valuationReport(item.data) && item.error == null
-                          : record(item.error) &&
-                            text(item.error.code) &&
-                            text(item.error.message)),
+                          : failure(item.error)),
                     )
                   : value.method === "valuation.query"
                     ? valuationReport(d)

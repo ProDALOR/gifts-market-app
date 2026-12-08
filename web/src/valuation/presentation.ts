@@ -47,6 +47,10 @@ export function validateDefinitions(rows: ValuationStrategy[]) {
       !["required", "unsupported"].includes(row.input.period) ||
       Object.hasOwn(row, "targets") ||
       Object.hasOwn(row, "requires_period") ||
+      !record(row.documentation) ||
+      !text(row.documentation.url) ||
+      !text(row.documentation.revision) ||
+      !row.documentation.revision ||
       !record(display) ||
       !text(display.note) ||
       !Array.isArray(display.fields) ||
@@ -56,7 +60,7 @@ export function validateDefinitions(rows: ValuationStrategy[]) {
       new Set(display.fields.map((f) => f?.id)).size !== display.fields.length
     )
       throw new Error("Invalid valuation presentation definition");
-    const rules = row.result_display;
+    const rules = display.result;
     if (
       rules !== undefined &&
       (!record(rules) ||
@@ -150,7 +154,7 @@ export function presentResult(
     throw new Error("Valuation strategy definition changed");
   const error = "error" in result ? result.error : undefined;
   const data: unknown = "data" in result ? result.data : undefined;
-  const rules = strategy.result_display;
+  const rules = strategy.display.result;
   const variant = rules?.variants.find(
     (variant) => variant.value === pointer(data, rules.path),
   );

@@ -86,14 +86,12 @@ pub(crate) async fn read_orders(
         None => crate::http::json(body),
     })
 }
-#[utoipa::path(delete,path="/orders/query",tag="Orders",summary="Release a frozen read",request_body=market_gifts::ReleaseReadSnapshot,responses((status=204,description="Released or already expired"),(status=400,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+#[utoipa::path(delete,path="/orders/snapshots/{id}",tag="Orders",summary="Release a frozen read",params(("id"=market_gifts::ReadSnapshotId,Path)),responses((status=204,description="Released or already expired"),(status=400,body=ErrorResponse),(status=503,body=ErrorResponse)))]
 pub(crate) async fn release_read(
     state: web::Data<MarketApi>,
-    query: web::Json<market_gifts::ReleaseReadSnapshot>,
+    id: web::Path<market_gifts::ReadSnapshotId>,
 ) -> Result<HttpResponse> {
-    state
-        .release_read_snapshot(query.into_inner().snapshot)
-        .await?;
+    state.release_read_snapshot(id.into_inner()).await?;
     Ok(HttpResponse::NoContent().finish())
 }
 
@@ -126,11 +124,8 @@ pub(crate) fn configure_with_limit(cfg: &mut web::ServiceConfig, json_bytes: usi
     .route("/readyz", web::get().to(ready))
     .route("/catalog", web::get().to(catalog))
     .route("/collections/{id}", web::get().to(collection))
-    .service(
-        web::resource("/orders/query")
-            .route(web::post().to(read_orders))
-            .route(web::delete().to(release_read)),
-    )
+    .service(web::resource("/orders/query").route(web::post().to(read_orders)))
+    .service(web::resource("/orders/snapshots/{id}").route(web::delete().to(release_read)))
     .route("/valuations/query", web::post().to(valuation))
     .route("/valuations/batch", web::post().to(valuation_batch))
     .service(

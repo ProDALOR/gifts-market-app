@@ -50,8 +50,7 @@ test("discovered quote strategies appear alongside estimates without adding refe
     revision: "r1",
     input: { targets: ["gift_attributes"], period: "unsupported" },
     display: fixtureDisplay("best_bid"),
-    documentation_url: "/guide",
-    documentation_revision: "d1",
+    documentation: { url: "/guide", revision: "d1" },
   });
   const rows = [
     metadata("renamed_quote", "quote"),

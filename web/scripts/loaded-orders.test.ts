@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LoadedOrders } from "../src/feed/loaded-orders.ts";
 import type { components } from "../src/gen/api.ts";
-type Window = components["schemas"]["OrderSnapshotResponse"];
+type Window = components["schemas"]["OrderPageResponse"];
 const row = (id: number, rank = id): Window["data"][number] => ({
   id: String(id),
   key: `${String(rank * 1000).padStart(16, "0")}:${String(id).padStart(16, "0")}`,

@@ -112,8 +112,7 @@ const server = await createServer({
                   name: "Matching asks",
                   description: "Fixture",
                   input: { targets: ["selection"], period: "unsupported" },
-                  documentation_url: "/guide",
-                  documentation_revision: "1",
+                  documentation: { url: "/guide", revision: "1" },
                 },
                 {
                   purpose: "quote",
@@ -126,8 +125,7 @@ const server = await createServer({
                     targets: ["selection", "gift", "gift_attributes"],
                     period: "unsupported",
                   },
-                  documentation_url: "/guide",
-                  documentation_revision: "1",
+                  documentation: { url: "/guide", revision: "1" },
                 },
               ]),
             );

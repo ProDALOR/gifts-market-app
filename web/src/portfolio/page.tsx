@@ -56,7 +56,7 @@ import {
 import type { PortfolioFilters, PortfolioItem } from "./model";
 import { PortfolioRefreshButton } from "./refresh-button";
 import "./portfolio.css";
-const keyOf = (item: PortfolioItem) => item.gift.gift.id;
+const keyOf = (item: PortfolioItem) => item.id;
 const initialFilters: PortfolioFilters = {
   collection: "",
   traits: {},
@@ -299,7 +299,7 @@ function PortfolioView({
       setSelected(undefined);
   }, [selectedId, selected, portfolio.ready, rows.loading, rows.version]);
   const selectedCollection =
-    selected?.resolved?.collection_id || filters.collection;
+    selected?.attributes?.collection_id || filters.collection;
   const demanded = useMemo(
     () => [selectedCollection, ...previewIds].filter(Boolean),
     [selectedCollection, previewIds],
@@ -351,7 +351,7 @@ function PortfolioView({
             ...items.slice(Math.max(start, anchor), end),
             ...items.slice(start, Math.max(start, anchor)),
           ].flatMap((item) =>
-            item.resolved ? [item.resolved.collection_id] : [],
+            item.attributes ? [item.attributes.collection_id] : [],
           ),
         ),
       ];
@@ -742,7 +742,7 @@ function PortfolioView({
                     currency={currency}
                     options={catalog.previewOptions}
                     names={catalog.names}
-                    selected={selectedId === item.gift.gift.id}
+                    selected={selectedId === item.id}
                     select={setSelected}
                     position={index + 1}
                     total={summary?.count ?? 0}
@@ -793,7 +793,7 @@ function PortfolioView({
           </section>
         </main>
         <BackToTop target={controls} blocked={!!selected || ownerOpen} />
-        {selected?.resolved && (
+        {selected?.attributes && (
           <PortfolioDetails
             item={selected}
             currency={currency}

@@ -1,9 +1,6 @@
 //! Public navigation targets. No actor, session, report-cache or Telegram-client dependency.
 use crate::*;
 use market_gifts::*;
-use market_gifts_hub::input::{
-    BackdropRef, CatalogSelector, CollectionRef, GiftFilters, ModelRef, PatternRef,
-};
 use serde::{Deserialize, Serialize};
 pub type PortfolioLink = PortfolioTarget<CollectionRef, ModelRef, BackdropRef, PatternRef>;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -463,8 +460,7 @@ impl Target {
             return Self::from_query(&format!(
                 "t={}&{args}",
                 if portfolio { "portfolio" } else { "market" }
-            ))
-            .and_then(Self::public_text);
+            ));
         }
         let mut params = std::collections::BTreeMap::<String, String>::new();
         let mut groups = Vec::new();
@@ -573,35 +569,6 @@ impl Target {
         for (k, v) in params {
             encoded.append_pair(&k, &v);
         }
-        Self::from_query(&encoded.finish())?.public_text()
+        Self::from_query(&encoded.finish())
     }
-    fn public_text(self) -> Result<Self> {
-        let public = match &self {
-            Self::Market { selection } => public_refs(
-                selection.filters.collection_id.as_ref(),
-                &selection.filters.models,
-                &selection.filters.backdrops,
-                &selection.filters.patterns,
-            ),
-            Self::Portfolio { target } => public_refs(
-                target.filters.collection_id.as_ref(),
-                &target.filters.models,
-                &target.filters.backdrops,
-                &target.filters.patterns,
-            ),
-            _ => true,
-        };
-        if public { Ok(self) } else { Err(invalid()) }
-    }
-}
-fn public_refs(
-    c: Option<&CollectionRef>,
-    m: &[ModelRef],
-    b: &[BackdropRef],
-    p: &[PatternRef],
-) -> bool {
-    fn public<I>(r: &CatalogSelector<I>) -> bool {
-        matches!(r, CatalogSelector::Ref(_))
-    }
-    c.is_none_or(public) && m.iter().all(public) && b.iter().all(public) && p.iter().all(public)
 }

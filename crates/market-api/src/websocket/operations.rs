@@ -153,6 +153,7 @@ fn progress_only(
 ) -> bool {
     previous.user_id == current.user_id
         && previous.inventory == current.inventory
+        && previous.version == current.version
         && match (&previous.valuation, &current.valuation) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -178,15 +179,12 @@ async fn portfolio_watch(
             let frame = if progress {
                 ServerFrame::PortfolioProgress {
                     id: &key.id,
-                    refresh_id: source.refresh_id,
-                    progress: &source.progress,
-                    refresh_after: source.refresh_after,
-                    error: source.error.as_deref(),
+                    refresh: source.as_ref().into(),
                 }
             } else {
                 ServerFrame::PortfolioSnapshot {
                     id: &key.id,
-                    data: crate::portfolio::PortfolioResponse::from(source.as_ref()),
+                    data: crate::portfolio::PortfolioSummaryResponse::from(source.as_ref()),
                 }
             };
             serde_json::to_writer(writer, &frame)
@@ -204,7 +202,7 @@ async fn portfolio_watch(
             _ = context.cancel.cancelled() => return End::Cancelled,
             result = watch.changed() => match result {
                 Ok(value) => value,
-                Err(error) => return context.fail(ApiError::unavailable(error.to_string())).await,
+                Err(error) => return context.fail(error.into()).await,
             },
         };
     }
@@ -271,7 +269,7 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                             writer,
                             &ServerFrame::Result(ApiResult::PortfolioQuery {
                                 id: &id,
-                                data: &data,
+                                data: crate::portfolio::PortfolioPageResponse::from(&data),
                             }),
                         )
                     })
@@ -286,7 +284,9 @@ async fn request(market: &MarketApi, context: &OperationContext, query: ApiReque
                             writer,
                             &ServerFrame::Result(ApiResult::PortfolioRefresh {
                                 id: &id,
-                                data: crate::portfolio::PortfolioResponse::from(data.as_ref()),
+                                data: crate::portfolio::PortfolioSummaryResponse::from(
+                                    data.as_ref(),
+                                ),
                             }),
                         )
                     })

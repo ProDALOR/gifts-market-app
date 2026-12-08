@@ -87,20 +87,11 @@ const models = [
     },
   ];
 const item = (number) => ({
-  gift: {
-    gift: {
-      id: String(number),
-      slug: `Gift-${number}`,
-      number,
-      collection: "1",
-      model: "2",
-      backdrop: 3,
-    },
-    relation: number === 2 ? "unverified" : number === 3 ? "hosted" : "owned",
-  },
-  resolved: {
-    id: String(number),
-    number,
+  id: String(number),
+  slug: `Gift-${number}`,
+  number,
+  relation: number === 2 ? "unverified" : number === 3 ? "hosted" : "owned",
+  attributes: {
     collection_id: "gift",
     traits: { model: "model", backdrop: "back", pattern: "symbol" },
   },
@@ -265,8 +256,7 @@ try {
               period: "unsupported",
             },
             display: fixtureDisplay("gift_floor"),
-            documentation_url: "/guide",
-            documentation_revision: "r1",
+            documentation: { url: "/guide", revision: "r1" },
           },
           {
             id: "best_bid",
@@ -279,8 +269,7 @@ try {
               period: "unsupported",
             },
             display: fixtureDisplay("best_bid"),
-            documentation_url: "/guide",
-            documentation_revision: "r1",
+            documentation: { url: "/guide", revision: "r1" },
           },
         ],
       }),
@@ -534,7 +523,10 @@ try {
     assert.equal(await recheck.isDisabled(), true);
     assert.equal(await recheck.getAttribute("aria-busy"), "false");
     assert.match(await recheck.getAttribute("title"), /Recheck available in/);
-    assert.equal(await page.locator(".portfolio-content [role=alert]").count(), 0);
+    assert.equal(
+      await page.locator(".portfolio-content [role=alert]").count(),
+      0,
+    );
     assert.equal(pageReads.length, 0);
     assert.equal(refreshCount, 0);
     report = state(7, 700);
@@ -1258,12 +1250,9 @@ try {
     report = state(7, 6000, 3);
     report.valuation.items[1] = {
       ...item(2),
-      gift: {
-        ...item(2).gift,
-        gift: { ...item(2).gift.gift, slug: "OtherGift-2", collection: "2" },
-      },
-      resolved: {
-        ...item(2).resolved,
+      slug: "OtherGift-2",
+      attributes: {
+        ...item(2).attributes,
         collection_id: "other",
         traits: { model: "other-model", backdrop: "other-back" },
       },
