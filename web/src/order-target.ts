@@ -1,10 +1,21 @@
-import type { Order } from "./market.ts";
+import type { Order, ValuationResponse } from "./market.ts";
 
 type Gift = Extract<Order["target"], { kind: "gift" }>;
 export type PreviewOrder = Pick<Order, "target"> & Partial<Pick<Order, "kind">>;
 export type ValuationSubject = PreviewOrder & {
   book: Pick<Order["book"], "collection_id" | "currency_id">;
 };
+export function resolvedGiftSubject(
+  target: ValuationResponse["target"] | undefined,
+  currency: string,
+): ValuationSubject | undefined {
+  if (target?.kind !== "gift") return;
+  const { collection_id, id, number, traits } = target.gift;
+  return {
+    book: { collection_id, currency_id: currency },
+    target: { kind: "gift", id, number, traits },
+  };
+}
 const single = (ids: readonly string[]) =>
   ids.length === 1 ? ids[0] : undefined;
 

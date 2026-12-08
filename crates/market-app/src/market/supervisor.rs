@@ -110,7 +110,6 @@ impl TaskSupervisor {
     ) -> Result<()> {
         self.spawn_work(task, work, true)
     }
-    #[cfg(feature = "bot")]
     pub fn spawn_optional(
         &self,
         task: TaskKind,

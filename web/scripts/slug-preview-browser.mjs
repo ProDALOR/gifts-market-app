@@ -42,7 +42,9 @@ try {
   const errors = [],
     queries = [],
     salesQueries = [],
-    cancelled = [];
+    cancelled = [],
+    watched = [],
+    collectionReads = [];
   let held, pendingSales;
   let failSimilar = true;
   page.on("pageerror", (error) => errors.push(error.message));
@@ -93,10 +95,26 @@ try {
       contentType: "text/markdown",
     }),
   );
+  await page.route("**/telegram", (route) => route.fulfill({ json: {} }));
+  await page.route("**/catalog", (route) =>
+    route.fulfill({ json: { collections: [], venues: [], currencies: [], books: [] } }),
+  );
+  await page.route((url) => url.pathname.startsWith("/collections/"), (route) => {
+    collectionReads.push(new URL(route.request().url()).pathname);
+    return route.fulfill({
+      json: {
+        collection: { id: "c", name: "Catalog gift", slug: "Gift", preview: null },
+        models: [{ id: "m", name: "Catalog model", media: null }],
+        backdrops: [{ id: "b", name: "Catalog backdrop" }],
+        patterns: [],
+      },
+    });
+  });
   await page.routeWebSocket("**/ws", (socket) => {
     socket.send(JSON.stringify({ type: "market.status", status: "available" }));
     socket.onMessage((message) => {
       const command = JSON.parse(String(message));
+      if (command.type.endsWith(".watch")) watched.push(command.type);
       if (command.type === "cancel") {
         cancelled.push(command.id);
         return;
@@ -211,7 +229,7 @@ try {
                   traits: { model: "m", backdrop: "b" },
                 },
               },
-              currency_id: "GRAM",
+              currency_id: command.params.currency_id,
               evaluated_at: new Date().toISOString(),
               stale: false,
               results: [
@@ -377,9 +395,56 @@ try {
     .click();
   await page.waitForTimeout(200);
   assert.equal(await page.locator("dialog").count(), 0);
+  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  const mark = queries.length;
+  const startSales = salesQueries.length;
+  const startWatches = watched.length;
+  let directoryReads = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/catalog") directoryReads++;
+  });
+  await page.goto(`${origin}/gift`);
+  const input = page.getByRole("textbox", { name: "Telegram gift link" });
+  await input.fill("https://not-telegram.test/nft/Gift-42");
+  await page.getByRole("button", { name: "Open gift", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: "Enter a Telegram gift link" }).waitFor();
+  assert.equal(queries.length, mark, "invalid input sends no request");
+  await input.fill("https://t.me/nft/Gift-00042?source=chat");
+  await page.getByRole("button", { name: "Open gift", exact: true }).click();
+  await page.getByRole("heading", { name: "Catalog gift #42" }).waitFor();
+  assert.equal(new URL(page.url()).pathname, "/gift/Gift-42");
+  assert.equal(queries[mark].params.target.gift, "Gift-42");
+  assert.deepEqual(collectionReads, ["/collections/c"]);
+  assert.equal(directoryReads, 0, "a gift does not load the market catalog");
+  assert.equal(await page.locator("dialog, .market-shell, .app-navigation").count(), 0);
+  assert.ok(!watched.slice(startWatches).some((type) => ["orders.watch", "catalog.watch"].includes(type)));
+  assert.equal(salesQueries.length, startSales, "history waits until opened");
+  for (const width of [320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await page.locator(".gift-page").evaluate(
+      (el) => el.scrollWidth <= el.clientWidth,
+    ));
+  }
+  await page.locator(".detail-sales summary").click();
+  await page.locator(".detail-sales").getByText("#42", { exact: true }).waitFor();
+  assert.equal(salesQueries.length, startSales + 1);
+  const market = page.getByRole("link", { name: "Open Market", exact: true });
+  assert.equal(
+    new URL(await market.getAttribute("href"), origin).searchParams.get("f"),
+    "c=c",
+  );
+  await market.click();
+  await page.waitForURL(`${origin}/?*`);
+  await page.goBack();
+  await page.getByRole("heading", { name: "Catalog gift #42" }).waitFor();
+  await page.goto(`${origin}/?tgWebAppStartParam=gift-Gift-43__currency-XTR`);
+  await page.getByRole("heading", { name: "Catalog gift #43" }).waitFor();
+  assert.equal(new URL(page.url()).pathname, "/gift/Gift-43");
+  assert.equal(new URL(page.url()).search, "?currency=XTR");
+  assert.equal(queries.at(-1).params.currency_id, "XTR");
   assert.deepEqual(errors, []);
   console.log(
-    "Slug preview: mobile, desktop, sale scopes, cache, USD, cancellation and calculation popup passed",
+    "Slug previews: modal and standalone layouts, Telegram links, scoped requests, sales, cache, USD and cancellation passed",
   );
 } finally {
   await browser?.close();

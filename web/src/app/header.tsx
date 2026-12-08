@@ -12,7 +12,7 @@ import { CurrencyPicker } from "../ui/pickers";
 import { selectionAt } from "../market-selection";
 import { pathRoute, portfolioUser } from "./routes";
 import { useSession } from "./session";
-import { useNavigation } from "./navigation";
+import { AppLink, useNavigation } from "./navigation";
 
 /** All pages share the same currency and account entry point. */
 export function AppHeader({
@@ -88,6 +88,16 @@ export function AppHeader({
         <BrandMark animated />
       )}
       <div className="header-actions">
+        {route.page === "market" && !returnTo && (
+          <AppLink
+            page="gift"
+            className="header-action"
+            aria-label="Open a Telegram gift link"
+            title="Open a Telegram gift link"
+          >
+            <SharedIcon name="current_gift" />
+          </AppLink>
+        )}
         <CurrencyPicker
           currencies={currencies}
           value={currency}

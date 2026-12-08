@@ -15,6 +15,7 @@ import {
 } from "./navigation-helpers.ts";
 import { telegramLink } from "../src/telegram.ts";
 import type { TelegramContext } from "../src/telegram.ts";
+import { giftSlugFromInput } from "../src/valuation/slug.ts";
 const context = (start: string): TelegramContext => ({
   initData: "",
   app: { initDataUnsafe: { start_param: start } } as TelegramContext["app"],
@@ -119,6 +120,51 @@ test("gift launches canonicalize public selection once without keeping launch cr
     "closing a gift must survive navigation and reload",
   );
 });
+test("standalone gift links resolve independently of the last market and Telegram launch state", () => {
+  const root = "https://market.test";
+  const last = { href: "/?collection=Other", scrollTop: 500 };
+  const direct = initialLocation(
+    context("portfolio-123"),
+    new URL("/gift/MythMask-52692/?currency=XTR&tgWebAppData=private", root),
+    null,
+    last,
+  );
+  assert.deepEqual(direct.route, { page: "gift", slug: "MythMask-52692", index: 0 });
+  assert.equal(direct.href, "/gift/MythMask-52692?currency=XTR");
+  assert.equal(direct.scrollTop, 0);
+  assert.equal(lastViewHref(new URL(direct.href, root)), undefined);
+
+  const launch = initialLocation(
+    context("gift-MythMask-52692__currency-XTR"),
+    new URL("/", root),
+    null,
+    last,
+  );
+  assert.equal(launch.href, direct.href);
+  const old = initialLocation(
+    context(""),
+    new URL("/#gift=MythMask-52692&f=&currency=XTR", root),
+    null,
+  );
+  assert.equal(old.href, direct.href);
+  assert.equal(pathRoute("/gift/MythMask-0").invalidGift, true);
+});
+test("gift lookup accepts Telegram gift URLs and rejects unrelated or malformed inputs", () => {
+  for (const value of [
+    " MythMask-052692 ",
+    "t.me/nft/MythMask-52692",
+    "https://telegram.me/nft/MythMask-52692?x=1#source",
+  ]) assert.equal(giftSlugFromInput(value), "MythMask-52692");
+  for (const value of [
+    "https://t.me.evil.test/nft/MythMask-52692",
+    "https://t.me@evil.test/nft/MythMask-52692",
+    "https://t.me:444/nft/MythMask-52692",
+    "https://t.me/not-a-gift",
+    "https://t.me/nft/MythMask-52692/extra",
+    "MythMask-0",
+    "MythMask-4294967296",
+  ]) assert.equal(giftSlugFromInput(value), undefined, value);
+});
 test("portfolio routes and identities reject invalid or lossy identifiers", () => {
   for (const value of [
     "0",
@@ -203,7 +249,7 @@ test("portfolio message links restore owner currency filters and sorting while e
       new URL("https://market.test/?gift=Gift-7"),
       null,
     ).route.page,
-    "market",
+    "gift",
   );
   assert.equal(
     initialLocation(

@@ -35,7 +35,7 @@ function temporaryResultError(result: ValuationResponse["results"][number]) {
 /** One request/response model for concrete gifts and complete bid conditions. */
 export function useOrderValuation(
   input:
-    ValuationSubject | { slug: string; collection: string; currency: string },
+    ValuationSubject | { slug: string; collection?: string; currency: string },
 ) {
   const order = "target" in input ? input : undefined;
   const lookup = "slug" in input ? input : undefined;
@@ -151,14 +151,15 @@ export function useOrderValuation(
             throw new Error("Invalid best-bid valuation response");
         }
         const resolved = report.target;
-        const matches =
-          resolved.kind !== "catalog" &&
-          (resolved.kind === "gift"
-            ? resolved.gift.collection_id
-            : resolved.collection_id) === book.collection_id &&
-          (lookup
-            ? resolved.kind === "gift" && sameSlug(resolved.slug, lookup.slug)
-            : criteria
+        const matches = lookup
+          ? resolved.kind === "gift" &&
+            sameSlug(resolved.slug, lookup.slug) &&
+            (!lookup.collection ||
+              resolved.gift.collection_id === lookup.collection)
+          : resolved.kind !== "gift" &&
+            resolved.kind !== "catalog" &&
+            resolved.collection_id === book.collection_id &&
+            (criteria
               ? resolved.kind === "selection" &&
                 target.kind === "selection" &&
                 sameCriteria(resolved.criteria, target.criteria)

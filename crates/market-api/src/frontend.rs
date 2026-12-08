@@ -71,6 +71,10 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
     .service(
         web::resource([
             "/",
+            "/gift",
+            "/gift/",
+            "/gift/{slug}",
+            "/gift/{slug}/",
             "/feed",
             "/feed/",
             "/portfolio",
@@ -123,7 +127,13 @@ mod tests {
                 .configure(configure),
         )
         .await;
-        for path in ["/feed", "/feed/"] {
+        for path in [
+            "/feed",
+            "/feed/",
+            "/gift",
+            "/gift/MythMask-52692?currency=XTR",
+            "/gift/MythMask-52692/",
+        ] {
             let response =
                 test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
             assert_eq!(response.status(), StatusCode::OK);

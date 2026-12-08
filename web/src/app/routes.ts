@@ -13,10 +13,13 @@ import {
 } from "../activity/selection.ts";
 import { portfolioFiltersFromParams } from "../portfolio/links.ts";
 import type { LastView } from "./last-view.ts";
-export type Page = "market" | "feed" | "portfolio" | "profile";
+import { giftPagePath, giftSlugFromInput } from "../valuation/slug.ts";
+export type Page = "market" | "feed" | "portfolio" | "profile" | "gift";
 export type Route = {
   page: Page;
   user?: number;
+  slug?: string;
+  invalidGift?: boolean;
   index: number;
   returnTo?: Page;
 };
@@ -24,10 +27,12 @@ export const returnPage = (value: unknown): Page | undefined =>
   value === "market" ||
   value === "feed" ||
   value === "portfolio" ||
-  value === "profile"
+  value === "profile" ||
+  value === "gift"
     ? value
     : undefined;
-export function pagePath(page: Page, user?: number) {
+export function pagePath(page: Page, user?: number, slug?: string) {
+  if (page === "gift") return giftPagePath(slug);
   if (page === "feed") return "/feed";
   if (page === "portfolio") return `/portfolio${user ? `/${user}` : ""}`;
   return page === "profile" ? "/profile" : "/";
@@ -39,6 +44,14 @@ export const portfolioUser = (value: unknown) => {
   return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 };
 export function pathRoute(path: string): Omit<Route, "index"> {
+  const gift = /^\/gift(?:\/([^/]+))?\/?$/.exec(path);
+  if (gift) {
+    const slug = gift[1] && giftSlugFromInput(gift[1]);
+    return {
+      page: "gift",
+      ...(slug ? { slug } : gift[1] ? { invalidGift: true } : {}),
+    };
+  }
   if (/^\/feed\/?$/.test(path)) return { page: "feed" };
   if (/^\/profile\/?$/.test(path)) return { page: "profile" };
   const match = /^\/portfolio(?:\/(\d+))?\/?$/.exec(path);
@@ -51,6 +64,7 @@ const pageKeys = {
   feed: activitySelectionKeys,
   portfolio: new Set(["currency", "f", "collection", "filters", "sort"]),
   profile: new Set(["currency"]),
+  gift: new Set(["currency"]),
 };
 function pageParams(page: Page, params: URLSearchParams) {
   return page === "market"
@@ -63,6 +77,7 @@ function pageParams(page: Page, params: URLSearchParams) {
 /** Persist a public page and its filters, independently of launch data and history state. */
 export function lastViewHref(url: URL): string | undefined {
   const route = pathRoute(url.pathname);
+  if (route.page === "gift") return;
   const path = pagePath(route.page, route.user);
   if (url.pathname !== path) return;
   try {
@@ -119,6 +134,20 @@ export function initialLocation(
   if (launch?.type === "portfolio")
     route = { page: "portfolio", user: launch.target.user_id };
   if (launch?.type === "feed") route = { page: "feed" };
+  const directGift = direct.get("gift");
+  const unscopedGift =
+    route.page === "market" &&
+    !direct.get("f") &&
+    !direct.has("collection") &&
+    !direct.has("filters") &&
+    directGift
+      ? giftSlugFromInput(directGift)
+      : undefined;
+  if (launch?.type === "gift" || unscopedGift)
+    route = {
+      page: "gift",
+      slug: launch?.type === "gift" ? launch.slug : unscopedGift,
+    };
   const saved = savedView(url, last);
   const resume =
     saved &&
@@ -140,7 +169,10 @@ export function initialLocation(
   const params = pageParams(route.page, restored);
   const currency = direct.get("currency") || params.get("currency") || "GRAM";
   if (route.page !== "market") params.set("currency", currency);
-  const href = selectionHref(pagePath(route.page, route.user), params);
+  const href = selectionHref(
+    pagePath(route.page, route.user, route.slug),
+    params,
+  );
   return {
     route: {
       ...route,

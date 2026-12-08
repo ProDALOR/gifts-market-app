@@ -13,6 +13,7 @@ import {
 } from "./activity/selection.ts";
 import type { ActivityChoice } from "./activity/selection.ts";
 import { readableLaunch, readableLaunchParams } from "./launch-codec.ts";
+import { giftPagePath } from "./valuation/slug.ts";
 export type PortfolioLink = {
   user_id: number;
   currency_id: string;
@@ -239,14 +240,22 @@ export function targetWebsiteUrl(target: Target, origin: string): string {
     throw Error("Invalid app URL");
   const p = targetParams(target);
   p.delete("t");
+  if (target.type === "gift") {
+    url.pathname =
+      url.pathname.replace(/\/$/, "") + giftPagePath(p.get("gift")!);
+    const selectedCurrency = p.get("currency")!;
+    url.search = selectedCurrency === "GRAM"
+      ? ""
+      : new URLSearchParams({ currency: selectedCurrency }).toString();
+    url.hash = "";
+    return url.href;
+  }
   if (target.type === "portfolio") {
     url.pathname = `${url.pathname.replace(/\/$/, "")}/portfolio/${target.target.user_id}`;
     p.delete("user");
   } else if (target.type === "feed") {
     url.pathname = `${url.pathname.replace(/\/$/, "")}/feed`;
   }
-  // An explicit attribute scope prevents Telegram launch state leaking into a direct gift URL.
-  if (target.type === "gift") p.set("f", "");
   url.search = "";
   url.hash = p.toString();
   return url.href;

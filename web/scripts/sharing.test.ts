@@ -172,7 +172,7 @@ test("an older inline bridge can fall back to a complete target URL", async () =
   );
   await controller.share(gift);
   const url = new URL(new URL(links[0]).searchParams.get("url")!);
-  assert.equal(new URLSearchParams(url.hash.slice(1)).get("gift"), "Gift-123");
+  assert.equal(url.pathname, "/gift/Gift-123");
   assert.equal(controller.current().error, "");
 });
 

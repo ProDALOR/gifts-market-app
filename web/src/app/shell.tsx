@@ -4,6 +4,7 @@ import type { TelegramContext } from "../telegram";
 import { FeedPage } from "../activity/page";
 import { PortfolioPage } from "../portfolio/page";
 import { ProfilePage } from "../profile/page";
+import { GiftPage } from "../previews/gift-page";
 import { NavigationProvider } from "./navigation";
 import { SessionProvider } from "./session";
 import { appearance, applyAppearance } from "./appearance";
@@ -37,13 +38,19 @@ export function AppShell({
       <CatalogProvider>
         <NavigationProvider context={context} startAt={startAt}>
           {(route) => (
-            <Fragment key={`${route.page}:${route.user ?? ""}:${route.index}`}>
+            <Fragment key={`${route.page}:${route.user ?? route.slug ?? ""}:${route.index}`}>
               {route.page === "market" ? (
                 market
               ) : route.page === "feed" ? (
                 <FeedPage context={context} />
               ) : route.page === "portfolio" ? (
                 <PortfolioPage context={context} initialUser={route.user} />
+              ) : route.page === "gift" ? (
+                <GiftPage
+                  context={context}
+                  slug={route.slug}
+                  invalid={route.invalidGift}
+                />
               ) : (
                 <ProfilePage context={context} />
               )}

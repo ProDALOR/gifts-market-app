@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from "react";
 import type { CatalogOption, GiftMedia } from "../market";
-import type { ValuationSubject } from "../order-target";
+import { resolvedGiftSubject, type ValuationSubject } from "../order-target";
 import { useOrderValuation } from "../valuation/use-order-valuation";
 import { GiftDetailsView } from "../previews/gift-details";
 
@@ -28,21 +28,9 @@ export function SlugDetails({
 }) {
   const state = useOrderValuation({ slug, collection, currency });
   const resolved = state.report?.target;
-  const gift = resolved?.kind === "gift" ? resolved.gift : undefined;
-  const subject = useMemo<ValuationSubject | undefined>(
-    () =>
-      gift
-        ? {
-            book: { collection_id: gift.collection_id, currency_id: currency },
-            target: {
-              kind: "gift",
-              id: gift.id,
-              number: gift.number,
-              traits: gift.traits,
-            },
-          }
-        : undefined,
-    [gift, currency],
+  const subject = useMemo(
+    () => resolvedGiftSubject(resolved, currency),
+    [resolved, currency],
   );
   useEffect(() => {
     onGift(subject);
@@ -52,7 +40,7 @@ export function SlugDetails({
     <GiftDetailsView
       subject={subject}
       valuation={state}
-      collectionId={gift?.collection_id || collection}
+      collectionId={subject?.book.collection_id || collection}
       currency={currency}
       collectionName={slug.split("-")[0]}
       options={options}

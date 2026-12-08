@@ -242,6 +242,19 @@ impl Target {
     }
     pub fn website_url(&self, origin: &url::Url) -> Result<url::Url> {
         let mut url = crate::codec::website_base(origin)?;
+        if let Self::Gift { slug, currency_id } = self {
+            url.set_path(&format!(
+                "{}/gift/{slug}",
+                origin.path().trim_end_matches('/')
+            ));
+            url.set_query(None);
+            url.set_fragment(None);
+            if currency_id.as_str() != "GRAM" {
+                url.query_pairs_mut()
+                    .append_pair("currency", currency_id.as_str());
+            }
+            return Ok(url);
+        }
         let query = self.query()?;
         let mut p = url::form_urlencoded::parse(query.as_bytes())
             .filter(|(k, _)| k != "t")
@@ -258,9 +271,6 @@ impl Target {
         let mut params = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in p {
             params.append_pair(&k, &v);
-        }
-        if matches!(self, Self::Gift { .. }) {
-            params.append_pair("f", "");
         }
         url.set_query(None);
         url.set_fragment(Some(&params.finish()));
@@ -306,6 +316,12 @@ impl Target {
             Ok(p)
         }
         let mut params = source(url.query())?;
+        if let Some((_, slug)) = url.path().trim_end_matches('/').rsplit_once("/gift/") {
+            return Ok(Self::Gift {
+                slug: GiftSlug::new(slug).map_err(|_| invalid())?,
+                currency_id: currency(params.get("currency").map_or("GRAM", String::as_str))?,
+            });
+        }
         let fragment = source(url.fragment())?;
         let attributes = ["f", "collection", "filters"]
             .iter()

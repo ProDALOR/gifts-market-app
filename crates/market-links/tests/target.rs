@@ -25,6 +25,24 @@ fn targets_use_the_same_queries_launches_and_inline_text_as_the_gui() {
     }
 }
 #[test]
+fn standalone_gift_links_round_trip_with_optional_currency() {
+    let origin = url::Url::parse("https://app.example/base/?old=1#stale").unwrap();
+    for (currency, suffix) in [("GRAM", ""), ("XTR", "?currency=XTR")] {
+        let target = Target::parse_text(&format!("MythMask-52692 {currency}"), 7).unwrap();
+        let url = target.website_url(&origin).unwrap();
+        assert_eq!(
+            url.as_str(),
+            format!("https://app.example/base/gift/MythMask-52692{suffix}")
+        );
+        assert_eq!(Target::from_url(&url).unwrap(), target);
+    }
+    let old = url::Url::parse("https://app.example/#gift=MythMask-52692&f=&currency=XTR").unwrap();
+    assert_eq!(
+        Target::from_url(&old).unwrap(),
+        Target::parse_text("MythMask-52692 XTR", 7).unwrap()
+    );
+}
+#[test]
 fn retired_launches_are_rejected() {
     for payload in [
         "t_dD1naWZ0JmdpZnQ9R2lmdC0x",

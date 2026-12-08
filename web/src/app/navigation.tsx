@@ -29,6 +29,7 @@ import {
 import type { Page, Route } from "./routes";
 import { lastViewKey, readLastView, writeLastView } from "./last-view";
 import type { LastView } from "./last-view";
+import { giftPagePath } from "../valuation/slug";
 export type { Page } from "./routes";
 type Memory = Map<string, unknown>;
 type Navigation = {
@@ -37,6 +38,7 @@ type Navigation = {
   setCurrency: (value: string) => void;
   go: (page: Page, user?: number, replace?: boolean) => void;
   openMarket: (selection: MarketSelection) => void;
+  openGift: (slug: string) => void;
   href: (page: Page, user?: number) => string;
   memory: Memory;
   rememberLocation: () => void;
@@ -80,6 +82,7 @@ export function NavigationProvider({
     feed: "/feed",
     portfolio: "/portfolio",
     profile: "/profile",
+    gift: "/gift",
     [initial.current.route.page]: initial.current.href,
   });
   const scrolls = useRef(
@@ -88,7 +91,8 @@ export function NavigationProvider({
   const restoring = useRef<number | undefined>(initial.current.scrollTop);
   const persisted = useRef<LastView | undefined>(undefined);
   const pageScrolls = useRef(new Map<string, number>());
-  const pageKey = (value: Route) => `${value.page}:${value.user ?? ""}`;
+  const pageKey = (value: Route) =>
+    `${value.page}:${value.user ?? value.slug ?? ""}`;
   const current = useRef(route);
   current.current = route;
   const backs = useRef<{ close: () => void; priority: number }[]>([]);
@@ -179,6 +183,7 @@ export function NavigationProvider({
       if (
         next.page === current.current.page &&
         next.user === current.current.user &&
+        next.slug === current.current.slug &&
         !replace &&
         !returnTo
       )
@@ -212,7 +217,9 @@ export function NavigationProvider({
       const url = new URL(
         page === "portfolio" && user != null
           ? pagePath(page, user)
-          : urls.current[page],
+          : page === "gift"
+            ? giftPagePath()
+            : urls.current[page],
         location.origin,
       );
       url.searchParams.set("currency", currency);
@@ -232,6 +239,14 @@ export function NavigationProvider({
       );
     },
     [navigate],
+  );
+  const openGift = useCallback(
+    (slug: string) => {
+      const url = new URL(giftPagePath(slug), location.origin);
+      url.searchParams.set("currency", currency);
+      navigate(url);
+    },
+    [currency, navigate],
   );
   useEffect(() => {
     const previous = history.scrollRestoration;
@@ -308,13 +323,15 @@ export function NavigationProvider({
       cancelAnimationFrame(frame);
       stop();
     };
-  }, [route.index, route.page, route.user, saveView]);
+  }, [route.index, route.page, route.user, route.slug, saveView]);
   const href = useCallback(
     (page: Page, user?: number) => {
       const url = new URL(
         page === "portfolio" && user != null
           ? pagePath(page, user)
-          : urls.current[page],
+          : page === "gift"
+            ? giftPagePath()
+            : urls.current[page],
         location.origin,
       );
       url.searchParams.set("currency", currency);
@@ -331,6 +348,7 @@ export function NavigationProvider({
       setCurrency,
       go,
       openMarket,
+      openGift,
       href,
       memory,
       rememberLocation,
@@ -341,6 +359,7 @@ export function NavigationProvider({
       currency,
       go,
       openMarket,
+      openGift,
       href,
       memory,
       rememberLocation,

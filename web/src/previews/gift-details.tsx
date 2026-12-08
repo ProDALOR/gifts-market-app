@@ -49,11 +49,11 @@ export function GiftDetailsView({
   giftPreview?: GiftMedia;
   removed?: boolean;
   notice?: ReactNode;
-  close: () => void;
+  close?: () => void;
   share?: (slug: string, currency: string) => void;
   label?: string;
 }) {
-  useBackgroundPlaybackSuspension(true);
+  useBackgroundPlaybackSuspension(!!close);
   const state = valuation;
   const selected = subject;
   const criteria = selected && criteriaPresentation(selected);
@@ -108,9 +108,10 @@ export function GiftDetailsView({
         ]
       : []),
   ];
+  const Title = close ? "h2" : "h1";
   const caption = (
     <div className="detail-caption">
-      <h2 id="detail-title">
+      <Title id="detail-title">
         {names.get(collectionId) || collectionName}
         {selectedSerial && (
           <>
@@ -118,21 +119,12 @@ export function GiftDetailsView({
             <span>#{selectedSerial}</span>
           </>
         )}
-      </h2>
+      </Title>
       {model && <p>{model}</p>}
     </div>
   );
-  return (
-    <Modal
-      close={close}
-      className={`detail${criteria ? " detail-criteria" : ""}`}
-      label={label}
-      closeLabel="Close details"
-      viewportClose
-      swipeToClose
-      scrollKey={slug ?? JSON.stringify([collectionId, selected?.target])}
-      describedBy="detail-title"
-    >
+  const content = (
+    <>
       <div
         className={`detail-art${criteria ? " detail-bid-art" : ""}${palette && !criteria ? " with-backdrop" : ""}`}
         style={backdropStyle}
@@ -256,6 +248,24 @@ export function GiftDetailsView({
           </div>
         )}
       </div>
+    </>
+  );
+  return close ? (
+    <Modal
+      close={close}
+      className={`detail${criteria ? " detail-criteria" : ""}`}
+      label={label}
+      closeLabel="Close details"
+      viewportClose
+      swipeToClose
+      scrollKey={slug ?? JSON.stringify([collectionId, selected?.target])}
+      describedBy="detail-title"
+    >
+      {content}
     </Modal>
+  ) : (
+    <section className="gift-page-details" aria-labelledby="detail-title">
+      {content}
+    </section>
   );
 }

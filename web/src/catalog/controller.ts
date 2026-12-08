@@ -1,5 +1,9 @@
 import { allCollections, preferredSelector } from "./aliases.ts";
-import { catalog, collectionCatalog } from "../market.ts";
+import {
+  catalog,
+  collectionCatalog,
+  collectionOptionsById,
+} from "../market.ts";
 import type {
   Catalog,
   CatalogOption,
@@ -276,15 +280,8 @@ export class CatalogController {
     let entry = this.collections.get(id);
     if (entry) return entry;
     const resource = new CatalogResource<Options>(
-      async (signal, received) => {
-        const page = await this.deps.collection(id, signal, received);
-        const rows: CatalogOption[] = [
-          ...page.models.map((m) => ({ ...m, kind: "model" as const })),
-          ...page.backdrops.map((b) => ({ ...b, kind: "backdrop" as const })),
-          ...page.patterns.map((p) => ({ ...p, kind: "pattern" as const })),
-        ];
-        return new Map(rows.map((row) => [row.id, row]));
-      },
+      async (signal, received) =>
+        collectionOptionsById(await this.deps.collection(id, signal, received)),
       () => this.reconcile(),
       () => this.admit(id),
       this.deps.random,

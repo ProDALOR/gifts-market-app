@@ -24,6 +24,12 @@ test("Rust and GUI use identical target queries, launches and inline text", () =
     assert.equal(encodeTarget(target), f.launch);
     assert.equal(targetParams(decodeTarget(f.launch)!).toString(), f.query);
     const website = new URL(targetWebsiteUrl(target, "https://app.example/"));
+    if (target.type === "gift") {
+      assert.equal(website.pathname, `/gift/${target.slug}`);
+      assert.equal(website.searchParams.get("currency") ?? "GRAM", target.currency_id);
+      assert.equal(website.hash, "");
+      continue;
+    }
     assert.equal(website.search, "");
     // Portfolio URLs carry their owner in the route, rather than the fragment.
     if (target.type !== "portfolio")
@@ -35,6 +41,15 @@ test("Rust and GUI use identical target queries, launches and inline text", () =
       );
     assert(!/version=|offset=|token=/.test(website.hash));
   }
+});
+test("gift website links preserve an installation path and omit the default currency", () => {
+  assert.equal(
+    targetWebsiteUrl(
+      { type: "gift", slug: "MythMask-52692", currency_id: "GRAM" },
+      "https://app.example/base/?old=1#stale",
+    ),
+    "https://app.example/base/gift/MythMask-52692",
+  );
 });
 test("retired launch formats are rejected", () => {
   for (const launch of [
