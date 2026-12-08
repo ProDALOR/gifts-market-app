@@ -124,7 +124,7 @@ test("summary frames reject malformed identities, counts and legacy full invento
       s.valuation.version = "bad";
     },
     (s) => {
-      s.valuation.count = 10;
+      s.valuation.selection.count = 10;
     },
     (s) => {
       s.valuation.items = [item(1, "2")];

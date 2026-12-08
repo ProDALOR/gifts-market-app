@@ -695,7 +695,7 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
             .get("SubscriptionStatus")
             .is_none()
     );
-    let snapshot = &schema["components"]["schemas"]["OrderPageResponse"]["properties"];
+    let snapshot = &schema["components"]["schemas"]["OrderSliceResponse"]["properties"];
     assert!(snapshot.get("data").is_some());
     assert!(snapshot.get("range").is_some());
     assert!(snapshot.get("next").is_none());
@@ -718,7 +718,11 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
                         !properties.contains_key("revision")
                             || matches!(
                                 path.split('/').nth(3),
-                                Some("StrategyDefinitionResponse" | "StrategyOutcomeResponse")
+                                Some(
+                                    "StrategyDefinitionResponse"
+                                        | "StrategyOutcomeResponse"
+                                        | "StrategyDocumentation"
+                                )
                             ),
                         "Operational revision at {path}"
                     );
@@ -775,9 +779,9 @@ async fn public_contract_contains_no_legacy_money_item_or_trade_models() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|variant| variant.to_string().contains("OrderPageResponse"))
+        .find(|variant| variant.to_string().contains("OrderSliceResponse"))
         .unwrap();
-    assert!(frame.to_string().contains("OrderPageResponse"));
+    assert!(frame.to_string().contains("OrderSliceResponse"));
 
     for name in [
         "ValuationErrorContext",

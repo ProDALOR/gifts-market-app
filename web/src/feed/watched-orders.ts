@@ -2,7 +2,7 @@ import type { components } from "../gen/api.ts";
 import { orderKey } from "../orderbook/order-activity.ts";
 import type { LiveFrame } from "../ws-protocol.ts";
 import { lowerBound } from "./loaded-orders.ts";
-type Result = components["schemas"]["OrderPageResponse"];
+type Result = components["schemas"]["OrderSliceResponse"];
 type Entry = Result["data"][number];
 type Snapshot = Extract<LiveFrame, { type: "orders.snapshot" }>;
 type Changed = Extract<LiveFrame, { type: "orders.changed" }>;

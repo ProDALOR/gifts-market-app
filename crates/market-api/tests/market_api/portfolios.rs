@@ -208,7 +208,7 @@ async fn portfolio_rest_and_ws_share_inventory_progress_and_reconnect_cache() {
     .await
     .unwrap();
     assert_eq!(ready["inventory"]["count"], 0);
-    assert_eq!(ready["valuation"]["total"], "0");
+    assert_eq!(ready["valuation"]["selection"]["total"], "0");
     let checked: jiff::Timestamp = ready["inventory"]["checked_at"]
         .as_str()
         .unwrap()
@@ -233,7 +233,7 @@ async fn portfolio_rest_and_ws_share_inventory_progress_and_reconnect_cache() {
     assert_eq!(finite["method"], "portfolio.query");
     assert_eq!(
         finite["data"]["selection"]["total"],
-        ready["valuation"]["total"]
+        ready["valuation"]["selection"]["total"]
     );
     assert_eq!(finite["data"]["version"], ready["valuation"]["version"]);
     assert_eq!(finite["data"]["items"], serde_json::json!([]));
@@ -379,7 +379,7 @@ async fn large_portfolio_watch_stays_small_and_rest_ws_pages_share_global_filter
     })
     .await
     .unwrap();
-    assert_eq!(ready["valuation"]["count"], 6000);
+    assert_eq!(ready["valuation"]["selection"]["count"], 6000);
     assert!(ready["valuation"].get("items").is_none());
     assert!(
         serde_json::to_vec(&ready).unwrap().len() < 2048,

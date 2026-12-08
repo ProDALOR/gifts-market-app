@@ -358,6 +358,12 @@ mod tests {
         });
         let json = serde_json::to_value(data).unwrap();
         assert_eq!(
+            json["collection"],
+            serde_json::json!({"id":"gift","name":"Gift"})
+        );
+        assert!(json["models"][0].get("media").is_none());
+        assert!(json["patterns"][0].get("media").is_none());
+        assert_eq!(
             json["models"][0]["rarity"],
             serde_json::json!({"kind":"percentage","permille":5})
         );
@@ -371,13 +377,12 @@ mod tests {
     fn revisions_are_short_stable_opaque_tokens_derived_from_the_full_content_version() {
         assert_eq!(
             revision_for_preview("content", "5"),
-            "fLSqklcbw90OUQpO60E5eA"
+            "q9DtfyxoKTlpqdKGOG3d0w"
         );
-        let old = Sha256::digest([b"gift-catalog:svg-media\0".as_slice(), b"content"].concat());
         assert_ne!(
-            revision("content"),
-            URL_SAFE_NO_PAD.encode(&old[..16]),
-            "Alias support must invalidate existing catalog ETags and watch tokens"
+            revision_for_preview("content", "5"),
+            "fLSqklcbw90OUQpO60E5eA",
+            "Omitting unavailable catalog fields invalidates earlier ETags and watch tokens"
         );
         let original = "0".repeat(64);
         let mut changed = original.clone();

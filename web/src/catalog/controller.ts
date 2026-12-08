@@ -11,6 +11,8 @@ import type { LiveSocket } from "../live-socket.ts";
 import { CatalogResource } from "./resource.ts";
 const emptyOptions: ReadonlyMap<string, CatalogOption> = new Map();
 const emptyCatalog: Catalog = {
+  backdrops: [],
+  patterns: [],
   collections: [],
   venues: [],
   currencies: [],

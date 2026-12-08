@@ -147,18 +147,18 @@ pub struct OrderRangeResponse<'a> {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OrderReadResponse<'a> {
     #[serde(flatten)]
-    pub page: OrderPageResponse<'a>,
+    pub page: OrderSliceResponse<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<&'a market_gifts::ReadSnapshotId>,
 }
 /// Ordered rows and the exact coverage reconciled by this result.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct OrderPageResponse<'a> {
+pub struct OrderSliceResponse<'a> {
     pub data: Vec<OrderedOrderResponse<'a>>,
     #[schema(value_type=market_gifts::OrderRange)]
     pub range: OrderRangeResponse<'a>,
 }
-impl<'a> OrderPageResponse<'a> {
+impl<'a> OrderSliceResponse<'a> {
     pub(crate) fn new(
         result: &'a market_actors::OrderResult,
         rates: &market_rates::RateSeries,
@@ -183,7 +183,7 @@ impl<'a> OrderReadResponse<'a> {
         rates: &market_rates::RateSeries,
     ) -> Self {
         Self {
-            page: OrderPageResponse::new(&read.result, rates),
+            page: OrderSliceResponse::new(&read.result, rates),
             snapshot: read.snapshot.as_ref(),
         }
     }

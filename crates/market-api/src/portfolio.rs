@@ -42,7 +42,6 @@ pub struct PortfolioValuationSummary<'a> {
     #[schema(value_type = Option<String>, format = DateTime)]
     pub observed_at: Option<jiff::Timestamp>,
     pub stale: bool,
-    #[serde(flatten)]
     pub selection: market_portfolio::PortfolioSelection,
 }
 impl<'a> From<&'a PortfolioState> for PortfolioSummaryResponse<'a> {

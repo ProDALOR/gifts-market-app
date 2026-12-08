@@ -117,7 +117,7 @@ async fn standalone_browsing_has_no_telegram_dependency() {
     let response: serde_json::Value =
         test::call_and_read_body_json(&app, test::TestRequest::get().uri("/telegram").to_request())
             .await;
-    assert_eq!(response["auth_enabled"], false);
+    assert_eq!(response, json!({"auth_enabled":false}));
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -143,7 +143,7 @@ async fn authenticated_identity_enables_sign_in_across_existing_http_workers() {
         test::call_and_read_body_json(&app, test::TestRequest::get().uri("/telegram").to_request())
             .await;
     assert_eq!(config["auth_enabled"], false);
-    assert!(config["bot_id"].is_null());
+    assert!(config.get("bot_id").is_none());
     let sign_in = || {
         test::TestRequest::post()
             .uri("/auth/telegram")

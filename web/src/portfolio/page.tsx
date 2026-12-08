@@ -367,9 +367,11 @@ function PortfolioView({
     Object.values(filters.traits).some((v) => v?.length)
   );
   const collections = useMemo(() => {
-    const owned = new Set(portfolio.state?.valuation?.collections ?? []);
+    const owned = new Set(
+      portfolio.state?.valuation?.selection.collections ?? [],
+    );
     return catalog.types.filter((c) => owned.has(c.id));
-  }, [catalog.types, portfolio.state?.valuation?.collections]);
+  }, [catalog.types, portfolio.state?.valuation?.selection.collections]);
   const collectionIds = useMemo(
     () => collections.map((c) => c.id),
     [collections],
@@ -399,11 +401,12 @@ function PortfolioView({
     setOpen(undefined);
   };
   const state = portfolio.state,
-    report = state?.valuation;
-  const hasGifts = !!report?.count;
-  const summary = isFiltered ? rows.selection : report;
+    report = state?.valuation,
+    fullSelection = report?.selection;
+  const hasGifts = !!fullSelection?.count;
+  const summary = isFiltered ? rows.selection : fullSelection;
   const updatedAt = report?.evaluated_at ?? state?.inventory?.checked_at;
-  const giftCount = report?.count.toLocaleString();
+  const giftCount = fullSelection?.count.toLocaleString();
   const stage = state?.progress.stage;
   const checkingInventory = stage === "queued" || stage === "loading_inventory";
   const busy = checkingInventory || stage === "valuing";
@@ -638,7 +641,7 @@ function PortfolioView({
                   )}
                 </div>
                 <ShareStatus sharing={sharing} />
-                {report && (
+                {fullSelection && (
                   <div className="portfolio-meta" aria-busy={!summary}>
                     <span>
                       {summary ? (
@@ -646,14 +649,16 @@ function PortfolioView({
                       ) : (
                         <span aria-label="Loading selection count">…</span>
                       )}
-                      {isFiltered ? ` / ${report.count.toLocaleString()}` : ""}{" "}
+                      {isFiltered
+                        ? ` / ${fullSelection.count.toLocaleString()}`
+                        : ""}{" "}
                       gifts
                     </span>
-                    {isFiltered && report.total != null ? (
+                    {isFiltered && fullSelection.total != null ? (
                       <span className="portfolio-full-total">
                         of{" "}
                         <Quote
-                          price={report.total}
+                          price={fullSelection.total}
                           currency={currency}
                           format="rounded"
                           wrap

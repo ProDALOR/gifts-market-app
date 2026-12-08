@@ -7,7 +7,7 @@ pub use crate::catalog::{
     GiftCatalog, GiftCollection, GiftCollectionCatalog, GiftMedia, GiftModel, GiftPattern,
 };
 pub use crate::orders::{
-    OrderIdentity, OrderPageResponse, OrderReadResponse, OrderResponse, OrderTargetResponse,
+    OrderIdentity, OrderReadResponse, OrderResponse, OrderSliceResponse, OrderTargetResponse,
     OrderedOrderResponse,
 };
 pub use crate::protocol::OperationId;
@@ -143,7 +143,7 @@ pub enum ServerFrame<'a> {
         id: &'a OperationId,
         sequence: u64,
         #[serde(flatten)]
-        data: crate::orders::OrderPageResponse<'a>,
+        data: crate::orders::OrderSliceResponse<'a>,
     },
     #[serde(rename = "orders.changed")]
     OrdersChanged {

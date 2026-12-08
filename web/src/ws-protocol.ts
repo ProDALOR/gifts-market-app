@@ -331,7 +331,7 @@ function portfolio(d: unknown) {
         typeof d.inventory.complete === "boolean")) &&
     (d.valuation == null ||
       (record(d.valuation) &&
-        portfolioSelection(d.valuation) &&
+        portfolioSelection(d.valuation.selection) &&
         portfolioVersion(d.valuation.version) &&
         text(d.valuation.currency_id) &&
         text(d.valuation.evaluated_at) &&

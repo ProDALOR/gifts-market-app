@@ -29,7 +29,7 @@ export function portfolioSnapshot(report) {
     ...report,
     valuation: {
       ...metadata,
-      ...selection(items),
+      selection: selection(items),
       version: portfolioVersion(report),
     },
   };

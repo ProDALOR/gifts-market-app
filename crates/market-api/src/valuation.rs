@@ -109,7 +109,7 @@ pub struct StrategyDefinitionResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct StrategyDisplay {
     #[serde(flatten)]
-    pub fields_and_evidence: market_valuation::DisplayDefinition,
+    pub definition: market_valuation::DisplayDefinition,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<market_valuation::ResultDisplay>,
 }
@@ -138,7 +138,7 @@ impl From<&market_valuation::StrategyMetadata> for StrategyDefinitionResponse {
     fn from(metadata: &market_valuation::StrategyMetadata) -> Self {
         let input = InputRequirements::from(metadata.input);
         let display = StrategyDisplay {
-            fields_and_evidence: metadata.display,
+            definition: metadata.display,
             result: metadata.result_display,
         };
         let revision = content_revision(
@@ -352,6 +352,12 @@ mod tests {
         assert_eq!(original.revision, docs.revision);
         assert_ne!(original.documentation.revision, docs.documentation.revision);
         changed = base;
+        changed.name = "Renamed strategy";
+        assert_ne!(
+            original.revision,
+            StrategyDefinitionResponse::from(&changed).revision
+        );
+        changed = base;
         const FIELDS: &[market_valuation::FieldDefinition] =
             &[market_valuation::FieldDefinition::currency("price", "Estimate", Some(2)).primary()];
         changed.display.fields = FIELDS;
@@ -413,6 +419,12 @@ mod tests {
         for row in rows {
             let metadata = market_valuation::strategy(row["id"].as_str().unwrap()).unwrap();
             assert_eq!(row["name"], metadata.name);
+            assert_eq!(
+                row["display"]["result"],
+                serde_json::to_value(metadata.result_display).unwrap()
+            );
+            assert!(row.get("documentation_url").is_none());
+            assert!(row.get("documentation_revision").is_none());
             assert_eq!(row["description"], metadata.description);
             assert_eq!(
                 row["input"],

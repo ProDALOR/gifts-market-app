@@ -68,6 +68,21 @@ mod tests {
                     serde_json::to_value(MarketStatus::from(&source)).unwrap(),
                     expected
                 );
+                let market = serde_json::to_value(MarketAvailability::from(&source)).unwrap();
+                assert_eq!(market, serde_json::json!({"status":expected}));
+                let live_orders = SyncStatus {
+                    active_live: true,
+                    ..source
+                };
+                let market = serde_json::to_value(MarketAvailability::from(&live_orders)).unwrap();
+                if expected == "available" {
+                    assert_eq!(market, serde_json::json!({"status":"available"}));
+                } else {
+                    assert_eq!(
+                        market,
+                        serde_json::json!({"status":expected,"orders":"available"})
+                    );
+                }
             }
         }
     }

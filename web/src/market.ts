@@ -3,7 +3,8 @@ import { giftPresentation, type PreviewOrder } from "./order-target.ts";
 export { ApiFailure } from "./api-error.ts";
 import { liveSocket } from "./live-socket.ts";
 import type { components } from "./gen/api";
-export type ValuationStrategy = components["schemas"]["StrategyDefinitionResponse"];
+export type ValuationStrategy =
+  components["schemas"]["StrategyDefinitionResponse"];
 export const valuationStrategies = (
   signal?: AbortSignal,
 ): Promise<ValuationStrategy[]> =>

@@ -3,7 +3,7 @@ import { WatchedOrders } from "./watched-orders.ts";
 import { liveSocket } from "../live-socket.ts";
 import { request, ApiFailure, type OrderQuery } from "../market.ts";
 import type { components } from "../gen/api.ts";
-export type OrderData = components["schemas"]["OrderPageResponse"];
+export type OrderData = components["schemas"]["OrderSliceResponse"];
 export type Snapshot = components["schemas"]["OrderReadResponse"];
 export type Callbacks = {
   result: (result: OrderData, requested?: OrderData["range"]) => void;

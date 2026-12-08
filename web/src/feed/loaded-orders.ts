@@ -1,7 +1,7 @@
 import type { components } from "../gen/api.ts";
 import { OrderCoverage, type OrderRange } from "./coverage.ts";
 import { orderKey } from "../orderbook/order-activity.ts";
-type Result = components["schemas"]["OrderPageResponse"];
+type Result = components["schemas"]["OrderSliceResponse"];
 type Entry = Result["data"][number];
 export function lowerBound(rows: readonly Entry[], key: string) {
   let lo = 0,

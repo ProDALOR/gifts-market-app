@@ -150,7 +150,7 @@ pub(crate) fn write_order_update(
             &ServerFrame::OrdersSnapshot {
                 id,
                 sequence,
-                data: crate::orders::OrderPageResponse::new(current, rates),
+                data: crate::orders::OrderSliceResponse::new(current, rates),
             },
         );
     };
@@ -511,7 +511,7 @@ mod tests {
                     w,
                     &ServerFrame::Result(ApiResult::Orders {
                         id: &id,
-                        data: (&read).into(),
+                        data: crate::orders::OrderReadResponse::new(&read, &Default::default()),
                     }),
                 )
             })

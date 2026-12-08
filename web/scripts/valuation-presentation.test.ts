@@ -48,14 +48,14 @@ test("discovered result rules hide redundant results and supply alternate titles
     display: {
       ...strategy.display,
       result: {
-      path: "/basis",
-      variants: [
-        { value: "floor_only" },
-        { value: "sales_only", title: "Comparable sales" },
-      ],
-      hide_errors: true,
-      compact: true,
-    },
+        path: "/basis",
+        variants: [
+          { value: "floor_only" },
+          { value: "sales_only", title: "Comparable sales" },
+        ],
+        hide_errors: true,
+        compact: true,
+      },
     },
   };
   validateDefinitions([metadata]);
