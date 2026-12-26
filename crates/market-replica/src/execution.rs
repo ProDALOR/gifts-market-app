@@ -44,6 +44,10 @@ impl ReadRuntime {
                 },
                 jobs: TaskTracker::new(),
                 queries,
+                archive: Arc::new(crate::blocking::BlockingPool::new(
+                    "market-archive",
+                    limit.min(4),
+                )?),
                 preparations: preparation_pool,
                 workers: Arc::new(Semaphore::new(preparations)),
             },
@@ -57,6 +61,7 @@ impl ReadRuntime {
         self.handle.jobs.close();
         self.handle.jobs.wait().await;
         self.handle.queries.shutdown();
+        self.handle.archive.shutdown();
         self.handle.preparations.shutdown();
     }
 }
@@ -136,10 +141,19 @@ pub struct ReadExecutor {
     budget: ReadBudget,
     jobs: TaskTracker,
     queries: Arc<crate::blocking::BlockingPool>,
+    archive: Arc<crate::blocking::BlockingPool>,
     preparations: Arc<crate::blocking::BlockingPool>,
     workers: Arc<Semaphore>,
 }
 impl ReadExecutor {
+    /// External I/O has separate workers so slow history cannot occupy the
+    /// workers serving the live books. Admission and cancellation stay shared.
+    pub fn for_history(&self) -> Self {
+        Self {
+            queries: self.archive.clone(),
+            ..self.clone()
+        }
+    }
     pub fn budget(&self) -> ReadBudget {
         self.budget.clone()
     }

@@ -108,8 +108,8 @@ impl ProjectionCache {
         )?;
         let shared = self.1.get(&reader)?;
         Ok(GiftCatalog {
-            backdrops: shared.backdrops.clone().into(),
-            patterns: shared.patterns.clone().into(),
+            backdrops: shared.backdrops.clone(),
+            patterns: shared.patterns.clone(),
             collections,
             venues,
             currencies,

@@ -38,7 +38,7 @@ impl Snapshot {
         Ok(blocks)
     }
 
-    pub(super) fn current_manifest(
+    pub(crate) fn current_manifest(
         &self,
         state: Option<&State>,
         check: impl Fn() -> Result<(), Status>,
@@ -599,7 +599,7 @@ pub(super) fn remove_execution_indexes(
         .as_ref()
         .ok_or_else(|| Status::data_loss("execution book missing"))?;
     for sort in DURABLE_HISTORY_RANKS {
-        let value = ExecutionRank::new(sort, sort.rank(&order, true)?);
+        let value = ExecutionRank::new(sort, sort.rank(order, true)?);
         ranked
             .remove((
                 sort.criterion(),

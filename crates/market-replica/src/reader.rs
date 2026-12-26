@@ -12,6 +12,7 @@ enum Boundary {
     History(Option<Position>),
     Ranked(Option<(String, Key)>),
     SortedHistory(Option<(String, Position)>),
+    Archive(ReadPosition),
 }
 #[derive(Serialize, Deserialize)]
 struct Continuation {
@@ -120,6 +121,7 @@ impl ReplicaReader {
             .as_ref()
             .and_then(|t| t.snapshot.as_ref())
             .filter(|_| !live);
+        let mut reader = self.clone();
         let view = if let Some(id) = existing {
             let mut views = self.snapshot_views().lock().map_err(storage::failure)?;
             let retained = views.get_mut(id).ok_or_else(|| {
@@ -127,8 +129,12 @@ impl ReplicaReader {
             })?;
             retained.until =
                 Instant::now() + Duration::from_secs(READ_LIMITS.snapshot_idle_seconds);
+            reader.archive_fence = retained.archive_fence.clone();
             retained.view.clone()
         } else {
+            if matches!(self.source, ReadSource::Live(_)) {
+                reader.archive_fence = Default::default();
+            }
             self.view()?
         };
         if let Some(validate) = validate {
@@ -164,17 +170,52 @@ impl ReplicaReader {
                     Boundary::Current(None)
                 }
             });
-        let (entities, next) = scan(
-            &view,
-            &filter,
-            position,
-            limit,
-            &|entity| {
-                self.check_cancelled()?;
-                include(entity)
-            },
-            &|| self.check_cancelled(),
-        )?;
+        let (entities, next) = if filter.history() && self.archive().is_some() {
+            let start = match position {
+                Boundary::Archive(point) => {
+                    point.validate(&filter)?;
+                    Some(point)
+                }
+                Boundary::SortedHistory(None) | Boundary::History(None) => None,
+                _ => return Err(Status::invalid_argument("invalid archive boundary")),
+            };
+            let page = reader.archive_page(
+                &view,
+                &filter,
+                &KeyRange { start, end: None },
+                limit + 1,
+                include,
+            )?;
+            let mut next = None;
+            let mut bytes = 0;
+            let mut data = Vec::with_capacity(page.len().min(limit));
+            for (point, entity) in page {
+                bytes += entity.encoded_len();
+                if data.len() == limit || bytes > READ_LIMITS.max_read_bytes {
+                    if data.is_empty() {
+                        return Err(Status::resource_exhausted(
+                            "execution exceeds read byte budget",
+                        ));
+                    }
+                    next = Some(Boundary::Archive(point));
+                    break;
+                }
+                data.push(entity);
+            }
+            (data, next)
+        } else {
+            scan(
+                &view,
+                &filter,
+                position,
+                limit,
+                &|entity| {
+                    self.check_cancelled()?;
+                    include(entity)
+                },
+                &|| self.check_cancelled(),
+            )?
+        };
         let id = if live {
             None
         } else {
@@ -193,6 +234,7 @@ impl ReplicaReader {
                 views.insert(
                     id.clone(),
                     RetainedView {
+                        archive_fence: reader.archive_fence.clone(),
                         view: view.clone(),
                         until: Instant::now()
                             + Duration::from_secs(READ_LIMITS.snapshot_idle_seconds),

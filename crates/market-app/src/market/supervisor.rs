@@ -13,6 +13,8 @@ pub(crate) enum TaskKind {
     SnapshotHistory,
     Feed,
     HistoricalRates,
+    /// One-time initialization completes before the other workers stop.
+    SalesSetup,
     Diagnostics,
     #[cfg(feature = "bot")]
     Bot,
@@ -80,7 +82,7 @@ impl TaskSupervisor {
             Some(Failure::Panicked)
         } else if matches!(result, Ok(false)) {
             Some(Failure::Failed)
-        } else if !stop.is_cancelled() {
+        } else if !stop.is_cancelled() && task != TaskKind::SalesSetup {
             Some(Failure::UnexpectedExit)
         } else {
             None

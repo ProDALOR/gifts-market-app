@@ -73,6 +73,9 @@ impl Observations {
         lookup: Option<&market_gifts_hub::input::GiftLookupInput>,
     ) -> Result<(), ValuationError> {
         self.dataset = Some(snapshot.identity()?);
+        if lookup.is_some() && snapshot.history_updates_independently() {
+            self.expires_at(snapshot.observed_at());
+        }
         if snapshot.used_aliases() {
             self.aliases = Some(snapshot.alias_revision()?);
         }

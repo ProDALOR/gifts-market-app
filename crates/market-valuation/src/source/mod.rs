@@ -88,6 +88,10 @@ impl ValuationSource {
     }
 }
 impl ValuationSnapshot {
+    pub(crate) fn history_updates_independently(&self) -> bool {
+        self.reader.history_updates_independently()
+    }
+
     fn new(
         reader: ReplicaReader,
         cancelled: CancellationToken,

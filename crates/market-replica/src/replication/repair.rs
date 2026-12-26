@@ -42,6 +42,7 @@ impl RepairPlan {
     pub(super) fn new(
         local: &[w::SnapshotBlock],
         remote: w::SnapshotManifest,
+        active_only: bool,
     ) -> Result<Self, Status> {
         if remote.version != sync_blocks::VERSION {
             return Err(Status::failed_precondition(
@@ -49,6 +50,9 @@ impl RepairPlan {
             ));
         }
         let mut remote = by_id(remote.blocks)?;
+        if active_only {
+            remote.retain(|id, _| !matches!(id, BlockId::Executions(_)));
+        }
         let mut plan = Self {
             replace: BTreeSet::new(),
             incoming: BTreeMap::new(),
@@ -59,6 +63,9 @@ impl RepairPlan {
         // need the lookup map because unchanged entries are removed from it.
         for previous in local {
             let id = block_id(previous)?;
+            if active_only && matches!(id, BlockId::Executions(_)) {
+                continue;
+            }
             if remote.get(&id) == Some(previous) {
                 plan.reused = plan.reused.saturating_add(previous.rows);
                 remote.remove(&id);

@@ -11,6 +11,23 @@ pub struct ReplicaRuntime {
     pub replication: ReplicationWorker,
 }
 impl ReplicaRuntime {
+    /// Keep only current state and a Watch checkpoint locally. A separate
+    /// directory prevents opening or repairing a legacy execution database.
+    pub async fn open_active(
+        directory: &Path,
+        source: &str,
+        stop: tokio_util::sync::CancellationToken,
+        archive: Arc<dyn crate::archive::ExecutionArchive>,
+    ) -> Result<Self, Status> {
+        let runtime = Self::open_with_cancellation(&directory.join("active"), source, stop).await?;
+        runtime
+            .reader
+            .observations
+            .archive
+            .set(archive)
+            .map_err(|_| Status::internal("execution archive already configured"))?;
+        Ok(runtime)
+    }
     pub async fn open(directory: &Path, source: &str) -> Result<Self, Status> {
         Self::open_with_cancellation(
             directory,

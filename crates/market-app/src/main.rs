@@ -209,7 +209,7 @@ mod tests {
             .unwrap()
             .source()
             .to_owned();
-        let path = args.data_dir.clone();
+        let path = args.data_dir.join("active");
         assert!(
             serve(args, tokio_util::sync::CancellationToken::new())
                 .await

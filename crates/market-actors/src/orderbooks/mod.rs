@@ -44,7 +44,12 @@ impl Handler<messages::ReadRange> for OrderbooksActor {
     type Result = ResponseFuture<Result<crate::OrderSnapshot, Status>>;
     fn handle(&mut self, message: messages::ReadRange, _: &mut Self::Context) -> Self::Result {
         let aliases = self.aliases.clone();
-        self.environment.blocking(message.permit, move |reader| {
+        let reads = if message.request.history() {
+            self.environment.reads.for_history()
+        } else {
+            self.environment.reads.clone()
+        };
+        ActorEnvironment::blocking_with(reads, message.permit, move |reader| {
             use market_hub_protocol::wire as w;
             let gift_collections = std::cell::RefCell::new(None);
             // Move native requests directly into the read. Only aliases need deferred compilation.

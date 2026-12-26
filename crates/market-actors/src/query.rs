@@ -9,6 +9,13 @@ pub(crate) enum OrderQuery {
     Aliased(GiftOrderQuery),
 }
 impl OrderQuery {
+    pub fn history(&self) -> bool {
+        match self {
+            Self::Native(r) => matches!(r.selection.as_ref().and_then(|s| s.source.as_ref()),
+                Some(w::selection::Source::Scope(scope)) if scope.modes.contains(&(w::OrderMode::Executed as i32))),
+            Self::Aliased(q) => q.source == market_gifts::OrderSource::History,
+        }
+    }
     pub fn is_live(&self) -> bool {
         match self {
             Self::Native(r) => r.mode == w::ReadMode::Live as i32,

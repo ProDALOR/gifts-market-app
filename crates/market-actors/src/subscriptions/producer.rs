@@ -133,6 +133,8 @@ pub(super) fn start_orders(
         let mut completion = completion;
         let mut changed = reader.changes();
         let work = async {
+            let periodic = request.history() && reader.history_updates_independently();
+            let mut refresh = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
                 if stop.is_cancelled() || sender.is_closed() {
                     return Ok(());
@@ -143,7 +145,8 @@ pub(super) fn start_orders(
                     DataUpdate::Orders { version, .. } => *version,
                     _ => return Ok(()),
                 };
-                if published != current {
+                let due = periodic && tokio::time::Instant::now() >= refresh;
+                if due || published != current {
                     let permit = tokio::select! { biased;
                         _ = stop.cancelled() => return Ok(()),
                         _ = sender.closed() => return Ok(()),
@@ -154,7 +157,7 @@ pub(super) fn start_orders(
                         DataUpdate::Orders {
                             version, observed, ..
                         } => {
-                            if *version == orders.revision(&reader, &request)? {
+                            if !due && *version == orders.revision(&reader, &request)? {
                                 continue;
                             }
                             *observed
@@ -168,6 +171,7 @@ pub(super) fn start_orders(
                     };
                     match result {
                         Ok(next) => {
+                            refresh = tokio::time::Instant::now() + Duration::from_secs(60);
                             super::types::publish_orders(
                                 &sender,
                                 DataUpdate::Orders {
@@ -187,8 +191,9 @@ pub(super) fn start_orders(
                         }
                     }
                 }
-                if !wait_for_change(&mut changed, &stop, &sender).await? {
-                    return Ok(());
+                tokio::select! {
+                    result = wait_for_change(&mut changed, &stop, &sender) => if !result? { return Ok(()); },
+                    _ = tokio::time::sleep_until(refresh), if periodic => {}
                 }
             }
         };

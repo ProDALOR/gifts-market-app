@@ -65,15 +65,15 @@ fn seed(writer: &mut ReplicaWriter, rows: &[w::Entity], cursor: &str) {
 fn plan_uses_the_same_block_protocol_for_empty_unchanged_and_changed_replicas() {
     let rows = vec![ask("listing", "1"), bid("bid", "1"), execution("sale", 1)];
     let remote = manifest(&rows);
-    let plan = RepairPlan::new(&[], remote.clone()).unwrap();
+    let plan = RepairPlan::new(&[], remote.clone(), false).unwrap();
     assert_eq!(plan.read_rows, 3);
     assert_eq!(plan.incoming.len(), 3);
     assert!(plan.replace.is_empty());
-    let unchanged = RepairPlan::new(&remote.blocks, remote.clone()).unwrap();
+    let unchanged = RepairPlan::new(&remote.blocks, remote.clone(), false).unwrap();
     assert_eq!(unchanged.reused, 3);
     assert_eq!(unchanged.read_rows, 0);
     let changed = manifest(&[ask("listing", "9"), bid("bid", "1"), execution("sale", 2)]);
-    let plan = RepairPlan::new(&remote.blocks, changed.clone()).unwrap();
+    let plan = RepairPlan::new(&remote.blocks, changed.clone(), false).unwrap();
     assert_eq!(plan.reused, 1);
     assert!(plan.replace.contains(&BlockId::Executions(1)));
     assert!(plan.incoming.contains_key(&BlockId::Executions(2)));
@@ -81,11 +81,14 @@ fn plan_uses_the_same_block_protocol_for_empty_unchanged_and_changed_replicas() 
 
     let mut malformed = changed.clone();
     malformed.blocks.push(changed.blocks[0].clone());
-    assert!(RepairPlan::new(&[], malformed).is_err());
+    assert!(RepairPlan::new(&[], malformed, false).is_err());
     let mut unsupported = changed;
     unsupported.version += 1;
     assert_eq!(
-        RepairPlan::new(&[], unsupported).err().unwrap().code(),
+        RepairPlan::new(&[], unsupported, false)
+            .err()
+            .unwrap()
+            .code(),
         tonic::Code::FailedPrecondition
     );
 }
@@ -232,7 +235,7 @@ fn unified_repair_moves_identities_and_keeps_rows_absent_from_the_download() {
     ]
     .concat();
     let remote = manifest(&expected);
-    let plan = RepairPlan::new(&before, remote.clone()).unwrap();
+    let plan = RepairPlan::new(&before, remote.clone(), false).unwrap();
     assert!(plan.replace.contains(&BlockId::Executions(3)));
     assert!(!plan.incoming.contains_key(&BlockId::Catalog));
     let rows: Vec<_> = expected
@@ -524,29 +527,57 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         }
     }
 
+    struct Offline;
+    impl crate::archive::ExecutionArchive for Offline {
+        fn read(
+            &self,
+            _: crate::archive::ArchiveQuery<'_>,
+            _: &CancellationToken,
+        ) -> Result<Vec<w::Order>, Status> {
+            Err(Status::unavailable("sales offline"))
+        }
+    }
     #[derive(Clone, Copy)]
     enum Initial {
         Empty,
         Partial,
         Matching,
         Expiring,
+        ActiveOnly,
     }
     for initial in [
         Initial::Empty,
         Initial::Partial,
         Initial::Matching,
         Initial::Expiring,
+        Initial::ActiveOnly,
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let market = crate::ReplicaRuntime::open(directory.path(), "test")
-            .await
-            .unwrap();
+        let active = matches!(initial, Initial::ActiveOnly);
+        let (market, path) = if active {
+            (
+                crate::ReplicaRuntime::open_active(
+                    directory.path(),
+                    "test",
+                    CancellationToken::new(),
+                    Arc::new(Offline),
+                )
+                .await
+                .unwrap(),
+                directory.path().join("active"),
+            )
+        } else {
+            (
+                crate::ReplicaRuntime::open(directory.path(), "test")
+                    .await
+                    .unwrap(),
+                directory.path().to_path_buf(),
+            )
+        };
         #[cfg(unix)]
         let original_inode = {
             use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(directory.path().join("replica.redb"))
-                .unwrap()
-                .ino()
+            std::fs::metadata(path.join("replica.redb")).unwrap().ino()
         };
         let rows = [
             catalog_rows(),
@@ -566,7 +597,7 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
             ]
             .concat(),
             Initial::Matching => rows.clone(),
-            Initial::Empty | Initial::Expiring => Vec::new(),
+            Initial::Empty | Initial::Expiring | Initial::ActiveOnly => Vec::new(),
         };
         if !local.is_empty() {
             seed(
@@ -580,6 +611,7 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
             .map(|row| BlockId::of_entity(row).unwrap())
             .filter(|id| match initial {
                 Initial::Empty => true,
+                Initial::ActiveOnly => !matches!(id, BlockId::Executions(_)),
                 Initial::Partial | Initial::Expiring => matches!(
                     id,
                     BlockId::Book {
@@ -666,6 +698,38 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         }
         let mut query = crate::test_support::read(0, true);
         query.limit = 10;
+        if active {
+            assert!(
+                matches!(market.reader.read(query.clone()), Err(e) if e.code() == tonic::Code::Unavailable)
+            );
+            assert_eq!(view.execution_snapshot().unwrap().recent().count(), 2);
+            assert_eq!(
+                market
+                    .reader
+                    .read(crate::test_support::read(0, false))
+                    .unwrap()
+                    .page
+                    .entities
+                    .len(),
+                1
+            );
+            stop.cancel();
+            task.await.unwrap().unwrap();
+            server.await.unwrap().unwrap();
+            drop((view, market.reader));
+            let reopened = ReplicaWriter::open(&path, "test").unwrap();
+            assert_eq!(reopened.cursor().unwrap(), "live");
+            assert!(
+                reopened
+                    .reader()
+                    .read(query)
+                    .unwrap()
+                    .page
+                    .entities
+                    .is_empty()
+            );
+            continue;
+        }
         let result = market.reader.read(query).unwrap();
         let ids: Vec<_> = result
             .page
@@ -689,9 +753,7 @@ async fn empty_and_expired_replicas_sync_blocks_then_resume_watch_in_order() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let inode = std::fs::metadata(directory.path().join("replica.redb"))
-                .unwrap()
-                .ino();
+            let inode = std::fs::metadata(path.join("replica.redb")).unwrap().ino();
             assert_eq!(
                 inode == original_inode,
                 matches!(initial, Initial::Partial | Initial::Matching)
@@ -771,7 +833,7 @@ fn history_repair_comparison() {
         })
         .unwrap();
     *changed = manifest(&day).blocks.remove(0);
-    let plan = RepairPlan::new(&local, remote).unwrap();
+    let plan = RepairPlan::new(&local, remote, false).unwrap();
     let mut builder = writer.begin_snapshot().unwrap();
     builder
         .append_for_sync(&day.into_iter().map(upsert).collect::<Vec<_>>())
@@ -1211,4 +1273,21 @@ async fn books_and_watch_updates_stay_visible_during_archive_transfer_and_retry(
         assert_eq!(found(&durable, "archive", 2), !cancel);
         assert_eq!(found(&durable, "listing", 3), !cancel);
     }
+}
+
+#[test]
+fn active_replica_never_downloads_or_repairs_execution_days() {
+    let live = [ask("a", "2"), bid("b", "1")];
+    let mut all = live.to_vec();
+    all.extend([execution("sold", 1), execution("late", 400)]);
+    let plan = RepairPlan::new(&[], manifest(&all), true).unwrap();
+    assert_eq!(plan.read_rows, 2);
+    assert!(
+        plan.incoming
+            .keys()
+            .all(|id| !matches!(id, BlockId::Executions(_)))
+    );
+    let unchanged = RepairPlan::new(&manifest(&live).blocks, manifest(&all), true).unwrap();
+    assert!(unchanged.checkpoint_only());
+    assert_eq!(unchanged.reused, 2);
 }

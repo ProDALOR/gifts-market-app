@@ -6,10 +6,9 @@ impl ValuationSnapshot {
     /// Match transport facts through catalog aliases, without assuming hub ID formats.
     pub(crate) fn telegram_gift(&self, facts: &TelegramGiftDetails) -> Result<CollectibleGift> {
         let mut gift = self.telegram_traits(facts)?;
-        match self.gift(&GiftLookup::Catalog {
-            collection_id: gift.collection_id.clone(),
-            number: facts.number,
-        }) {
+        // Telegram already supplied the identity and traits. Prefer a current
+        // listing's local ID without putting the archive on this critical path.
+        match self.catalog_gift(&gift.collection_id, facts.number, &[OrderSource::Asks]) {
             Ok(observed) => gift.id = observed.id,
             Err(e) if e.code() == tonic::Code::NotFound => {}
             Err(e) => return Err(e),
@@ -107,21 +106,26 @@ impl ValuationSnapshot {
             GiftLookup::Catalog {
                 collection_id,
                 number,
-            } => {
-                let Some(w::entity::Entity::ItemType(item)) =
-                    self.entity(w::EntityKind::ItemType, collection_id)?
-                else {
-                    return Err(Status::not_found(
-                        "Gift collection is not in available market data",
-                    ));
-                };
-                if !market_gifts_hub::is_gift(&item) {
-                    return Err(Status::not_found(
-                        "Gift collection is not in available market data",
-                    ));
-                }
-                self.gift_by_number(&item, *number)
+            } => self.catalog_gift(
+                collection_id,
+                *number,
+                &[OrderSource::Asks, OrderSource::History],
+            ),
+        }
+    }
+    fn catalog_gift(
+        &self,
+        collection_id: &CollectionId,
+        number: GiftNumber,
+        sources: &[OrderSource],
+    ) -> Result<CollectibleGift> {
+        match self.entity(w::EntityKind::ItemType, collection_id)? {
+            Some(w::entity::Entity::ItemType(item)) if market_gifts_hub::is_gift(&item) => {
+                self.gift_by_number(&item, number, sources)
             }
+            _ => Err(Status::not_found(
+                "Gift collection is not in available market data",
+            )),
         }
     }
     fn gift_by_slug(&self, slug: &GiftSlug) -> Result<CollectibleGift> {
@@ -154,9 +158,18 @@ impl ValuationSnapshot {
         let item = collection.ok_or_else(|| {
             Status::not_found("Canonical gift collection slug is not in available market data")
         })?;
-        self.gift_by_number(item, slug.number())
+        self.gift_by_number(
+            item,
+            slug.number(),
+            &[OrderSource::Asks, OrderSource::History],
+        )
     }
-    fn gift_by_number(&self, item: &w::ItemType, number: GiftNumber) -> Result<CollectibleGift> {
+    fn gift_by_number(
+        &self,
+        item: &w::ItemType,
+        number: GiftNumber,
+        sources: &[OrderSource],
+    ) -> Result<CollectibleGift> {
         if !item.attributes.contains_key(market_gifts_hub::NUMBER) {
             return Err(Status::not_found(
                 "Gift number is unavailable in available market data",
@@ -170,29 +183,51 @@ impl ValuationSnapshot {
         )?;
         let mut found: Option<CollectibleGift> = None;
         let mut budget = market_replica::catalog_read::ScanBudget::default();
-        for currency in currencies {
-            let w::entity::Entity::Currency(currency) = currency else {
-                continue;
-            };
-            let mut filters = ResolvedGiftFilters::new(
-                CollectionId::new(item.id.clone())
-                    .map_err(|e| Status::unavailable(e.to_string()))?,
-                CurrencyId::new(currency.id).map_err(|e| Status::unavailable(e.to_string()))?,
-            );
-            filters.number = Some(GiftNumberRange {
-                min: Some(number),
-                max: Some(number),
-            });
-            let mut query = ResolvedGiftOrderQuery::new(filters);
-            query.sort = Some(GiftSort::NumberAsc);
-            query.limit = 200;
-            for source in [OrderSource::Asks, OrderSource::History] {
+        for &source in sources {
+            // A complete current listing already identifies the gift across venues.
+            if source == OrderSource::History
+                && found.as_ref().is_some_and(|gift| {
+                    gift.traits.model.is_some()
+                        && gift.traits.backdrop.is_some()
+                        && gift.traits.pattern.is_some()
+                })
+            {
+                break;
+            }
+            for currency in &currencies {
+                let w::entity::Entity::Currency(currency) = currency else {
+                    continue;
+                };
+                let mut filters = ResolvedGiftFilters::new(
+                    CollectionId::new(item.id.clone())
+                        .map_err(|e| Status::unavailable(e.to_string()))?,
+                    CurrencyId::new(currency.id.clone())
+                        .map_err(|e| Status::unavailable(e.to_string()))?,
+                );
+                filters.number = Some(GiftNumberRange {
+                    min: Some(number),
+                    max: Some(number),
+                });
+                let mut query = ResolvedGiftOrderQuery::new(filters);
+                query.sort = Some(GiftSort::NumberAsc);
+                query.limit = 200;
                 query.source = source;
                 let mut continuation = String::new();
                 loop {
                     self.check_cancelled()?;
                     budget.page()?;
-                    let page = self.gifts(query.clone(), continuation)?;
+                    let page = match self.gifts(query.clone(), continuation) {
+                        Err(error)
+                            if source == OrderSource::History
+                                && matches!(
+                                    error.code(),
+                                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                                ) =>
+                        {
+                            return found.ok_or(error);
+                        }
+                        result => result?,
+                    };
                     for gift in page.data {
                         if gift.number != Some(number) {
                             continue;

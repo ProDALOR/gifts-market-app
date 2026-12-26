@@ -165,14 +165,16 @@ impl ValuationSnapshot {
                     } else {
                         // This rule accepts every option of the kind. Share only requested
                         // aliases, rather than cloning the entire directory for each collection.
-                        if !unrestricted.contains_key(&kind) {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            unrestricted.entry(kind)
+                        {
                             let options = market_replica::catalog_read::trait_options(
                                 &self.reader,
                                 market_gifts_hub::trait_attribute(kind),
                                 None,
                                 &self.cancelled,
                             )?;
-                            unrestricted.insert(kind, aliases(options, all, &self.cancelled)?);
+                            entry.insert(aliases(options, all, &self.cancelled)?);
                         }
                         unrestricted[&kind].clone()
                     };

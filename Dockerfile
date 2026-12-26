@@ -6,8 +6,9 @@ COPY crates/ crates/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release --locked -p market-app -p market-media --bin market-app --bin market-media-render --all-features \
+    cargo build --release --locked -p market-app -p market-media -p market-sales --bin market-app --bin market-media-render --bin market-sales --all-features \
     && install -Dm755 target/release/market-app /out/market-app \
+    && install -Dm755 target/release/market-sales /out/market-sales \
     && install -Dm755 target/release/market-media-render /out/market-media-render
 
 FROM node:24-bookworm-slim AS web-builder
@@ -27,6 +28,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=binaries /out/market-app /usr/local/bin/market-app
 COPY --from=binaries /out/market-media-render /usr/local/bin/market-media-render
+COPY --from=binaries /out/market-sales /usr/local/bin/market-sales
 COPY licenses/velato/ /usr/share/licenses/velato/
 COPY licenses/NotoSans-OFL.txt /usr/share/licenses/noto-sans/OFL.txt
 COPY --from=web-builder /web/dist /app/web/dist

@@ -1,0 +1,25 @@
+[package]
+name = "market-sales"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+market-replica.workspace = true
+market-hub-protocol.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+market-gifts.workspace = true
+anyhow.workspace = true
+clickhouse-native-rs = { version = "2.25.1", features = ["tls-rustls"] }
+clap.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

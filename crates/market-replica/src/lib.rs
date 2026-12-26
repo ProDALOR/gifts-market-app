@@ -1,5 +1,6 @@
 //! Protocol-native, disposable read replica. No hub implementation dependencies.
 mod active_recovery;
+pub mod archive;
 mod entity_changes;
 pub use entity_changes::{ChangeCheckpoint, EntityChange, EntityChanges};
 mod book_index;
@@ -98,6 +99,7 @@ impl ReplicaView {
     }
 }
 struct RetainedView {
+    archive_fence: archive::Fence,
     view: Arc<ReplicaView>,
     until: Instant,
 }
@@ -119,6 +121,7 @@ struct ReadState {
 }
 #[derive(Default)]
 struct ObservationChannels {
+    archive: std::sync::OnceLock<Arc<dyn archive::ExecutionArchive>>,
     history: snapshot_history::History,
     entity_changes: entity_changes::ChangeStream,
 }
@@ -160,6 +163,7 @@ enum ActivityObservation {
 /// Read-only access to immutable views published by synchronization.
 #[derive(Clone)]
 pub struct ReplicaReader {
+    archive_fence: archive::Fence,
     source: ReadSource,
     cancelled: tokio_util::sync::CancellationToken,
     observations: Arc<ObservationChannels>,
@@ -267,6 +271,7 @@ impl ReplicaWriter {
         });
         let (changed, _) = watch::channel(0);
         let replica = ReplicaReader {
+            archive_fence: Default::default(),
             source: ReadSource::Live(Arc::new(ReadState {
                 published: RwLock::new(Published {
                     complete: published,
@@ -377,6 +382,7 @@ impl ReplicaReader {
         }
         let status = self.status_for(&view);
         Self {
+            archive_fence: Default::default(),
             source: ReadSource::Pinned(Arc::new(PinnedRead {
                 view,
                 status,
@@ -601,9 +607,16 @@ impl ReplicaWriter {
             Some(ManifestBlocks::Complete(blocks)) => return Ok(blocks.clone()),
             Some(ManifestBlocks::Current(blocks)) => {
                 let mut blocks = blocks.clone();
-                blocks.extend(self.store.snapshot()?.execution_blocks(true, check)?);
+                if self.reader.archive().is_none() {
+                    blocks.extend(self.store.snapshot()?.execution_blocks(true, check)?);
+                }
                 blocks.into()
             }
+            None if self.reader.archive().is_some() => self
+                .store
+                .snapshot()?
+                .current_manifest(view.as_deref().map(|view| &view.state), check)?
+                .into(),
             None => self
                 .store
                 .snapshot()?
@@ -931,8 +944,12 @@ impl ReplicaWriter {
             .as_ref()
             .expect("persistence")
             .next_sequence()?;
-        let (history, history_changed) =
-            previous.execution_snapshot()?.stage(sequence, changes())?;
+        let external = self.reader.archive().is_some();
+        let (history, history_changed) = if external {
+            previous.execution_snapshot()?.with_recent(changes())
+        } else {
+            previous.execution_snapshot()?.stage(sequence, changes())?
+        };
         let revisions =
             previous
                 .revisions
@@ -949,10 +966,14 @@ impl ReplicaWriter {
             cursor: last.cursor.clone(),
             updated_at: Some(now()),
         });
+        let mut batches = batches.into_owned();
+        if external && history_changed {
+            archive::keep_active_mutations(&mut batches)?;
+        }
         self.persistence
             .as_mut()
             .expect("persistence")
-            .submit(batches.into_owned(), weight)?;
+            .submit(batches, weight)?;
         let mut transitions =
             transitions.and_then(|changes| changes.finish(view.change_checkpoint()));
         if matches!(transitions, Some(EntityChanges::Reset { .. })) {
@@ -1067,9 +1088,19 @@ impl ReplicaWriter {
     ) -> Result<(), Status> {
         // Arc retention does not copy state. Retry this exact view and its scoped
         // revisions if publication fails, instead of rebuilding the dataset.
-        let changes = Some(EntityChanges::Reset {
-            checkpoint: view.change_checkpoint(),
-        });
+        // With external sales there is no intermediate active projection.
+        // Pin the catalog here so Feed cannot skip journal events while rebasing.
+        let changes = Some(
+            if self.reader.archive().is_some()
+                && self.reader.observations.entity_changes.0.receiver_count() > 0
+            {
+                EntityChanges::baseline(&view)
+            } else {
+                EntityChanges::Reset {
+                    checkpoint: view.change_checkpoint(),
+                }
+            },
+        );
         self.publish_changes(view, availability, data_changed, changes)
     }
     fn publish_changes(
@@ -1141,8 +1172,10 @@ impl ReplicaWriter {
             self.notify_changed();
         }
         if let Some(changes) = changes {
-            if matches!(changes, EntityChanges::Reset { .. })
-                && self.activity_observation == ActivityObservation::ResetPending
+            if matches!(
+                changes,
+                EntityChanges::Reset { .. } | EntityChanges::Baseline { .. }
+            ) && self.activity_observation == ActivityObservation::ResetPending
             {
                 // A reconciled replacement already establishes the new baseline.
                 self.activity_observation = ActivityObservation::CatchingUp;

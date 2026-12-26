@@ -545,3 +545,78 @@ fn shared_floor_values_flatten_count_without_legacy_wrappers_or_confidence_gates
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn execution_strategies_share_one_external_scan_without_local_sales() {
+    use market_replica::archive::{ArchiveQuery, ExecutionArchive};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Archive(AtomicUsize);
+    impl ExecutionArchive for Archive {
+        fn read(
+            &self,
+            query: ArchiveQuery<'_>,
+            _: &CancellationToken,
+        ) -> Result<Vec<w::Order>, tonic::Status> {
+            assert_eq!(query.scope.item_type_id.as_deref(), Some("gift"));
+            assert!(query.period.is_some());
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(["5", "15", "100"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, price)| {
+                    let row = execution(i, price, "2026-01-15T00:00:00Z");
+                    let Some(w::change::Change::Upsert(entity)) = row.change else {
+                        unreachable!()
+                    };
+                    let Some(w::entity::Entity::Order(order)) = entity.entity else {
+                        unreachable!()
+                    };
+                    order
+                })
+                .collect())
+        }
+    }
+    let (fixture, writer) = book();
+    drop(writer);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::rename(fixture.path(), root.path().join("active")).unwrap();
+    let archive = Arc::new(Archive::default());
+    let runtime = market_replica::ReplicaRuntime::open_active(
+        root.path(),
+        "test",
+        CancellationToken::new(),
+        archive.clone(),
+    )
+    .await
+    .unwrap();
+    let data = MarketDataService::start(runtime.reader.clone(), 4, 1)
+        .await
+        .unwrap();
+    let (handle, task) = ValuationHandle::start(&data.arbiter(), data.reader.executor())
+        .await
+        .unwrap();
+    let report = handle
+        .query(request(ValuationTarget::Selection {
+            collection_id: "gift".into(),
+            criteria: Default::default(),
+        }))
+        .await
+        .unwrap();
+    let [
+        StrategyOutcome::Value(StrategyValuation::AskFloor(ask)),
+        StrategyOutcome::Value(StrategyValuation::ExecutionMean(mean)),
+        StrategyOutcome::Value(StrategyValuation::ExecutionMedian(median)),
+    ] = report.results.as_slice()
+    else {
+        panic!("{:?}", report.results)
+    };
+    assert_eq!(ask.price.value().unwrap().as_str(), "3");
+    assert_eq!(mean.price.value().unwrap().as_str(), "40");
+    assert_eq!(median.price.value().unwrap().as_str(), "15");
+    assert_eq!(archive.0.load(Ordering::Relaxed), 1);
+    task.shutdown().await.unwrap();
+    let stop = CancellationToken::new();
+    stop.cancel();
+    data.task.run(stop).await.unwrap();
+}

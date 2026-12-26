@@ -158,7 +158,9 @@ impl ReplicaReader {
                 .ok_or_else(|| Status::failed_precondition("snapshot expired; restart read"))?;
             retained.until =
                 Instant::now() + Duration::from_secs(READ_LIMITS.snapshot_idle_seconds);
-            self.pin(retained.view.clone())
+            let mut reader = self.pin(retained.view.clone());
+            reader.archive_fence = retained.archive_fence.clone();
+            reader
         } else {
             self.snapshot()?
         };
@@ -217,7 +219,10 @@ impl ReplicaReader {
         };
         // Ranked scans start strictly after a key. Include a surviving lower
         // bound only when it still occupies that exact observed ordering position.
-        let pivot = if let Some(p) = &position {
+        let external = filter.history() && reader.archive().is_some();
+        let pivot = if let Some(p) = &position
+            && !external
+        {
             let existing = if filter.history() {
                 view.execution_snapshot()?
                     .execution(&p.history_position()?)?
@@ -246,6 +251,13 @@ impl ReplicaReader {
         let mut resume = None;
         let mut scan = || -> Result<Vec<(Key, Decimal, Arc<w::Entity>)>, Status> {
             let boundary = position.as_ref();
+            if external {
+                let page = reader.archive_page(&view, &filter, &read.range, size + 1, &include)?;
+                return page
+                    .into_iter()
+                    .map(|(key, entity)| Ok((key.key, key.rank, Arc::new(entity))))
+                    .collect();
+            }
             if filter.history() {
                 let mut scan_filter = filter.clone();
                 if scan_filter.sort == Sort::Identity {
@@ -389,6 +401,7 @@ impl ReplicaReader {
                 views.insert(
                     key.clone(),
                     RetainedView {
+                        archive_fence: reader.archive_fence.clone(),
                         view: view.clone(),
                         until: Instant::now()
                             + Duration::from_secs(READ_LIMITS.snapshot_idle_seconds),

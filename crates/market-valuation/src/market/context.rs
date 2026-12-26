@@ -27,6 +27,7 @@ type PairFloorCache = BTreeMap<
     ),
     Result<crate::FloorValuation, ValuationError>,
 >;
+type BidCache = BTreeMap<CollectionId, Result<Arc<Vec<GiftOrder>>, ValuationError>>;
 pub struct ValuationContext<'a> {
     snapshot: ValuationSnapshot,
     currency: CurrencyId,
@@ -35,7 +36,7 @@ pub struct ValuationContext<'a> {
     failed_books: RefCell<BTreeMap<CollectionId, ValuationError>>,
     pairs: RefCell<PairFloorCache>,
     matching_floors: RefCell<MatchingFloorCache>,
-    bids: RefCell<BTreeMap<CollectionId, Result<Arc<Vec<GiftOrder>>, ValuationError>>>,
+    bids: RefCell<BidCache>,
     pub(super) reads: RefCell<super::read_set::Observations>,
 }
 impl<'a> ValuationContext<'a> {
@@ -172,6 +173,10 @@ impl<'a> ValuationContext<'a> {
         mut visit: impl FnMut(GiftOrder) -> Result<(), ValuationError>,
     ) -> Result<(), ValuationError> {
         let read = OrderRead::new(query)?;
+        if read.source == OrderSource::History && self.snapshot.history_updates_independently() {
+            // The archive can finish exporting older sales without a new Watch event.
+            self.require_periodic_refresh();
+        }
         self.reads
             .borrow_mut()
             .observe(&self.snapshot, &read.request)?;

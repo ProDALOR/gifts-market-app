@@ -21,6 +21,7 @@ pub(crate) struct Revisions {
     pub dataset: u64,
     pub catalog: u64,
     history: u64,
+    sales: OrdMap<(String, String), u64>,
     pub directory: u64,
     metadata: [u64; 5],
     option_groups: OrdMap<String, OptionGroup>,
@@ -149,6 +150,7 @@ impl Revisions {
             dataset: sequence,
             catalog: sequence,
             history: sequence,
+            sales: OrdMap::new(),
             directory: sequence,
             metadata: [sequence; 5],
             option_groups,
@@ -171,6 +173,17 @@ impl Revisions {
         let mut touched = BTreeMap::new();
         let mut changed_options = BTreeSet::new();
         for change in changes {
+            if history_changed
+                && let Some(w::change::Change::Upsert(entity)) = &change.change
+                && let Some(order) = state::order(entity)
+                && order.mode == w::OrderMode::Executed as i32
+                && let Some(book) = &order.book
+            {
+                next.sales.insert(
+                    (book.item_type_id.clone(), book.currency_id.clone()),
+                    next.sequence,
+                );
+            }
             let key = match &change.change {
                 Some(w::change::Change::Upsert(value)) => state::entity_key(value)?,
                 Some(w::change::Change::Remove(value)) => Key::try_from(
@@ -288,7 +301,14 @@ impl ReplicaReader {
                         .is_some_and(|selection| selection.executed_at.is_some()) =>
             {
                 view.execution_snapshot()?;
-                revisions.history
+                match (&scope.item_type_id, &scope.currency_id) {
+                    (Some(item), Some(currency)) if self.archive().is_some() => revisions
+                        .sales
+                        .get(&(item.clone(), currency.clone()))
+                        .copied()
+                        .unwrap_or(revisions.dataset),
+                    _ => revisions.history,
+                }
             }
             Some(w::selection::Source::Scope(scope))
                 if request

@@ -64,6 +64,7 @@ fn production_dependencies_follow_the_service_boundaries() {
                 "market-media",
                 "market-rates",
                 "market-replica",
+                "market-sales",
                 "market-telegram",
                 "market-telegram-client",
                 "market-telegram-bot",
@@ -111,6 +112,10 @@ fn production_dependencies_follow_the_service_boundaries() {
         ("market-invocations", &[]),
         ("market-rates", &["market-gifts"]),
         (
+            "market-sales",
+            &["market-gifts", "market-hub-protocol", "market-replica"],
+        ),
+        (
             "market-valuation",
             &[
                 "market-replica",
@@ -148,7 +153,7 @@ fn production_dependencies_follow_the_service_boundaries() {
             ],
         ),
         ("market-gifts", &[]),
-        ("market-links", &["market-gifts", "market-gifts-hub"]),
+        ("market-links", &["market-gifts"]),
         ("market-gifts-hub", &["market-gifts", "market-hub-protocol"]),
         (
             "market-replica",

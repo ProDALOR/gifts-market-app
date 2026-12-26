@@ -225,6 +225,9 @@ message PublishRequest {
 }
 message VerifyFeedRequest {
   string observation_token = 1;
+  // Allow bounded removal commits before the final verification watermark.
+  // Retry the same observation after interruption. Default is atomic.
+  bool allow_batches = 2;
 }
 // Execution-time bounds: inclusive from, exclusive until. Either bound may be omitted.
 message Period {

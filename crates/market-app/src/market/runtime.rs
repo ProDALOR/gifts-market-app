@@ -45,9 +45,15 @@ impl MarketRuntime {
         );
         let stop = stop.child_token();
         let cancel = stop.clone().drop_guard();
-        let market =
-            market_replica::ReplicaRuntime::open_with_cancellation(directory, source, stop.clone())
-                .await?;
+        let sales_pool = market_sales::pool_from_env()?;
+        let sales = Arc::new(market_sales::SalesArchive::default());
+        let market = market_replica::ReplicaRuntime::open_active(
+            directory,
+            source,
+            stop.clone(),
+            sales.clone(),
+        )
+        .await?;
         let supervisor = Arc::new(TaskSupervisor::with_stop(stop));
         let diagnostics_stop = supervisor.token();
         supervisor.spawn_critical(
@@ -58,6 +64,15 @@ impl MarketRuntime {
         let reads = market_replica::ReadRuntime::new(market.reader, query_limit, stop.clone())?;
         let services = async {
             ensure!(!supervisor.is_stopping(), "Application is stopping");
+            if let Some(pool) = sales_pool {
+                let sales_stop = supervisor.token();
+                supervisor.spawn_optional(TaskKind::SalesSetup, async move {
+                    sales.initialize(pool, sales_stop).await;
+                    Ok(())
+                })?;
+            } else {
+                tracing::warn!("sales archive unconfigured; historical queries unavailable");
+            }
             if let Some(config) = market_valuation::required_snapshot_history()? {
                 let history = reads.handle().reader().snapshot_history(config)?;
                 let history_stop = supervisor.token();
@@ -334,7 +349,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_before_replication_drains_services_and_preserves_storage() {
         let directory = tempfile::tempdir().unwrap();
-        let mut writer = market_replica::ReplicaWriter::open(directory.path(), "test").unwrap();
+        let mut writer =
+            market_replica::ReplicaWriter::open(&directory.path().join("active"), "test").unwrap();
         let snapshot = writer.begin_snapshot().unwrap().finish("saved").unwrap();
         writer.install_snapshot(snapshot).unwrap();
         drop(writer);
@@ -358,7 +374,8 @@ mod tests {
         assert!(runtime.replication.lock().unwrap().is_none());
         assert!(handle.status().await.is_err());
         drop(runtime);
-        let reopened = market_replica::ReplicaWriter::open(directory.path(), "test").unwrap();
+        let reopened =
+            market_replica::ReplicaWriter::open(&directory.path().join("active"), "test").unwrap();
         assert_eq!(reopened.cursor().unwrap(), "saved");
     }
     #[tokio::test]

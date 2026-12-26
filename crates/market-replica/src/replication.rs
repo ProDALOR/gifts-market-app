@@ -363,8 +363,8 @@ async fn bootstrap_inner(
     } else {
         reader.update_archive_progress(None);
     }
-    let mut indexer =
-        initial.then(|| InitialIndexer::start(replication, jobs, small_index_batches));
+    let mut indexer = (initial && archive_rows.1 != 0)
+        .then(|| InitialIndexer::start(replication, jobs, small_index_batches));
     let mut history_groups = repair::history_groups(plan.incoming.keys()).into_iter();
     let reused = plan.reused;
     let history = plan.split_history();
@@ -379,8 +379,7 @@ async fn bootstrap_inner(
         .await?;
     download_blocks(
         replication,
-        pages,
-        None,
+        (pages, None),
         jobs,
         &mut intake,
         journal.get(),
@@ -440,7 +439,7 @@ async fn bootstrap_inner(
             );
         }
         progress.phase = "snapshot.history.download";
-        let (pages, first) = intake
+        let prefetched = intake
             .healthy(async {
                 prefetched
                     .await
@@ -449,8 +448,7 @@ async fn bootstrap_inner(
             .await?;
         download_blocks(
             replication,
-            pages,
-            first,
+            prefetched,
             jobs,
             &mut intake,
             journal.get(),
@@ -509,7 +507,7 @@ async fn bootstrap_inner(
             ));
         }
         progress.phase = "snapshot.history.download";
-        let (pages, first) = match prefetched {
+        let prefetched = match prefetched {
             Some(prefetched) => {
                 intake
                     .healthy(async {
@@ -523,8 +521,7 @@ async fn bootstrap_inner(
         };
         download_blocks(
             replication,
-            pages,
-            first,
+            prefetched,
             jobs,
             &mut intake,
             journal.get(),
@@ -620,8 +617,7 @@ async fn snapshot_pages(
 
 async fn download_blocks(
     replication: &ReplicationWorker,
-    mut pages: SnapshotPages,
-    first: Option<SnapshotBatch>,
+    (mut pages, first): (SnapshotPages, Option<SnapshotBatch>),
     jobs: &StorageJobs,
     intake: &mut JournalWatch,
     journal: &crate::SnapshotJournal,
@@ -700,18 +696,22 @@ async fn plan_repair(
     let _guard = cancelled.clone().drop_guard();
     let local = async {
         let started = Instant::now();
-        let blocks = replication
+        let (blocks, active_only) = replication
             .mutate(jobs, move |writer| {
-                writer.local_sync_manifest(|| sync_running(&cancelled))
+                Ok((
+                    writer.local_sync_manifest(|| sync_running(&cancelled))?,
+                    writer.reader.archive().is_some(),
+                ))
             })
             .await?;
-        Ok::<_, Status>((blocks, started.elapsed()))
+        Ok::<_, Status>((blocks, active_only, started.elapsed()))
     };
     let remote = async {
         let started = Instant::now();
         Ok::<_, Status>((session.manifest().await?, started.elapsed()))
     };
-    let ((local, local_elapsed), (remote, remote_elapsed)) = tokio::try_join!(local, remote)?;
+    let ((local, active_only, local_elapsed), (remote, remote_elapsed)) =
+        tokio::try_join!(local, remote)?;
     tracing::info!(
         local_blocks = local.len(),
         hub_blocks = remote.blocks.len(),
@@ -719,7 +719,7 @@ async fn plan_repair(
         hub_manifest_ms = remote_elapsed.as_millis(),
         "replica block manifests read"
     );
-    RepairPlan::new(&local, remote)
+    RepairPlan::new(&local, remote, active_only)
 }
 
 #[derive(Clone, Copy, Debug)]

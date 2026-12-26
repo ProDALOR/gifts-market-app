@@ -39,7 +39,13 @@ impl ActorEnvironment {
         permit: ReadPermit,
         work: impl FnOnce(ReplicaReader) -> Result<T, Status> + Send + 'static,
     ) -> ResponseFuture<Result<T, Status>> {
-        let reads = self.reads.clone();
+        Self::blocking_with(self.reads.clone(), permit, work)
+    }
+    pub fn blocking_with<T: Send + 'static>(
+        reads: ReadExecutor,
+        permit: ReadPermit,
+        work: impl FnOnce(ReplicaReader) -> Result<T, Status> + Send + 'static,
+    ) -> ResponseFuture<Result<T, Status>> {
         Box::pin(async move { reads.admitted(permit, work).await? })
     }
 }

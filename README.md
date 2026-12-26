@@ -1,13 +1,13 @@
 # Gifts Market App
 
-A public React market browser with a Rust REST/WebSocket API and a persistent local read replica. Market Hub receives and validates authoritative facts. Each app instance synchronizes those facts once, then serves catalog, order and execution queries locally. Public requests never query the hub.
+A public React market browser with a Rust REST/WebSocket API and a persistent local read replica. Market Hub receives and validates authoritative facts. Each app serves the active market locally and reads sales from the shared ClickHouse projection. Public requests never query the hub.
 
 ```text
-Adapters → Market Hub ── snapshot + Watch ──→ App replica → REST / WebSocket → React
-                          └───────────────→ Another app replica → more visitors
+Adapters → Market Hub ── snapshot + Watch ──→ Active replica ─┐
+                └────→ hub.executions → igifts.sales ────────┴→ API and bot
 ```
 
-Each app process shares one replica across its HTTP workers. Current catalog, feeds and active-order indexes live in RAM. Execution payloads remain in local redb, with chronological, book and typed attribute indexes. Current entities are also persisted so a saved checkpoint always describes fully restorable state. There is no sibling Rust dependency: the copied `market-hub.proto` is the service boundary and the replica stores its generated messages directly.
+Each app process shares one replica across its HTTP workers. The catalog, feeds and active orders live in RAM and are checkpointed in redb. The API, bot and valuation strategies read executions from [ClickHouse](#clickhouse-sales) through the same filtered read path. The Hub and app share a protocol and a database contract without a sibling Rust dependency.
 
 Active orders belong to venue/collection/currency/side partitions, alongside their price, time and gift-number indexes. Ranked indexes share each partition's immutable order records. A global ordered location directory routes venue/order IDs to their current partition and preserves identity cursor ordering; catalog and feed records remain in a separate metadata map. Readers and revision tracking access both through `State` lookup and iteration methods. Same-partition replacements preserve location entries and remove only changed ranks. Snapshot views share unchanged partitions through copy-on-write. See the [partition-owned orders benchmark](docs/partition-owned-orders-benchmark.md) for measured read, update, allocation and memory tradeoffs. The database and cursor formats are unchanged.
 
@@ -37,31 +37,31 @@ Configuration migration: `MARKET_CORE_URL` / `--core` became `MARKET_HUB_URL` / 
 
 ## Synchronization and recovery
 
-A new replica or a rejected Watch cursor starts one block sync session. The hub pins catalog, active book sides and execution days at one checkpoint. The app compares the manifest with local data, downloads only mismatched blocks, and keeps unchanged rows and indexes within them. Watch journals newer updates independently through publication and catch-up. An empty replica requests every block. Upgrade the hub and app together to use the unified snapshot RPCs with existing storage. See [replica bootstrap and recovery](docs/replica-bootstrap.md).
+A new replica or a rejected Watch cursor starts one block sync session. The Hub pins a manifest at one checkpoint. The app compares catalog and active book blocks only. It skips execution days even on an empty database. Watch journals newer updates independently through publication and catch-up.
 
-Bootstrap overlaps bounded snapshot batches with staging, mutates unpublished indexes directly with failure recovery, replays journal deliveries in bounded groups, and logs index, storage, queue and publication timings. See [bootstrap performance and recovery](docs/replica-bootstrap.md) for bottlenecks, measurements and troubleshooting.
+The first start after this change uses `MARKET_DATA_DIR/active/replica.redb`. The app leaves the previous `MARKET_DATA_DIR/replica.redb` untouched for rollback. Ensure the Hub has exported your history and verify the projection before switching over. The automatic backfill reads Hub data and cannot recover sales held only in an old app database.
 
-Normal operation needs one authenticated Watch stream through a reusable gRPC channel. Ready deliveries publish a new RAM/history view without waiting for disk. A dedicated `replica-persistence` thread writes them in order and coalesces only already-ready jobs, without a collection timer. The queue is bounded to 256 jobs and 16 MiB of estimated payload; saturation returns explicit backpressure. New executions merge into a small immutable indexed tail immediately, so active removal and history visibility remain atomic before persistence. Completion refreshes the durable base without invalidating logical revisions or pinned readers.
+Watch publishes the active state and Feed before persistence. New sales also enter a pinned in-memory tail capped at 2,048 records and 4 MiB of encoded data. History reads merge that tail with ClickHouse results by exact sort key and execution identity. The tail bridges normal export lag. A restart or prolonged lag can leave a temporary gap until the Hub completes its export.
 
-A successful live publication is not a durable checkpoint. Reconnect and graceful shutdown drain accepted writes; restart resumes only the cursor committed atomically with its covered facts. Hard crashes may lose unflushed live updates; Watch replay or a replacement snapshot repairs them. Repeated acknowledgements at the published checkpoint need no write, and identical observations/execution retries avoid data invalidation. Execution timestamps determine history order; opaque Watch cursors determine replication progress, retaining late backfills.
+The dedicated persistence worker commits active changes, including removals for sold listings, and their Watch cursor together. It never contacts ClickHouse. Reconnect and graceful shutdown drain accepted writes. Watch replay or a fresh active snapshot repairs missed changes after a crash.
 
-Internal entity kinds, order modes, sort order and index tags use validated enums. Entity and execution keys have named fields; numeric codes and tuple layouts are converted at the protocol, database and continuation boundaries. Existing databases and valid pagination tokens keep their original format.
+History reads have separate bounded workers, shared admission, cancellation and a six-second database deadline. A retained page carries the first read’s ingestion watermark so later backfills do not shift ordinary pagination. History watches recheck every minute for backfills even without a Watch event. See [replica bootstrap and recovery](docs/replica-bootstrap.md).
 
-After local state is restored at startup, saved state is available while market updates are delayed. The app resumes Watch from its durable checkpoint. If the cursor expired or the hub restarted, it builds a replacement database while continuing to serve the previous copy. Completion swaps catalog, active orders and history together; facts absent from the replacement snapshot disappear too. An interrupted build is discarded on startup.
+After local restore, saved data remains available during Watch reconnects. A failed or unconfigured sales connection leaves catalog, asks, bids, Feed and ask-based pricing available. History-dependent reads report unavailable instead of treating a short Watch tail as complete history. Readiness describes the active market.
 
-Clean startup validates the current schema and service identity in a read transaction, reuses persisted execution ranks, and restores current records through an insert-only path. Only an empty database is initialized. Unsupported formats and missing required tables fail startup before the saved checkpoint is used. Current-format databases reopen in place. The replica rolls back an interrupted merge before restore and discards its temporary staging files. See [startup measurements](docs/startup-benchmark.md).
+Clean startup validates the schema and service identity, restores current records and recovers interrupted merges. See [startup measurements](docs/startup-benchmark.md).
 
-Startup logs begin before local database recovery. Named phases report their duration and emit `startup still in progress` every five seconds while pending. After an unclean stop, `replica database repair progress` reports redb's estimated percentage and elapsed time at repair milestones. The percentage can stay fixed during a long scan. `replica database opened` marks completion of the database open. Current-state restore, revision indexes, media cache and HTTP initialization have separate logs. Initial execution indexing reports its own progress during block sync. Large restores report row progress, and an interrupted snapshot build is logged before removal. `market app services started` means process initialization is finished, while `/readyz` and `market.status` continue to report data availability. The default Docker `RUST_LOG=info` shows these messages. The new logs use the existing database format and require no Docker cache clearing.
+Startup logs begin before local database recovery. Named phases report their duration and emit `startup still in progress` every five seconds while pending. After an unclean stop, `replica database repair progress` reports redb's estimated percentage and elapsed time at repair milestones. The percentage can stay fixed during a long scan. `replica database opened` marks completion of the database open. Current-state restore, revision indexes, media cache and HTTP initialization have separate logs. Large restores report row progress, and an interrupted snapshot build is logged before removal. `market app services started` means process initialization is finished, while `/readyz` and `market.status` continue to report data availability. The default Docker `RUST_LOG=info` shows these messages. The new logs use the existing database format and require no Docker cache clearing.
 
 SIGINT/SIGTERM handling starts before startup work is polled. Replica restore, initial indexing and media scanning stop cooperatively between operations; the current redb operation or filesystem call finishes safely first. Startup failure and cancellation drain started services, reads and media work through the normal shutdown path. Accepted live writes still drain to a durable checkpoint. Abandoning a startup future requests cancellation and keeps database cleanup on storage workers; its directory lock is released when that cleanup finishes.
 
 Market reads remain available during update delays. The connection-level `market.status` message reports `available`, `delayed` or `unavailable`, without storage or synchronization metadata. The GUI shows **Updates delayed** when fresh updates are interrupted. Valuations retain their calculation time and a `stale` flag; raw hub cursors and sync state are absent from public results and errors. `/readyz` still succeeds when saved market data can be served.
 
-To rebuild an unsupported or damaged replica, stop the app and move `replica.redb` aside. Restart the app to sync a fresh copy of the history still available from the hub. Keep the saved file until you have verified history and live updates. Leave `session.key`, Telegram credentials, and media in place. Never share a redb directory between running app instances. Disk usage includes execution history and, during a rebuild, the replacement database and its Watch journal.
+To rebuild damaged active state, stop the app and move the `active` directory aside. Restart and verify the new copy before removing the backup. Leave session credentials and media in place. Give each process its own data directory.
 
 ## Docker
 
-Copy `.env.example` to `.env` and set a reachable `MARKET_HUB_URL` and an issued `MARKET_HUB_TOKEN`. The app joins an existing Docker network named `market`; set `MARKET_NETWORK` in `.env` to use another network. The hub container must join the same network to be reachable by service name. If the hub is remote and you have no existing network, create it once with `docker network create market`. Start with:
+For historical data, [configure ClickHouse](#clickhouse-sales) before starting the new app. Copy `.env.example` to `.env` and set a reachable `MARKET_HUB_URL` and an issued `MARKET_HUB_TOKEN`. The app joins an existing Docker network named `market`; set `MARKET_NETWORK` in `.env` to use another network. The hub container must join the same network to be reachable by service name. If the hub is remote and you have no existing network, create it once with `docker network create market`. Start with:
 
 ```sh
 docker compose config --quiet
@@ -91,6 +91,54 @@ The image binds `0.0.0.0:8080`, stores the replica in `/data` and bot state in `
 The container becomes healthy when market data can be served, including saved data during an update outage. If it stays unhealthy, check `docker compose logs --tail=100 market-app` and `docker compose exec market-app curl --fail --silent --show-error http://127.0.0.1:8080/readyz`. Detailed synchronization and upstream retry diagnostics remain in application logs. `/healthz` checks the process; `/readyz` checks data availability. Both remain operational probes and are omitted from the consumer OpenAPI reference.
 
 The Dockerfile has three stages: Rust compilation, frontend compilation and the final runtime image. The preview helper is built alongside the application; it requires no separate toolchain. A single `.dockerignore` excludes credentials, local state and generated assets from the build context. The frontend build generates public OpenAPI and TypeScript types before building React. Generated clients, dependencies and built assets are ignored. The Node build exports its schema using the compiled Rust binary.
+
+## ClickHouse sales
+
+Both services use native TCP on one existing ClickHouse server. The Hub creates `hub.executions`. The app creates the [igifts.sales materialized view](crates/market-sales/src/projection.sql) and fills missing sales in the background. Either service can start first. Live market startup does not wait for ClickHouse.
+
+### Database and Hub server
+
+Provision the two service accounts once as a ClickHouse administrator, for example with `docker exec -it <clickhouse-container> clickhouse-client`. Substitute different passwords. Existing users keep their passwords. No administrator credentials are needed in the services.
+
+```sql
+CREATE USER IF NOT EXISTS hub_writer IDENTIFIED BY '<writer password>';
+GRANT CREATE DATABASE ON hub.* TO hub_writer;
+GRANT CREATE TABLE, INSERT ON hub.executions TO hub_writer;
+GRANT TABLE ENGINE ON ReplacingMergeTree TO hub_writer;
+
+CREATE USER IF NOT EXISTS igifts_owner IDENTIFIED BY '<owner password>';
+GRANT SELECT ON hub.executions TO igifts_owner;
+GRANT CREATE DATABASE ON igifts.* TO igifts_owner;
+GRANT CREATE VIEW, SELECT, INSERT, ALTER MODIFY COMMENT ON igifts.sales TO igifts_owner;
+GRANT TABLE ENGINE ON ReplacingMergeTree TO igifts_owner;
+```
+
+The Hub defaults to `tcp://clickhouse:9000` on the shared Docker network. Keep the signing key and set `MARKET_CLICKHOUSE_PASSWORD` to the writer password in its `.env`. Run `docker compose up --build -d --wait market-hub` in the Hub project. Keep the existing data volumes and export cursor.
+
+For an app on another machine, bind the ClickHouse native port to the VPN interface in the database project, for example `10.0.0.1:9000:9000`. Alternatively use native TLS with a trusted certificate and restrict connections to the app server. Keep plaintext port 9000 private.
+
+### App server
+
+Set the ClickHouse credentials in the runtime Compose directory's `.env`. The username defaults to `igifts_owner`. If your owner account is named `app`, uncomment the username below. Use the database VPN address or `tcp://db.example.com:9440?secure=true` for native TLS. On the same Docker network as `clickhouse`, omit the URL. Omit both the URL and password to run without archived sales.
+
+```dotenv
+MARKET_CLICKHOUSE_URL=tcp://10.0.0.1:9000
+# MARKET_CLICKHOUSE_USER=app
+MARKET_CLICKHOUSE_PASSWORD=<owner password>
+```
+
+**Upgrading from manual migration** — Replace the previous reader password and remove `MARKET_CLICKHOUSE_USER=igifts_reader`. The default user is now `igifts_owner`. Existing owners need the additional `ALTER MODIFY COMMENT` grant shown above. Set `MARKET_CLICKHOUSE_USER` only for a custom account. Keep the view's original definer active.
+
+```sh
+docker compose up --build -d --wait market-app
+docker compose logs --tail=50 market-app
+```
+
+The app attaches the view before backfill, processes missing sales newest partition first and limits each query to two threads and 512 MiB. Archive reads become available at `sales archive ready`. Check the reader with `docker compose exec market-app market-sales recent tg.gift.5775966332847654507 GRAM`. An empty result is valid for collections without sales.
+
+The app reserves the view comment for a completion marker containing the source table UUID. An interrupted setup retries safely, skipping existing venue and order IDs. Normal restarts check metadata only. To force reconciliation, an administrator can run `ALTER TABLE igifts.sales MODIFY COMMENT ''` and restart the app. A custom comment or an incompatible view requires an administrator to review it first. For a legacy preview view missing `first_seen_version` or `market_url`, preserve it with `RENAME TABLE igifts.sales TO igifts.sales_v1` before restarting. Keep `hub.executions` intact.
+
+The integration test needs an isolated ClickHouse server with an empty Hub table and no sales view. Run `CLICKHOUSE_TEST_URL=tcp://127.0.0.1:9000 cargo test -p market-sales --test clickhouse -- --ignored`.
 
 ## Gift previews and media
 
@@ -429,7 +477,7 @@ Floors, premiums and the additive estimate retain exact quote precision. The for
 
 Opening a concrete gift preview sends its existing collection and traits directly, plus its optional number and quote currency. A disappeared listing or history-only gift does not require an ask lookup. Missing catalog slugs do not block requests. The preview highlights the final mark and shows all components and errors. Watched estimates refresh automatically at the one-minute boundary; switching or closing the preview releases its subscription. Reports requested before an update interruption remain potentially outdated through recovery, including responses that arrive late. Reconnect restores live subscriptions without replaying valuation requests. There are no valuation requests for cards in the market list. Gifts without a known number can still request an attribute estimate. The number, when supplied, narrows ask-floor and execution selections; it does not affect the additive formula. Criteria bids instead request the current matching ask floor for their accepted conditions, without a hypothetical individual gift.
 
-URL and collection/number lookups seek exact number-index bounds in current listings and recorded executions across loaded quote currencies. These lookup observations have their own active/history dependencies; execution-only changes do not invalidate independent floor preparation. Same-gift listings can fill missing traits, but contradictory identities or traits are rejected. Collections advertising the same canonical slug are ambiguous and rejected. Display names do not participate in slug resolution. Metadata may resolve from a retained expired ask; expired asks never supply valuation evidence. Criteria bids are excluded from gift lookup. Edition numbers and range bounds are positive JSON integers (`GiftNumber`); unknown gift numbers and traits remain nullable. Concrete gift orders must have quantity one and their collection must match the order book; criteria orders may have larger positive quantities. `GiftOrder` is an immutable domain value, built with `TryFrom<GiftOrderData>`; drafts can be edited, but consumers only receive checked orders. Construction requires execution time exactly for `executed` orders. The hub adapter also rejects execution lineage on active asks/bids. Observation can follow execution for historical backfills, so these timestamps are not forced into creation-time ordering. Native orders have no JSON/OpenAPI representation: presentation belongs to `OrderResponse`, shared by REST and WebSocket.
+URL and collection/number lookups use exact number filters in current listings and recorded executions across loaded quote currencies. These lookup observations have their own active/history dependencies; execution-only changes do not invalidate independent floor preparation. Same-gift listings can fill missing traits, but contradictory identities or traits are rejected. Collections advertising the same canonical slug are ambiguous and rejected. Display names do not participate in slug resolution. Metadata may resolve from a retained expired ask; expired asks never supply valuation evidence. Criteria bids are excluded from gift lookup. Edition numbers and range bounds are positive JSON integers (`GiftNumber`); unknown gift numbers and traits remain nullable. Concrete gift orders must have quantity one and their collection must match the order book; criteria orders may have larger positive quantities. `GiftOrder` is an immutable domain value, built with `TryFrom<GiftOrderData>`; drafts can be edited, but consumers only receive checked orders. Construction requires execution time exactly for `executed` orders. The hub adapter also rejects execution lineage on active asks/bids. Observation can follow execution for historical backfills, so these timestamps are not forced into creation-time ordering. Native orders have no JSON/OpenAPI representation: presentation belongs to `OrderResponse`, shared by REST and WebSocket.
 
 Gift valuation admits 32 concurrent requests with a thirty-second deadline. Collection summaries prepare only the collection floor and unique-gift count. One cache table holds at most 512 collection/currency entries, each with a summary, optional traits and one refresh deadline. Only selected collections prepare independent model, backdrop and symbol floors; at most eight entries retain those trait maps. Model/backdrop combinations are read directly from the indexed orderbook when requested; no pair table is built. Preparation checks relevant catalog/order revisions and listing expiry at the one-minute refresh boundary. Periodic checks reuse unchanged statistics. Exact decimal arithmetic, cross-venue gift deduplication, cancellation and read budgets are preserved. Debug preparation logs include collection, currency, preparation mode, row count and elapsed time.
 
@@ -637,7 +685,7 @@ Collections, models, backdrops and symbols support native IDs and explicit alias
 
 The market GUI temporarily requires one collection and omits the All gifts option while cross-collection indexes are improved. Startup and older links without a collection choose the first available collection, preferring the current currency, before opening an order query or watch. Portfolio keeps All gifts and its shared backdrop/symbol choices from `/catalog`; it does not download all model catalogs. Selected collection choices retain their own rarity and floors; changing collections preserves shared trait selections and clears models. URLs prefer explicit slugs and unambiguous names. Portfolio All gifts uses the same picker data and selectors. Alias-filtered page versions bind the resolved selection as well as the inventory; clients continue with the first page’s version. Changed aliases restart visited coverage atomically without a Telegram inventory check. The bot accepts `/market collection=ResistanceDog model=Dogfather backdrop=Black symbol=Crown`, or `/market backdrop=Black` across collections. Bot market commands accept native IDs, `@slug:` and `@name:` references; source-specific `@tg:` and other legacy namespaces are rejected. Use percent encoding for spaces in command values, such as `model=Dark%20Knight`. It returns twelve orders in a three-column grid, with Previous/Next and an Open market link. Multiple alternatives and view controls use the readable grammar below; named command arguments remain supported.
 
-Alias interpretation lives in the pure `market-gifts-hub::AliasCatalog` adapter. Data actors cache its bounded indexes by pinned catalog revision; valuation reads share a lazy alias projection within their pinned snapshot. Alias indexes are rebuilt on metadata changes, with cancellation and membership/expansion budgets. Shared catalog lists use `Arc`s. Exact bids use collection-specific native predicates, and history merges one bounded head per collection rather than allocating a page for each. Hub protocol and persisted order identities are unchanged.
+Alias interpretation lives in the pure `market-gifts-hub::AliasCatalog` adapter. Data actors cache its bounded indexes by pinned catalog revision; valuation reads share a lazy alias projection within their pinned snapshot. Alias indexes are rebuilt on metadata changes, with cancellation and membership/expansion budgets. Shared catalog lists use `Arc`s. Exact bids use collection-specific native predicates, and Sales queries push filters, ordering and range bounds down to ClickHouse. Hub protocol and persisted order identities are unchanged.
 
 ### Readable market links
 

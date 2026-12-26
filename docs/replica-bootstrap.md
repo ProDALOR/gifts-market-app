@@ -1,5 +1,13 @@
 # Replica bootstrap and recovery
 
+## Market app
+
+The app uses a separate `active/replica.redb` under its data directory. Bootstrap and repair request only catalog and active books. The Watch journal covers concurrent changes up to handoff. Live executions reach Feed and a short in-memory tail, then only the corresponding active removal and checkpoint reach local storage. A ClickHouse outage cannot hold up publication. See [sales setup and upgrades](../README.md#clickhouse-sales) for the shared archive.
+
+## Standalone replica and historical benchmarks
+
+The following measurements and full-history recovery procedures apply to the standalone replica with local executions enabled. The app skips execution block download, index preparation, archive progress and local historical replay.
+
 A saved replica restores its local state and resumes Watch from its durable checkpoint. A fresh replica, an expired cursor or a changed hub generation starts block sync. Readers can keep using the previous consistent view during repair.
 
 ## Block sync

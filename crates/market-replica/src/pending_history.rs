@@ -28,12 +28,48 @@ struct Execution {
 }
 #[derive(Clone, Default)]
 pub(super) struct Pending {
+    recent: im::Vector<Arc<w::Order>>,
+    recent_bytes: usize,
     orders: im::OrdMap<Position, Execution>,
     identities: im::OrdMap<(String, String), Position>,
     ranks: im::OrdMap<Rank, ()>,
     tail_allocation: u128,
 }
 impl Snapshot {
+    /// Bridge the Hub's asynchronous export. This tail is part of the pinned
+    /// view, independent of when local checkpoint writes complete.
+    pub(crate) fn with_recent<'a>(
+        &self,
+        changes: impl Iterator<Item = &'a w::Change>,
+    ) -> (Self, bool) {
+        let mut next = self.clone();
+        let tail = &mut next.pending;
+        let mut changed = false;
+        for change in changes {
+            let Some(w::change::Change::Upsert(entity)) = &change.change else {
+                continue;
+            };
+            let Some(order) =
+                state::order(entity).filter(|o| o.mode == w::OrderMode::Executed as i32)
+            else {
+                continue;
+            };
+            changed = true;
+            tail.recent_bytes += order.encoded_len();
+            tail.recent.push_back(Arc::new(order.clone()));
+            while tail.recent.len() > 2048 || tail.recent_bytes > 4 * 1024 * 1024 {
+                tail.recent_bytes -= tail
+                    .recent
+                    .pop_front()
+                    .expect("nonempty sale tail")
+                    .encoded_len();
+            }
+        }
+        (next, changed)
+    }
+    pub(crate) fn recent(&self) -> impl Iterator<Item = &w::Order> {
+        self.pending.recent.iter().map(Arc::as_ref)
+    }
     pub(crate) fn stage<'a>(
         &self,
         sequence: u64,
