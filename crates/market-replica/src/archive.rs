@@ -8,10 +8,18 @@ use crate::{
     types::Key,
 };
 use rust_decimal::Decimal;
-use std::sync::OnceLock;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type Fence = Arc<OnceLock<u64>>;
+/// The source's ingestion boundary and the partitions visible at that boundary.
+/// Retained with the read lease, including when the first page has no matches.
+#[derive(Debug)]
+pub struct ArchiveSnapshot {
+    pub watermark: u64,
+    pub partitions: Vec<i64>,
+}
+
+pub(crate) type Fence = Arc<OnceCell<ArchiveSnapshot>>;
 
 pub struct Bound<'a> {
     pub rank: Decimal,
@@ -45,7 +53,7 @@ pub struct ArchiveQuery<'a> {
     pub end: Option<Bound<'a>>,
     pub limit: usize,
     /// The adapter pins its own ingestion watermark for a paginated snapshot.
-    pub fence: &'a OnceLock<u64>,
+    pub fence: &'a OnceCell<ArchiveSnapshot>,
 }
 
 /// Called only by admitted blocking read workers. Return ordered, distinct
@@ -194,9 +202,12 @@ mod tests {
             _: &CancellationToken,
         ) -> Result<Vec<w::Order>, Status> {
             if q.start.is_some() {
-                assert_eq!(q.fence.get(), Some(&17));
+                assert_eq!(q.fence.get().unwrap().watermark, 17);
             }
-            q.fence.get_or_init(|| 17);
+            let _ = q.fence.set(ArchiveSnapshot {
+                watermark: 17,
+                partitions: vec![],
+            });
             Ok(vec![
                 order("sold", "2", Some(30)),
                 order("older", "1", Some(10)),

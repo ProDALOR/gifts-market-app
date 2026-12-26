@@ -3,8 +3,8 @@
 A public React market browser with a Rust REST/WebSocket API and a persistent local read replica. Market Hub receives and validates authoritative facts. Each app serves the active market locally and reads sales from the shared ClickHouse projection. Public requests never query the hub.
 
 ```text
-Adapters → Market Hub ── snapshot + Watch ──→ Active replica ─┐
-                └────→ hub.executions → igifts.sales ────────┴→ API and bot
+Adapters → Market Hub ── snapshot + Watch ─────────────→ Active replica ─┐
+                └────→ hub.executions → igifts.sales_mv → igifts.sales ─┴→ API and bot
 ```
 
 Each app process shares one replica across its HTTP workers. The catalog, feeds and active orders live in RAM and are checkpointed in redb. The API, bot and valuation strategies read executions from [ClickHouse](#clickhouse-sales) through the same filtered read path. The Hub and app share a protocol and a database contract without a sibling Rust dependency.
@@ -45,7 +45,7 @@ Watch publishes the active state and Feed before persistence. New sales also ent
 
 The dedicated persistence worker commits active changes, including removals for sold listings, and their Watch cursor together. It never contacts ClickHouse. Reconnect and graceful shutdown drain accepted writes. Watch replay or a fresh active snapshot repairs missed changes after a crash.
 
-History reads have separate bounded workers, shared admission, cancellation and a six-second database deadline. A retained page carries the first read’s ingestion watermark so later backfills do not shift ordinary pagination. History watches recheck every minute for backfills even without a Watch event. See [replica bootstrap and recovery](docs/replica-bootstrap.md).
+History reads have separate bounded workers, shared admission, cancellation and a six-second deadline for the entire page. The first read pins the partition list and ClickHouse ingestion watermark together, even when the page is empty. Later pages reuse both so new backfills do not shift the results. Time sorts start with one 30-day partition and stop when the page fills. Sparse pages and price or gift-number sorts read up to four partitions per query, with a 256 MiB limit. If a batch hits that limit, the reader retries one partition at a time within the same deadline. History watches recheck every minute for backfills even without a Watch event. See [replica bootstrap and recovery](docs/replica-bootstrap.md).
 
 After local restore, saved data remains available during Watch reconnects. A failed or unconfigured sales connection leaves catalog, asks, bids, Feed and ask-based pricing available. History-dependent reads report unavailable instead of treating a short Watch tail as complete history. Readiness describes the active market.
 
@@ -94,7 +94,7 @@ The Dockerfile has three stages: Rust compilation, frontend compilation and the 
 
 ## ClickHouse sales
 
-Both services use native TCP on one existing ClickHouse server. The Hub owns execution history in `hub.executions`. The app creates the [igifts.sales materialized view](crates/market-sales/src/projection.sql) and fills missing sales in the background. A new or unfinished Hub journal needs ClickHouse to load the remaining terminal order IDs before serving live traffic. The Hub builds full fingerprints in the background and checkpoints each block. A completed journal supports offline restarts.
+Both services use native TCP on one existing ClickHouse server. The Hub owns execution history in `hub.executions`. The app creates the `igifts.sales` table and the [igifts.sales_mv materialized view](crates/market-sales/src/projection.sql). The view writes new gift executions into the table. The app backfills missing rows from the Hub in the background. A new or unfinished Hub journal needs ClickHouse to load the remaining terminal order IDs before serving live traffic. The Hub builds full fingerprints in the background and checkpoints each block. A completed journal supports offline restarts.
 
 ### Database and Hub server
 
@@ -109,13 +109,42 @@ GRANT TABLE ENGINE ON ReplacingMergeTree TO hub_writer;
 CREATE USER IF NOT EXISTS igifts_owner IDENTIFIED BY '<owner password>';
 GRANT SELECT ON hub.executions TO igifts_owner;
 GRANT CREATE DATABASE ON igifts.* TO igifts_owner;
-GRANT CREATE VIEW, SELECT, INSERT, ALTER MODIFY COMMENT ON igifts.sales TO igifts_owner;
+GRANT CREATE TABLE, SELECT, INSERT, ALTER MODIFY COMMENT ON igifts.sales TO igifts_owner;
+GRANT CREATE VIEW, SHOW COLUMNS ON igifts.sales_mv TO igifts_owner;
 GRANT TABLE ENGINE ON ReplacingMergeTree TO igifts_owner;
 ```
 
 The Hub defaults to `tcp://clickhouse:9000` on the shared Docker network. Keep the signing key and set `MARKET_CLICKHOUSE_PASSWORD` to the writer password in its `.env`. Run `docker compose up --build -d --wait market-hub` in the Hub project. Keep the existing data volume. A new journal builds its terminal index from ClickHouse. Existing journals retain pending deliveries across restarts. The Hub ignores older archive files.
 
 For an app on another machine, bind the ClickHouse native port to the VPN interface in the database project, for example `10.0.0.1:9000:9000`. Alternatively use native TLS with a trusted certificate and restrict connections to the app server. Keep plaintext port 9000 private.
+
+### One-time sales upgrade
+
+Skip this section on new installations. If the old app created a materialized view named `igifts.sales`, an administrator must free that name. The app never renames or drops existing objects. Apply the grants above to the existing app user, substituting its name for `igifts_owner`. Keep the Hub and ClickHouse running.
+
+1. Build the updated app image and stop the old app instances. Make sure ClickHouse has room for a second copy of the projected sales while the backup is retained.
+2. Run this check as a ClickHouse administrator.
+
+```sql
+SELECT name, engine FROM system.tables
+WHERE database = 'igifts' AND name IN ('sales', 'sales_mv', 'sales_legacy');
+```
+
+3. Run the following **only** if `sales` is a `MaterializedView` and neither other name is in use. If `sales` is already a `ReplacingMergeTree`, leave it in place. Never modify the hidden `.inner_id.*` table directly.
+
+```sql
+RENAME TABLE igifts.sales TO igifts.sales_legacy;
+DETACH TABLE igifts.sales_legacy PERMANENTLY SYNC;
+```
+
+4. Start the updated app. It creates the table and attaches the new materialized view before reading historical rows, including sales that arrived during the upgrade. Wait for `sales archive ready`, run the check again and confirm that the Sales tab shows both historical and recent executions.
+
+The [detached backup](https://clickhouse.com/docs/reference/statements/detach) survives server restarts. Its hidden storage may still appear in the database browser. **Optional permanent cleanup** after verifying the new archive and deciding you no longer need the backup uses the old view name only. Run both statements together as an administrator. Reattaching the old view briefly enables it again.
+
+```sql
+ATTACH TABLE igifts.sales_legacy;
+DROP VIEW igifts.sales_legacy SYNC;
+```
 
 ### App server
 
@@ -127,7 +156,7 @@ MARKET_CLICKHOUSE_URL=tcp://10.0.0.1:9000
 MARKET_CLICKHOUSE_PASSWORD=<owner password>
 ```
 
-**Upgrading from manual migration** — Replace the previous reader password and remove `MARKET_CLICKHOUSE_USER=igifts_reader`. The default user is now `igifts_owner`. Existing owners need the additional `ALTER MODIFY COMMENT` grant shown above. Set `MARKET_CLICKHOUSE_USER` only for a custom account. Keep the view's original definer active.
+Keep the app user active. It is the materialized view definer and needs permission to read `hub.executions` and insert into `igifts.sales`.
 
 ```sh
 docker compose up --build -d --wait market-app
@@ -136,9 +165,9 @@ docker compose logs --tail=50 market-app
 
 The app attaches the view before backfill and processes missing sales newest partition first. Backfill queries keep a 512 MiB memory limit. Each partition uses a single read and insert stream with smaller blocks to leave room for the existing order IDs and gift attributes. Archive reads become available at `sales archive ready`. Check the reader with `docker compose exec market-app market-sales recent tg.gift.5775966332847654507 GRAM`. An empty result is valid for collections without sales.
 
-The app reserves the view comment for a completion marker containing the source table UUID. An interrupted setup retries safely, skipping existing venue and order IDs. Normal restarts check metadata only. To force reconciliation, an administrator can run `ALTER TABLE igifts.sales MODIFY COMMENT ''` and restart the app. A custom comment or an incompatible view requires an administrator to review it first. For a legacy preview view missing `first_seen_version` or `market_url`, preserve it with `RENAME TABLE igifts.sales TO igifts.sales_v1` before restarting. Keep `hub.executions` intact.
+The app stores a backfill marker in the `igifts.sales` table comment. The marker identifies the source table, destination table and materialized view by UUID. Warm restarts check metadata only. Recreating a missing view triggers reconciliation even if the table was previously complete. An interrupted backfill skips existing venue and order IDs. To force a new check after manually truncating the destination, run `ALTER TABLE igifts.sales MODIFY COMMENT ''` and restart the app. Leave `hub.executions` intact.
 
-The integration test needs an isolated ClickHouse server with an empty Hub table and no sales view. Run `CLICKHOUSE_TEST_URL=tcp://127.0.0.1:9000 cargo test -p market-sales --test clickhouse -- --ignored`.
+The integration test requires a disposable ClickHouse server with an empty `hub.executions`, no objects in `igifts` and privileges to create and drop test views. Run `CLICKHOUSE_TEST_URL=tcp://127.0.0.1:9000 cargo test -p market-sales --test clickhouse -- --ignored`.
 
 ## Gift previews and media
 

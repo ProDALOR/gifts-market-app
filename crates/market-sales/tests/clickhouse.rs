@@ -7,16 +7,22 @@ use market_gifts::{CollectionId, CurrencyId};
 use market_hub_protocol::wire as w;
 use market_replica::{
     Sort,
-    archive::{ArchiveQuery, Bound, ExecutionArchive, Scope},
+    archive::{ArchiveQuery, ArchiveSnapshot, Bound, ExecutionArchive, Scope},
 };
 use market_sales::{SalesArchive, ensure_sales, recent};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-/// Use a disposable server with the Hub schema installed. Never drop an existing view.
+/// Use a disposable server with the Hub schema installed. Only remove objects created by this test.
 #[tokio::test]
 #[ignore = "requires a fresh CLICKHOUSE_TEST_URL with hub.executions"]
 async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()> {
+    // This scenario holds several native queries and worker futures.
+    Box::pin(sales_scenario()).await
+}
+
+async fn sales_scenario() -> Result<()> {
     let pool = Pool::new(
         std::env::var("CLICKHOUSE_TEST_URL")?
             .parse::<Options>()?
@@ -26,10 +32,10 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
     let mut client = pool.get_handle().await?;
     assert_eq!(
         client
-            .query("EXISTS TABLE igifts.sales")
+            .query("SELECT count() FROM system.tables WHERE database='igifts'")
             .fetch_all()
             .await?
-            .get::<u8, _>(0, 0)?,
+            .get::<u64, _>(0, 0)?,
         0,
         "use a fresh test server"
     );
@@ -66,6 +72,7 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
         (venue_id, order_id, item_type_id, currency_id, executed_at_ms, observed_at_ms, price, quantity)
         VALUES ('one', 'fraction', 'tg.gift.777', 'GRAM', 1, 1, 2, 0.25)").await?;
     assert_eq!(ensure_sales(&pool).await?, 2);
+    Box::pin(verify_layout(&pool)).await?;
     let archive = Arc::new(SalesArchive::default());
     archive
         .initialize(pool.clone(), CancellationToken::new())
@@ -78,8 +85,9 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
     assert_eq!(sales[0].price.as_str(), "10.000000000000000000000000001");
     assert!(sales[0].backdrop_id.is_none());
     assert!(sales[1].number.is_none());
-    let fence = Arc::new(OnceLock::new());
-    let page = |sort: Sort, after: Option<w::Order>, fence: Arc<OnceLock<u64>>| {
+    type Fence = Arc<OnceCell<ArchiveSnapshot>>;
+    let fence = Fence::default();
+    let page = |sort: Sort, after: Option<w::Order>, fence: Fence, limit| {
         let archive = archive.clone();
         tokio::task::spawn_blocking(move || {
             let attr = w::AttributePredicate {
@@ -110,10 +118,10 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
                     scope: &scope,
                     period: Some(&w::Period {
                         from_ms: Some(1),
-                        until_ms: Some(8000000001),
+                        until_ms: Some(25_920_000_000),
                     }),
                     sort,
-                    limit: 5,
+                    limit,
                     start: after.as_ref().map(|row| Bound {
                         rank: sort.rank(row, true).unwrap(),
                         executed_at_ms: row.executed_at_ms.unwrap(),
@@ -128,15 +136,24 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
             )
         })
     };
-    let original = page(Sort::TimeDesc, None, fence.clone()).await??;
+    let original = page(Sort::TimeDesc, None, fence.clone(), 5).await??;
     assert_eq!(original.len(), 2);
+    // A retained page can still have live Watch rows when the archive is empty.
+    let empty = Fence::default();
+    let exhausted = page(Sort::TimeDesc, original.last().cloned(), empty.clone(), 5);
+    assert!(exhausted.await??.is_empty());
+    assert_eq!(empty.get().unwrap().partitions, [0, 3]);
     for _ in 0..2 {
         client
             .execute(insert("one", "late", &collection, 2, 4294967296))
             .await?;
     }
     let live = recent(&pool, &collection, &currency).await?;
-    assert_eq!(page(Sort::TimeDesc, None, fence).await??, original);
+    assert_eq!(page(Sort::TimeDesc, None, empty, 5).await??, original);
+    assert_eq!(
+        page(Sort::TimeDesc, None, fence.clone(), 5).await??,
+        original
+    );
     for sort in [
         Sort::TimeDesc,
         Sort::TimeAsc,
@@ -145,10 +162,23 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
         Sort::NumberAsc,
         Sort::NumberDesc,
     ] {
-        let fence = Arc::new(OnceLock::new());
-        let rows = page(sort, None, fence.clone()).await??;
+        let fence = Fence::default();
+        let rows = page(sort, None, fence.clone(), 5).await??;
         assert_eq!(rows.len(), 3);
-        assert_eq!(page(sort, Some(rows[0].clone()), fence).await??, rows[1..]);
+        let times: Vec<_> = rows.iter().map(|r| r.executed_at_ms.unwrap()).collect();
+        let mut expected = match sort {
+            Sort::NumberAsc | Sort::NumberDesc => [8000000000, 1, 2],
+            _ => [1, 2, 8000000000],
+        };
+        if sort.descending() {
+            expected.reverse();
+        }
+        assert_eq!(times, expected, "{sort:?}");
+        assert_eq!(page(sort, None, fence.clone(), 1).await??, rows[..1]);
+        assert_eq!(
+            page(sort, Some(rows[0].clone()), fence, 2).await??,
+            rows[1..]
+        );
     }
     assert_eq!(live.len(), 3);
     verify_workers(archive.clone()).await?;
@@ -171,6 +201,93 @@ async fn backfill_and_live_rows_have_the_same_shape_and_identity() -> Result<()>
             .await?
             .is_empty()
     );
+    // Fill more than one batch. Prices and gift numbers interleave across
+    // partitions and include ties, missing numbers and a late new partition.
+    client.execute("INSERT INTO hub.executions
+        (venue_id, order_id, item_type_id, currency_id, executed_at_ms, observed_at_ms, price, quantity, options, integers)
+        SELECT 'one', concat('extra-',toString(number)), 'tg.gift.777', 'GRAM',
+            (number+4)*2592000000, (number+4)*2592000000+1,
+            toDecimal256(concat('10.', toString(number%3), '00000000000000000000000001'),28),
+            1, map('tg.model','red'), map('tg.number',toInt64(123 - number%2))
+        FROM numbers(6)").await?;
+    assert_eq!(page(Sort::PriceDesc, None, fence, 12).await??.len(), 2);
+    let shared = Fence::default();
+    let (first, second) = tokio::join!(
+        page(Sort::TimeAsc, None, shared.clone(), 20),
+        page(Sort::TimeDesc, None, shared.clone(), 20)
+    );
+    let all = first??;
+    assert_eq!(all.len(), 9);
+    assert!(all.iter().eq(second??.iter().rev()));
+    assert_eq!(shared.get().unwrap().partitions.len(), 8);
+    for sort in [
+        Sort::PriceAsc,
+        Sort::PriceDesc,
+        Sort::NumberAsc,
+        Sort::NumberDesc,
+    ] {
+        let mut expected = all.clone();
+        expected.sort_by_key(|row| sort.rank(row, true).unwrap());
+        if sort.descending() {
+            expected.reverse();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let chunk = page(sort, seen.last().cloned(), shared.clone(), 2).await??;
+            seen.extend(chunk);
+        }
+        assert_eq!(seen, expected, "{sort:?}");
+    }
+    tokio::spawn(async move { verify_repair(&pool, &collection, &currency).await }).await?
+}
+
+async fn verify_layout(pool: &Pool) -> Result<()> {
+    let rows = pool
+        .get_handle()
+        .await?
+        .query("SELECT name, engine FROM system.tables WHERE database='igifts' ORDER BY name")
+        .fetch_all()
+        .await?;
+    assert_eq!(rows.row_count(), 2, "no hidden storage table");
+    assert_eq!(rows.get::<&str, _>(0, "name")?, "sales");
+    assert_eq!(rows.get::<&str, _>(0, "engine")?, "ReplacingMergeTree");
+    assert_eq!(rows.get::<&str, _>(1, "name")?, "sales_mv");
+    assert_eq!(rows.get::<&str, _>(1, "engine")?, "MaterializedView");
+    Ok(())
+}
+
+async fn verify_repair(
+    pool: &Pool,
+    collection: &CollectionId,
+    currency: &CurrencyId,
+) -> Result<()> {
+    let mut client = pool.get_handle().await?;
+    let before = recent(pool, collection, currency).await?;
+    client.execute("DROP VIEW igifts.sales_mv SYNC").await?;
+    client.execute("INSERT INTO hub.executions
+        (venue_id, order_id, item_type_id, currency_id, executed_at_ms, observed_at_ms, price, quantity)
+        VALUES ('one', 'during-gap', 'tg.gift.777', 'GRAM', 3, 4, 9, 1)").await?;
+    assert_eq!(recent(pool, collection, currency).await?, before);
+    // The target still has its completion marker. The view UUID must invalidate it.
+    assert_eq!(ensure_sales(pool).await?, 8);
+    assert_eq!(ensure_sales(pool).await?, 0);
+    let repaired = recent(pool, collection, currency).await?;
+    assert_eq!(repaired.len(), before.len() + 1);
+    assert!(repaired.iter().any(|s| s.order_id.as_str() == "during-gap"));
+    verify_layout(pool).await?;
+    // Reject an unrelated view without dropping it or overwriting the sales table.
+    client.execute("DROP VIEW igifts.sales_mv SYNC").await?;
+    client.execute("CREATE MATERIALIZED VIEW igifts.sales_mv ENGINE=Null AS SELECT order_id FROM hub.executions").await?;
+    assert!(
+        ensure_sales(pool)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("TO igifts.sales")
+    );
+    assert_eq!(recent(pool, collection, currency).await?, repaired);
+    client.execute("DROP VIEW igifts.sales_mv SYNC").await?;
+    assert_eq!(ensure_sales(pool).await?, 8);
     Ok(())
 }
 

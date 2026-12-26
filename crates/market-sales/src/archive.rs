@@ -1,17 +1,19 @@
 //! Publish the pool to history and valuation workers after setup completes.
-use super::{SELECT_SALES, Sale};
+use super::{PARTITION_MS, Sale};
 use clickhouse_native_rs::{
-    Pool,
+    ClientHandle, Pool,
+    errors::Error as DbError,
     types::{Query, SqlType, Value as Param},
 };
+use market_gifts::{CollectionId, CurrencyId};
 use market_hub_protocol::wire::{
     self as w, attribute_predicate::Predicate, attribute_value::Value,
 };
 use market_replica::{
     Sort,
-    archive::{ArchiveQuery, Bound, ExecutionArchive},
+    archive::{ArchiveQuery, ArchiveSnapshot, Bound, ExecutionArchive, Scope},
 };
-use std::{sync::OnceLock, time::Duration};
+use std::{cmp::Reverse, sync::OnceLock, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -54,23 +56,130 @@ impl SalesArchive {
             .get()
             .ok_or_else(|| Status::unavailable("sales archive unavailable"))?;
         let query = statement(&q)?;
-        let result: anyhow::Result<_> = async {
-            let block = pool.get_handle().await?.query(query).fetch_all().await?;
-            let mut rows = Vec::with_capacity(block.row_count());
-            for row in block.rows() {
-                rows.push(Sale::decode(row)?.into());
-            }
-            if !rows.is_empty() {
-                let _ = q.fence.set(block.get(0, "watermark")?);
-            }
-            Ok(rows)
-        }
-        .await;
-        result.map_err(|error| {
-            tracing::warn!(%error, "sales archive query failed");
-            Status::unavailable("sales archive temporarily unavailable")
-        })
+        fetch_page(pool, &q, query)
+            .await
+            .map(|sales| sales.into_iter().map(Into::into).collect())
+            .map_err(|error| {
+                tracing::warn!(%error, "sales archive query failed");
+                Status::unavailable("sales archive temporarily unavailable")
+            })
     }
+}
+
+// FINAL opens readers for overlapping parts. Bound their fan-out even for
+// unfiltered history and retry a memory-limited batch one partition at a time.
+const PARTITIONS_PER_QUERY: usize = 4;
+const MEMORY_LIMIT_EXCEEDED: u32 = 241;
+const PAGE_TIMEOUT: Duration = Duration::from_secs(6);
+
+async fn snapshot(client: &mut ClientHandle) -> anyhow::Result<ArchiveSnapshot> {
+    // An aggregate without GROUP BY returns the server clock even on an empty view.
+    let block = client
+        .query(
+            "SELECT arraySort(groupUniqArray(toInt64(_partition_id))) AS parts,
+            bitNot(toUInt64(toUnixTimestamp64Micro(now64(6)))) AS watermark
+         FROM igifts.sales
+         SETTINGS max_threads=1, max_execution_time=5, max_memory_usage=268435456",
+        )
+        .fetch_all()
+        .await?;
+    Ok(ArchiveSnapshot {
+        watermark: block.get(0, "watermark")?,
+        partitions: block.get(0, "parts")?,
+    })
+}
+
+async fn fetch_page(pool: &Pool, q: &ArchiveQuery<'_>, query: Query) -> anyhow::Result<Vec<Sale>> {
+    let mut client = pool.get_handle().await?;
+    let snapshot = q.fence.get_or_try_init(|| snapshot(&mut client)).await?;
+    let query = query.param("watermark", snapshot.watermark);
+    let ranked = matches!(
+        q.sort,
+        Sort::PriceAsc | Sort::PriceDesc | Sort::NumberAsc | Sort::NumberDesc
+    );
+    let parts = eligible_partitions(q, &snapshot.partitions, ranked);
+    let mut remaining = parts;
+    let mut batch = PARTITIONS_PER_QUERY;
+    let mut rows: Vec<Sale> = Vec::new();
+    while !remaining.is_empty() && q.limit > 0 {
+        // Usually the first partition alone fills a time-sorted page.
+        let take = if !ranked && remaining.len() == parts.len() {
+            1
+        } else {
+            batch.min(remaining.len())
+        };
+        // SQL orders the rows within each batch, including descending reads.
+        let (current, rest) = if q.sort.descending() {
+            let (rest, last) = remaining.split_at(remaining.len() - take);
+            (last, rest)
+        } else {
+            remaining.split_at(take)
+        };
+        let ids = current.iter().map(i64::to_string).collect::<Vec<_>>();
+        let block = match client
+            .query(query.clone().param("parts", ids))
+            .fetch_all()
+            .await
+        {
+            Ok(block) => block,
+            Err(DbError::Server(error)) if error.code == MEMORY_LIMIT_EXCEEDED && take > 1 => {
+                batch = 1;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        remaining = rest;
+        if block.row_count() == 0 {
+            continue;
+        }
+        let merge = !rows.is_empty();
+        for row in block.rows() {
+            rows.push(Sale::decode(row)?);
+        }
+        if merge {
+            // Each batch is sorted by ClickHouse. Earlier batches win ties
+            // because their execution times precede this batch in sort order.
+            match q.sort {
+                Sort::PriceAsc => rows.sort_by_cached_key(|sale| sale.price.decimal()),
+                Sort::PriceDesc => rows.sort_by_cached_key(|sale| Reverse(sale.price.decimal())),
+                Sort::NumberAsc => rows.sort_by_key(number_rank),
+                Sort::NumberDesc => rows.sort_by_key(|sale| Reverse(number_rank(sale))),
+                Sort::TimeAsc | Sort::TimeDesc | Sort::Identity => {}
+            }
+        }
+        rows.truncate(q.limit);
+        if !ranked && rows.len() == q.limit {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+fn number_rank(sale: &Sale) -> u64 {
+    sale.number.map_or(u64::MAX, |n| u64::from(n.get()))
+}
+
+/// The diagnostic CLI uses the same bounded time-sorted page as the app.
+pub async fn recent(
+    pool: &Pool,
+    collection: &CollectionId,
+    currency: &CurrencyId,
+) -> anyhow::Result<Vec<Sale>> {
+    let scope = Scope::try_from(w::Scope {
+        item_type_id: Some(collection.as_str().into()),
+        currency_id: Some(currency.as_str().into()),
+        ..Default::default()
+    })?;
+    let q = ArchiveQuery {
+        scope: &scope,
+        period: None,
+        sort: Sort::TimeDesc,
+        start: None,
+        end: None,
+        limit: 100,
+        fence: &Default::default(),
+    };
+    tokio::time::timeout(PAGE_TIMEOUT, fetch_page(pool, &q, statement(&q)?)).await?
 }
 
 impl ExecutionArchive for SalesArchive {
@@ -85,11 +194,37 @@ impl ExecutionArchive for SalesArchive {
         clock.block_on(async {
             tokio::select! { biased;
                 _ = cancel.cancelled() => Err(Status::cancelled("sales read cancelled")),
-                result = tokio::time::timeout(Duration::from_secs(6), self.fetch(query)) =>
+                result = tokio::time::timeout(PAGE_TIMEOUT, self.fetch(query)) =>
                     result.map_err(|_| Status::deadline_exceeded("sales archive timed out"))?,
             }
         })
     }
+}
+
+fn eligible_partitions<'a>(q: &ArchiveQuery<'_>, parts: &'a [i64], ranked: bool) -> &'a [i64] {
+    let mut from = q.period.and_then(|p| p.from_ms).unwrap_or(i64::MIN);
+    let mut through = q
+        .period
+        .and_then(|p| p.until_ms)
+        .map_or(i64::MAX, |t| t.saturating_sub(1));
+    // Only chronological cursors bound execution time. Keep the boundary
+    // partitions so SQL can resolve exact timestamp ties and inclusivity.
+    if !ranked {
+        let (lo, hi) = if q.sort.descending() {
+            (&q.end, &q.start)
+        } else {
+            (&q.start, &q.end)
+        };
+        if let Some(bound) = lo {
+            from = from.max(bound.executed_at_ms);
+        }
+        if let Some(bound) = hi {
+            through = through.min(bound.executed_at_ms);
+        }
+    }
+    // Match the table's signed intDiv, including timestamps before the epoch.
+    let parts = &parts[parts.partition_point(|&id| id < from / PARTITION_MS)..];
+    &parts[..parts.partition_point(|&id| id <= through / PARTITION_MS)]
 }
 
 fn unsupported() -> Status {
@@ -185,9 +320,6 @@ fn statement(q: &ArchiveQuery<'_>) -> Result<Query, Status> {
             _ => return Err(unsupported()),
         }
     }
-    if let Some(fence) = q.fence.get() {
-        predicate("first_seen_version >= ?", (*fence).into());
-    }
     // Missing numbers have Decimal::MAX rank, just like the active book index.
     let rank = match q.sort {
         Sort::NumberAsc | Sort::NumberDesc => {
@@ -227,10 +359,17 @@ fn statement(q: &ArchiveQuery<'_>) -> Result<Query, Status> {
     }
     let direction = if descending { "DESC" } else { "ASC" };
     let sql = format!(
-        "{SELECT_SALES}, bitNot(toUInt64(toUnixTimestamp64Micro(now64(6)))) AS watermark
-        FROM igifts.sales AS s FINAL WHERE {} ORDER BY {key} {direction} LIMIT {}
-        SETTINGS max_threads=2, max_execution_time=5, max_memory_usage=268435456, max_result_bytes=8388608",
-        clauses.join(" AND "), q.limit
+        "SELECT collection_id, currency_id, executed_at_ms, venue_id, order_id,
+            observed_at_ms, gift_id, parent_order_id, market_url, number, model_id, backdrop_id, pattern_id,
+            toString(s.price) AS price, units
+        FROM igifts.sales AS s FINAL
+        WHERE _partition_id IN {{parts:Array(String)}} AND first_seen_version >= {{watermark:UInt64}}
+        AND {} ORDER BY {key} {direction} LIMIT {}
+        SETTINGS max_threads=1, max_final_threads=1, max_block_size=2048,
+            do_not_merge_across_partitions_select_final=1,
+            max_execution_time=5, max_memory_usage=268435456, max_result_bytes=8388608",
+        clauses.join(" AND "),
+        q.limit
     );
     Ok(args
         .into_iter()
@@ -294,6 +433,38 @@ impl From<Sale> for w::Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_pruning_respects_time_bounds_and_ranked_cursors() {
+        let parts = [-1, 0, 1, 2, 3, 4, 5];
+        let scope = Scope::try_from(w::Scope::default()).unwrap();
+        let bound = |part| Bound {
+            rank: Default::default(),
+            executed_at_ms: part * PARTITION_MS,
+            venue_id: "v",
+            order_id: "id",
+            inclusive: false,
+        };
+        let mut q = ArchiveQuery {
+            scope: &scope,
+            period: Some(&w::Period {
+                from_ms: Some(-1),
+                until_ms: Some(4 * PARTITION_MS),
+            }),
+            sort: Sort::TimeAsc,
+            start: Some(bound(1)),
+            end: Some(bound(2)),
+            limit: 10,
+            fence: &Default::default(),
+        };
+        assert_eq!(eligible_partitions(&q, &parts, false), [1, 2]);
+        q.sort = Sort::TimeDesc;
+        assert!(eligible_partitions(&q, &parts, false).is_empty());
+        std::mem::swap(&mut q.start, &mut q.end);
+        assert_eq!(eligible_partitions(&q, &parts, false), [1, 2]);
+        q.sort = Sort::PriceDesc;
+        assert_eq!(eligible_partitions(&q, &parts, true), [0, 1, 2, 3]);
+    }
 
     #[tokio::test]
     async fn shutdown_interrupts_setup_before_the_server_responds() {
