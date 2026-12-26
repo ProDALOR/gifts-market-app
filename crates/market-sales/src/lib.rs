@@ -127,12 +127,17 @@ async fn prepare_sales(pool: &Pool) -> Result<usize> {
         )
         .fetch_all()
         .await?;
+    // Leave room under the 512 MiB cap for FINAL, the existing key set and
+    // sorting each output block while the source maps are still in memory.
     let insert = format!(
         "INSERT INTO igifts.sales {PROJECTION}
         AND _partition_id = {{part:String}}
         AND (venue_id, order_id) NOT IN (
             SELECT venue_id, order_id FROM igifts.sales WHERE _partition_id = {{part:String}}
-        ) SETTINGS final=1, max_threads=2, max_memory_usage=536870912"
+        ) SETTINGS final=1, max_memory_usage=536870912,
+            max_threads=1, max_final_threads=1, max_insert_threads=1,
+            max_block_size=8192,
+            min_insert_block_size_rows=65536, min_insert_block_size_bytes=16777216"
     );
     for row in partitions.rows() {
         let partition: &str = row.get(0)?;

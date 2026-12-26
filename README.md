@@ -134,7 +134,7 @@ docker compose up --build -d --wait market-app
 docker compose logs --tail=50 market-app
 ```
 
-The app attaches the view before backfill, processes missing sales newest partition first and limits each query to two threads and 512 MiB. Archive reads become available at `sales archive ready`. Check the reader with `docker compose exec market-app market-sales recent tg.gift.5775966332847654507 GRAM`. An empty result is valid for collections without sales.
+The app attaches the view before backfill and processes missing sales newest partition first. Backfill queries keep a 512 MiB memory limit. Each partition uses a single read and insert stream with smaller blocks to leave room for the existing order IDs and gift attributes. Archive reads become available at `sales archive ready`. Check the reader with `docker compose exec market-app market-sales recent tg.gift.5775966332847654507 GRAM`. An empty result is valid for collections without sales.
 
 The app reserves the view comment for a completion marker containing the source table UUID. An interrupted setup retries safely, skipping existing venue and order IDs. Normal restarts check metadata only. To force reconciliation, an administrator can run `ALTER TABLE igifts.sales MODIFY COMMENT ''` and restart the app. A custom comment or an incompatible view requires an administrator to review it first. For a legacy preview view missing `first_seen_version` or `market_url`, preserve it with `RENAME TABLE igifts.sales TO igifts.sales_v1` before restarting. Keep `hub.executions` intact.
 
