@@ -1291,3 +1291,100 @@ fn active_replica_never_downloads_or_repairs_execution_days() {
     assert!(unchanged.checkpoint_only());
     assert_eq!(unchanged.reused, 2);
 }
+
+#[test]
+#[ignore = "manual release benchmark"]
+fn current_book_repair_benchmark() {
+    let count = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(dir.path(), "current-benchmark").unwrap();
+    let mut builder = writer.begin_snapshot().unwrap();
+    builder.append(&catalog()).unwrap();
+    for offset in (0..count).step_by(4000) {
+        let rows: Vec<_> = (offset..offset + 4000)
+            .map(|i| {
+                let id = format!("bid-level:{i:064x}");
+                upsert(if i % 5 == 0 {
+                    ask(&id, "5")
+                } else {
+                    bid(&id, "1")
+                })
+            })
+            .collect();
+        builder.append(&rows).unwrap();
+    }
+    writer
+        .install_snapshot(builder.finish("base").unwrap())
+        .unwrap();
+    let start = std::time::Instant::now();
+    let local = writer.local_sync_manifest(|| Ok(())).unwrap();
+    let manifest = start.elapsed();
+    let mut builder = writer.begin_snapshot().unwrap();
+    for offset in (0..count).step_by(4000) {
+        let rows: Vec<_> = (offset..offset + 4000)
+            .filter(|i| i % 5 != 0 && i % 13 != 0)
+            .map(|i| {
+                upsert(bid(
+                    &format!("bid-level:{i:064x}"),
+                    if i % 11 == 0 { "2" } else { "1" },
+                ))
+            })
+            .collect();
+        builder.append_for_sync(&rows).unwrap();
+    }
+    let mut staged = builder.prepare().unwrap();
+    let replace = BTreeSet::from([BlockId::of_entity(&bid("example", "1")).unwrap()]);
+    let start = std::time::Instant::now();
+    writer
+        .repair_snapshot(&mut staged, &replace, "after", &|| Ok(()))
+        .unwrap();
+    let repair = start.elapsed();
+    assert_eq!(local.len(), 3);
+    assert_eq!(
+        writer
+            .reader()
+            .view()
+            .unwrap()
+            .state
+            .range(None, None)
+            .count(),
+        catalog().len() + (0..count).filter(|i| i % 5 == 0 || i % 13 != 0).count()
+    );
+    println!("current orders={count} manifest={manifest:?} repair={repair:?}");
+}
+
+#[test]
+fn memory_manifest_matches_stored_bytes_across_venues_sides_and_currencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(dir.path(), "ordered-books").unwrap();
+    let mut rows = catalog_rows();
+    rows.push(entity(w::entity::Entity::Venue(w::Venue {
+        id: "second".into(),
+        name: "Second".into(),
+    })));
+    for venue in ["venue", "second"] {
+        for (id, side, currency) in [
+            ("z", w::OrderMode::Bid, "GRAM"),
+            ("b", w::OrderMode::Ask, "GRAM"),
+            ("a", w::OrderMode::Bid, "GRAM"),
+            ("c", w::OrderMode::Ask, "XTR"),
+        ] {
+            let mut row = order(id, "2", None);
+            let book = row.book.as_mut().unwrap();
+            book.venue_id = venue.into();
+            book.currency_id = currency.into();
+            row.mode = side as i32;
+            row.meta.insert("z".into(), "last".into());
+            row.meta.insert("a".into(), "first".into());
+            rows.push(entity(w::entity::Entity::Order(row)));
+        }
+    }
+    seed(&mut writer, &rows, "before");
+    let snapshot = writer.store.snapshot().unwrap();
+    let view = writer.reader().view().unwrap();
+    let live = snapshot
+        .current_manifest(Some(&view.state), || Ok(()))
+        .unwrap();
+    assert_eq!(live, snapshot.current_manifest(None, || Ok(())).unwrap());
+    assert_eq!(live, manifest(&rows).blocks);
+}

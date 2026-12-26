@@ -1,4 +1,5 @@
-import type { CSSProperties, ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
+import type { PreviewSale } from "./sales-history-data";
 import type { Order, GiftMedia } from "../market";
 import type { CatalogOption } from "../orderbook";
 import { listingLink, modelName, serial } from "../orderbook";
@@ -7,33 +8,16 @@ import { GiftArtwork } from "../previews/gift-artwork";
 import type { ValuationSubject } from "../order-target";
 import { Modal } from "../ui/modal";
 import { GiftPricing } from "./gift-pricing";
-import { RecentSales } from "./recent-sales";
+import { SalesHistory } from "./sales-history";
 import { ShareIcon, VenueIcon } from "../ui/icons";
 import { OrderAttributes } from "../orderbook/order-attributes";
 import { BidPreview } from "../orderbook/bid-preview";
+import { sameGiftAttributes } from "../valuation/targets";
 import { useOrderValuation } from "../valuation/use-order-valuation";
 import { useBackgroundPlaybackSuspension } from "../previews/use-playback";
 import { criteriaPresentation, giftPresentation } from "../order-target";
 import { backdropPalette, giftAppearance } from "./gift-appearance";
-export function GiftDetailsView({
-  subject,
-  order,
-  valuation,
-  options,
-  names,
-  collectionName,
-  collectionId,
-  currency,
-  collectionSlug,
-  slug,
-  collectionPreview,
-  giftPreview,
-  removed = false,
-  notice,
-  close,
-  share,
-  label = "Gift details",
-}: {
+type DetailsProps = {
   subject?: ValuationSubject;
   order?: Order;
   valuation: ReturnType<typeof useOrderValuation>;
@@ -52,7 +36,103 @@ export function GiftDetailsView({
   close?: () => void;
   share?: (slug: string, currency: string) => void;
   label?: string;
+};
+
+export function GiftDetailsView(props: DetailsProps) {
+  const [opened, setOpened] = useState<{
+    key: string;
+    sale: PreviewSale;
+    open: boolean;
+  }>();
+  const key = props.valuation.key;
+  if (opened && opened.key !== key) setOpened(undefined);
+  return (
+    <>
+      <Details
+        {...props}
+        covered={opened?.open}
+        onSale={(sale) => setOpened({ key, sale, open: true })}
+      />
+      {opened?.key === key && (
+        <SoldGift
+          parent={props}
+          sale={opened.sale}
+          open={opened.open}
+          close={() => setOpened({ ...opened, open: false })}
+        />
+      )}
+    </>
+  );
+}
+
+// Keep the original filter and scroll position while inspecting an execution.
+// The same serial can have different traits at the time of sale.
+function SoldGift({
+  parent,
+  sale,
+  open,
+  close,
+}: {
+  parent: DetailsProps;
+  sale: PreviewSale;
+  open: boolean;
+  close: () => void;
 }) {
+  const current = parent.subject && giftPresentation(parent.subject);
+  const sold = giftPresentation(sale);
+  const reuse =
+    current?.number != null &&
+    sold &&
+    parent.order?.kind !== "bid" &&
+    parent.currency === sale.book.currency_id &&
+    sameGiftAttributes(
+      { collection_id: parent.collectionId, ...current },
+      { collection_id: sale.book.collection_id, ...sold },
+    );
+  const valuation = useOrderValuation(sale, open && !reuse);
+  if (!open) return null;
+  return (
+    <Details
+      subject={sale}
+      order={sale}
+      valuation={reuse ? parent.valuation : valuation}
+      label="Sold gift"
+      collectionId={sale.book.collection_id}
+      currency={sale.book.currency_id}
+      collectionName={parent.collectionName}
+      collectionSlug={parent.collectionSlug ?? parent.slug?.split("-")[0]}
+      collectionPreview={parent.collectionPreview}
+      giftPreview={reuse ? parent.giftPreview : undefined}
+      options={parent.options}
+      names={parent.names}
+      share={parent.share}
+      close={close}
+    />
+  );
+}
+
+function Details({
+  subject,
+  order,
+  valuation,
+  options,
+  names,
+  collectionName,
+  collectionId,
+  currency,
+  collectionSlug,
+  slug,
+  collectionPreview,
+  giftPreview,
+  removed = false,
+  notice,
+  close,
+  share,
+  label = "Gift details",
+  onSale,
+  covered,
+}: DetailsProps & { covered?: boolean; onSale?: (sale: PreviewSale) => void }) {
+  const titleId = onSale ? "detail-title" : "sold-gift-title";
   useBackgroundPlaybackSuspension(!!close);
   const state = valuation;
   const selected = subject;
@@ -111,7 +191,7 @@ export function GiftDetailsView({
   const Title = close ? "h2" : "h1";
   const caption = (
     <div className="detail-caption">
-      <Title id="detail-title">
+      <Title id={titleId}>
         {names.get(collectionId) || collectionName}
         {selectedSerial && (
           <>
@@ -163,6 +243,7 @@ export function GiftDetailsView({
         ) : selected ? (
           <GiftPreview
             order={selected}
+            paused={covered}
             options={options}
             fallback={collectionName[0] || "◇"}
             fallbackMedia={giftPreview ?? collectionPreview}
@@ -204,9 +285,11 @@ export function GiftDetailsView({
               valuation={state}
             />
           )}
-          {selected && (
-            <RecentSales
+          {selected && onSale && (
+            <SalesHistory
               key={`sales:${state.key}`}
+              options={options}
+              onSale={onSale}
               subject={selected}
               names={names}
             />
@@ -258,13 +341,17 @@ export function GiftDetailsView({
       closeLabel="Close details"
       viewportClose
       swipeToClose
-      scrollKey={slug ?? JSON.stringify([collectionId, selected?.target])}
-      describedBy="detail-title"
+      scrollKey={
+        onSale
+          ? (slug ?? JSON.stringify([collectionId, selected?.target]))
+          : undefined
+      }
+      describedBy={titleId}
     >
       {content}
     </Modal>
   ) : (
-    <section className="gift-page-details" aria-labelledby="detail-title">
+    <section className="gift-page-details" aria-labelledby={titleId}>
       {content}
     </section>
   );

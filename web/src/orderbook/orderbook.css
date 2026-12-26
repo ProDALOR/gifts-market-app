@@ -1403,66 +1403,88 @@ a.condition-chip:active {
 .detail-sales-content {
   padding: 0 12px 8px;
 }
-.detail-sales-toolbar,
-.detail-sales-scopes {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
+.segments.detail-sales-scopes {
+  background: var(--paper);
+  margin-bottom: 4px;
 }
-.detail-sales-toolbar {
-  justify-content: space-between;
-  gap: 6px;
-  padding-bottom: 5px;
+.segments.detail-sales-scopes button {
+  flex: 1 1 auto;
+  min-height: 44px;
+  line-height: 1.2;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
-.detail-sales-scopes button,
-.detail-sales-note button {
-  min-height: 36px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  font: inherit;
+.detail-sales-scopes small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
 }
-.detail-sales-scopes button[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent);
+.detail-sales-scopes .active small {
+  opacity: 0.86;
 }
-.detail-sales-period,
 .detail-sale time,
 .detail-sale-price small,
 .detail-sales-note {
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: 11px;
 }
 .detail-sales-list {
-  display: grid;
   padding: 0;
   margin: 0;
   list-style: none;
 }
 .detail-sale {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) fit-content(48%);
-  gap: 6px;
+  width: 100%;
+  text-align: start;
+  border-radius: 8px;
+  display: flex;
+  gap: 8px;
   align-items: center;
-  min-height: 48px;
-  padding-block: 4px;
-  border-top: 1px solid var(--line);
+  min-height: 54px;
+  padding: 6px 2px;
   font-variant-numeric: tabular-nums;
 }
-.detail-sale-venue :is(a, span[role="img"]) {
+.detail-sales-list li + li {
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+.detail-sale-icon,
+.detail-sale-venue {
   display: grid;
-  min-width: 34px;
-  min-height: 40px;
   place-items: center;
-  color: inherit;
+  flex: none;
+}
+.detail-sale-icon {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  margin-right: 2px;
+  border-radius: 10px;
+  background: var(--raised);
+}
+.detail-sale-icon .gift-preview {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+.detail-sale-venue {
+  width: 22px;
+  height: 22px;
+}
+.gift-preview + .detail-sale-venue {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  width: 18px;
+  height: 18px;
+  padding: 3px;
+  border-radius: 50%;
+  background: var(--surface);
+  z-index: 1;
 }
 .detail-sale-venue :is(svg, .venue-logo) {
-  width: 19px;
-  height: 19px;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
 }
 .detail-sale-facts,
@@ -1472,10 +1494,31 @@ a.condition-chip:active {
   gap: 2px;
   overflow-wrap: anywhere;
 }
+.detail-sale-facts {
+  flex: 1;
+}
+.detail-sale::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: 3px;
+  opacity: 0.75;
+  border: solid var(--muted);
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+@media (hover: hover) {
+  .detail-sale:hover {
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+  }
+}
 .detail-sale-price {
   text-align: end;
+  max-width: 46%;
 }
 .detail-sale-quote {
+  color: var(--accent);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1492,8 +1535,17 @@ a.condition-chip:active {
   align-items: center;
   justify-content: space-between;
   margin: 0;
-  padding: 6px 0;
+  min-height: 40px;
 }
 .detail-sales-note button {
+  padding: 0 8px;
+  min-height: 40px;
+  font-size: 0.95rem;
+  font-weight: 650;
   color: var(--accent);
+}
+@media (max-width: 365px) {
+  .segments.detail-sales-scopes button {
+    font-size: 12px;
+  }
 }

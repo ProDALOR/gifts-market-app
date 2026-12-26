@@ -5,8 +5,7 @@ use market_hub_protocol::sync_blocks::{
     BlockDigest, BlockId, DAY_MS, DayCacheRow, ManifestBuilder, cached_day, day, day_cache_row,
 };
 use std::{
-    borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashSet},
     ops::Bound::{Excluded, Included, Unbounded},
 };
 
@@ -43,66 +42,54 @@ impl Snapshot {
         state: Option<&State>,
         check: impl Fn() -> Result<(), Status>,
     ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        let mut other = ManifestBuilder::default();
-        let mut books = HashMap::<Cow<'_, BookPartition>, BlockDigest>::new();
         let current = self.read.open_table(CURRENT).map_err(failure)?;
-        let mut locations = state
-            .into_iter()
-            .flat_map(State::current_locations)
-            .peekable();
-        for (i, entry) in current.iter().map_err(failure)?.enumerate() {
-            if i.is_multiple_of(512) {
-                check()?;
-            }
-            let (key, payload) = entry.map_err(failure)?;
-            let key = key.value();
-            while locations
-                .peek()
-                .is_some_and(|(known, _)| known.stored() < key)
-            {
-                locations.next();
-            }
-            if let Some((_, partition)) = locations.next_if(|(known, _)| known.stored() == key) {
-                match partition {
-                    Some(partition) => books
-                        .entry(Cow::Borrowed(partition))
-                        .or_default()
-                        .push(payload.value()),
-                    None => other.push(BlockId::Catalog, payload.value()),
+        let Some(state) = state else {
+            let mut manifest = ManifestBuilder::default();
+            for (i, row) in current.iter().map_err(failure)?.enumerate() {
+                if i.is_multiple_of(512) {
+                    check()?;
                 }
-                continue;
-            }
-            let entity = w::Entity::decode(payload.value()).map_err(failure)?;
-            if let Some(order) = state::order(&entity)
-                && order.mode != w::OrderMode::Executed as i32
-            {
-                let partition = BookPartition::for_order(order)?;
-                books
-                    .entry(Cow::Owned(partition))
-                    .or_default()
-                    .push(payload.value());
-            } else {
-                other.push(
+                let (_, payload) = row.map_err(failure)?;
+                let entity = w::Entity::decode(payload.value()).map_err(failure)?;
+                manifest.push(
                     BlockId::of_entity(&entity).map_err(Status::data_loss)?,
                     payload.value(),
                 );
             }
+            return Ok(manifest.finish());
+        };
+        // The writer drained persistence before planning. Walk each ordered RAM
+        // partition once instead of rereading millions of interleaved disk rows.
+        if current.len().map_err(failure)? != state.current_count() as u64 {
+            return Err(Status::data_loss(
+                "replica manifest state differs from storage",
+            ));
         }
-        let mut books: Vec<_> = books.into_iter().collect();
-        books.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut blocks = other.finish();
-        let start = usize::from(blocks.first().is_some_and(|row| {
-            row.id
-                .as_ref()
-                .is_some_and(|id| matches!(id.kind, Some(w::snapshot_block_id::Kind::Catalog(_))))
-        }));
-        blocks.splice(
-            start..start,
-            books
-                .into_iter()
-                .map(|(book, digest)| digest.finish(book.block_id())),
-        );
-        Ok(blocks)
+        let mut payload = Vec::new();
+        let mut blocks = BTreeMap::new();
+        let mut push = |digest: &mut BlockDigest, row: &w::Entity| -> Result<(), Status> {
+            if digest.size().0.is_multiple_of(512) {
+                check()?;
+            }
+            payload.clear();
+            row.encode(&mut payload).map_err(failure)?;
+            digest.push(&payload);
+            Ok(())
+        };
+        for row in state.catalog_rows() {
+            push(blocks.entry(BlockId::Catalog).or_default(), row)?;
+        }
+        for (partition, rows) in state.books().snapshot_books() {
+            let mut digest = BlockDigest::default();
+            for row in rows {
+                push(&mut digest, row)?;
+            }
+            blocks.insert(partition.block_id(), digest);
+        }
+        Ok(blocks
+            .into_iter()
+            .map(|(id, digest)| digest.finish(id))
+            .collect())
     }
 
     pub(crate) fn execution_blocks(
@@ -155,26 +142,6 @@ impl Snapshot {
         }
         day_hashes::save(&self._store, computed);
         Ok(blocks)
-    }
-}
-
-/// Both current tables and in-memory state use the same identity order.
-pub(super) fn current_blocks(
-    state: Option<&State>,
-) -> impl FnMut(Identity<'_>, &[u8]) -> Result<BlockId, Status> + '_ {
-    let mut rows = state
-        .into_iter()
-        .flat_map(|state| state.range(None, None))
-        .peekable();
-    move |key, payload| {
-        while rows.peek().is_some_and(|(known, _)| known.stored() < key) {
-            rows.next();
-        }
-        if let Some((_, row)) = rows.next_if(|(known, _)| known.stored() == key) {
-            return BlockId::of_entity(row).map_err(Status::data_loss);
-        }
-        let entity = w::Entity::decode(payload).map_err(failure)?;
-        BlockId::of_entity(&entity).map_err(Status::data_loss)
     }
 }
 
@@ -304,11 +271,38 @@ impl Store {
         {
             return Ok(());
         }
+        if before.len().map_err(failure)? != state.current_count() as u64 {
+            return Err(Status::data_loss(
+                "replica repair state differs from storage",
+            ));
+        }
+        // Match storage identities to the ordered location index once. The
+        // merge can compare encoded rows directly without fetching or decoding
+        // millions of orders just to find which book they belong to.
         let base = state.clone();
-        let mut block_for = current_blocks(Some(&base));
-        let mut before = before.iter().map_err(failure)?.peekable();
+        let mut before = before
+            .iter()
+            .map_err(failure)?
+            .zip(base.current_locations())
+            .peekable();
         let mut after = after.iter().map_err(failure)?.peekable();
+        let catalog = replace.contains(&BlockId::Catalog);
+        let selected: HashSet<_> = base
+            .books()
+            .snapshot_books()
+            .filter_map(|(book, _)| replace.contains(&book.block_id()).then_some(book))
+            .collect();
+        let replacing = |partition: Option<&BookPartition>| {
+            partition.map_or(catalog, |book| selected.contains(book))
+        };
         let mut compared = 0usize;
+        enum Delta<'a> {
+            Remove(&'a Key),
+            Upsert(
+                redb::AccessGuard<'a, Identity<'static>>,
+                redb::AccessGuard<'a, &'static [u8]>,
+            ),
+        }
         let changes = std::iter::from_fn(move || {
             loop {
                 if compared.is_multiple_of(REPAIR_BATCH_ROWS)
@@ -317,81 +311,68 @@ impl Store {
                     return Some(Err(error));
                 }
                 compared += 1;
-                use std::cmp::Ordering;
-                let order = match (before.peek(), after.peek()) {
-                    (Some(Err(_)), _) => Ordering::Less,
-                    (_, Some(Err(_))) => Ordering::Greater,
-                    (Some(Ok((old, _))), Some(Ok((new, _)))) => old.value().cmp(&new.value()),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
-                    (None, None) => return None,
-                };
-                match order {
-                    Ordering::Less => {
-                        let row = before.next().expect("previous current row");
-                        let removed = row.map_err(failure).and_then(|(key, value)| {
-                            Ok(replace
-                                .contains(&block_for(key.value(), value.value())?)
-                                .then(|| (value.value().len(), (key, None))))
-                        });
-                        match removed {
-                            Ok(None) => continue,
-                            item => return item.transpose(),
+                if let Some((row, location)) = before.peek() {
+                    let (key, partition) = *location;
+                    let old = match row {
+                        Ok((id, value)) if id.value() == key.stored() => value,
+                        Ok(_) => {
+                            return Some(Err(Status::data_loss(
+                                "replica repair identity mismatch",
+                            )));
                         }
-                    }
-                    Ordering::Greater => {
-                        let row = after.next().expect("new current row");
-                        return Some(
-                            row.map(|(key, value)| (value.value().len(), (key, Some(value))))
-                                .map_err(failure),
-                        );
-                    }
-                    Ordering::Equal => {
-                        let (_, old) = before
-                            .next()
-                            .expect("previous current row")
-                            .expect("peeked row");
-                        let (key, value) =
-                            after.next().expect("new current row").expect("peeked row");
-                        if old.value() != value.value() {
-                            match block_for(key.value(), old.value()) {
-                                Ok(id) if replace.contains(&id) => {
-                                    return Some(Ok((value.value().len(), (key, Some(value)))));
-                                }
-                                Ok(_) => {
-                                    return Some(Err(Status::data_loss(
-                                        "snapshot order conflicts with a retained block",
-                                    )));
-                                }
-                                Err(error) => return Some(Err(error)),
-                            }
+                        Err(err) => return Some(Err(failure(err))),
+                    };
+                    let new = match after.peek() {
+                        Some(Ok((next, _))) => Some(next.value()),
+                        Some(Err(err)) => return Some(Err(failure(err))),
+                        None => None,
+                    };
+                    if new.is_none_or(|next| key.stored() < next) {
+                        before.next();
+                        if replacing(partition) {
+                            return Some(Ok((
+                                key.id.len() + key.venue_id.len(),
+                                Delta::Remove(key),
+                            )));
                         }
+                        continue;
+                    }
+                    if Some(key.stored()) == new {
+                        let (stored, staged) = after.next()?.expect("peeked row");
+                        let unchanged = old.value() == staged.value();
+                        before.next();
+                        if unchanged {
+                            continue;
+                        }
+                        if !replacing(partition) {
+                            return Some(Err(Status::data_loss(
+                                "snapshot order conflicts with a retained block",
+                            )));
+                        }
+                        return Some(Ok((staged.value().len(), Delta::Upsert(stored, staged))));
                     }
                 }
+                return Some(
+                    after
+                        .next()?
+                        .map(|(key, value)| (value.value().len(), Delta::Upsert(key, value)))
+                        .map_err(failure),
+                );
             }
         });
         self.write_repair_batches("current", changes, check, |tx, batch| {
             let mut table = tx.open_table(CURRENT).map_err(failure)?;
-            for (key, value) in batch {
-                if let Some(value) = value {
-                    table.insert(key.value(), value.value()).map_err(failure)?;
-                    let entity = w::Entity::decode(value.value()).map_err(failure)?;
-                    state.apply([&w::Change {
-                        change: Some(w::change::Change::Upsert(entity)),
-                    }])?;
-                } else {
-                    let (kind, venue_id, id) = key.value();
-                    table.remove((kind, venue_id, id)).map_err(failure)?;
-                    state.apply([&w::Change {
-                        change: Some(w::change::Change::Remove(w::Removal {
-                            key: Some(w::Key {
-                                kind,
-                                venue_id: venue_id.into(),
-                                id: id.into(),
-                            }),
-                            ..Default::default()
-                        })),
-                    }])?;
+            for delta in batch {
+                match delta {
+                    Delta::Upsert(key, value) => {
+                        let entity = w::Entity::decode(value.value()).map_err(failure)?;
+                        table.insert(key.value(), value.value()).map_err(failure)?;
+                        state.upsert(entity)?;
+                    }
+                    Delta::Remove(key) => {
+                        table.remove(key.stored()).map_err(failure)?;
+                        state.remove(key)?;
+                    }
                 }
             }
             Ok(())
@@ -478,6 +459,10 @@ impl Store {
                 tracing::info!(
                     stage,
                     rows = written,
+                    scan_ms = started
+                        .elapsed()
+                        .saturating_sub(write_time + commit_time)
+                        .as_millis(),
                     write_ms = write_time.as_millis(),
                     commit_ms = commit_time.as_millis(),
                     "replica repair storage progress"
@@ -504,6 +489,10 @@ impl Store {
             tracing::info!(
                 stage,
                 rows = written,
+                scan_ms = started
+                    .elapsed()
+                    .saturating_sub(write_time + commit_time)
+                    .as_millis(),
                 write_ms = write_time.as_millis(),
                 commit_ms = commit_time.as_millis(),
                 elapsed_ms = started.elapsed().as_millis(),

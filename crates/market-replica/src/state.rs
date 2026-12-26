@@ -92,6 +92,12 @@ impl State {
     pub(crate) fn books_for_restore(&mut self) -> &mut BookIndex {
         &mut self.books
     }
+    pub(crate) fn current_count(&self) -> usize {
+        self.metadata.len() + self.books.order_count()
+    }
+    pub(crate) fn catalog_rows(&self) -> impl Iterator<Item = &w::Entity> {
+        self.metadata.values().map(Arc::as_ref)
+    }
     pub(crate) fn current_locations(&self) -> impl Iterator<Item = (&Key, Option<&BookPartition>)> {
         self.metadata.keys().map(|key| (key, None)).chain(
             self.books
@@ -141,8 +147,7 @@ impl State {
         .entity
         .as_ref()
     }
-    #[cfg(test)]
-    pub fn upsert(&mut self, entity: w::Entity) -> Result<(), Status> {
+    pub(crate) fn upsert(&mut self, entity: w::Entity) -> Result<(), Status> {
         self.upsert_entity(Cow::Owned(entity))
     }
     /// Restore unique, checked storage identities into a fresh state without replacement lookups.

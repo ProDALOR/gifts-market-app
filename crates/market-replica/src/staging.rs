@@ -411,12 +411,13 @@ impl SnapshotJournal {
     /// absolute so writes and reads can run independently.
     pub(crate) fn reclaim(&self, position: u64) -> Result<(), Status> {
         const STEP: u64 = 256;
-        let _writes = self.0.writes.lock().map_err(storage::failure)?;
-        let stats = self.stats()?;
-        let from = stats.discarded;
+        // Only the catch-up reader advances discarded. Appends update the
+        // other counters and need the write lock only during actual cleanup.
+        let from = self.stats()?.discarded;
         if position.saturating_sub(from) < STEP {
             return Ok(());
         }
+        let _writes = self.0.writes.lock().map_err(storage::failure)?;
         let until = from + STEP;
         let bytes = self.0.store.discard(from, until)?;
         let mut stats = self.0.stats.lock().map_err(storage::failure)?;

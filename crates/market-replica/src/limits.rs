@@ -3,8 +3,10 @@ pub(crate) const MAX_APPLY_BATCHES: usize = 64;
 pub(crate) const MAX_APPLY_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SNAPSHOT_ROWS: usize = 4_000;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const MAX_BOOTSTRAP_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_BOOTSTRAP_QUEUE_BATCHES: usize = 64;
+// Independent of apply groups. Small frequent commits must not saturate
+// intake after just one group, while large bursts remain byte-bounded.
+pub(crate) const MAX_WATCH_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_WATCH_QUEUE_BATCHES: usize = 1024;
 pub(crate) const MAX_BOOTSTRAP_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_HISTORY_INDEX_BYTES: usize = 8 * 1024 * 1024;
 

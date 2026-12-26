@@ -54,7 +54,13 @@ impl HubClient {
             .connect_timeout(Duration::from_secs(5));
         Ok(Self {
             auth,
-            live: endpoint.connect_lazy(),
+            // Allow multiple Watch frames in flight across a WAN, independently
+            // of snapshot downloads. Keep a bounded receive window.
+            live: endpoint
+                .clone()
+                .initial_stream_window_size(4 * 1024 * 1024)
+                .initial_connection_window_size(4 * 1024 * 1024)
+                .connect_lazy(),
             current: endpoint.connect_lazy(),
             history: endpoint.connect_lazy(),
             source,

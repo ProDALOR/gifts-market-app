@@ -26,6 +26,14 @@ export function checkedRange<T extends OrderData>(
     throw new Error("Market returned invalid range coverage");
   return read;
 }
+export async function queryOrders(query: OrderQuery, signal: AbortSignal) {
+  const read = await liveSocket.request(
+    { method: "orders.query", params: query },
+    signal,
+  );
+  return checkedRange(read, query.range ?? { start: null, end: null });
+}
+
 const command = (query: OrderQuery) => ({
   type: "orders.watch" as const,
   id: "offers",
@@ -39,13 +47,7 @@ export class LiveRanges {
   private recovery?: ReturnType<typeof setTimeout>;
   private failures = 0;
   constructor(private callbacks: Callbacks) {}
-  async query(query: OrderQuery, signal: AbortSignal) {
-    const read = await liveSocket.request(
-      { method: "orders.query", params: query },
-      signal,
-    );
-    return checkedRange(read, query.range ?? { start: null, end: null });
-  }
+  query = queryOrders;
   watch(query: OrderQuery) {
     if (this.closed) return;
     if (this.unsubscribe) {

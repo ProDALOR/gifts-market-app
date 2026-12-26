@@ -25,6 +25,7 @@ type ArtworkProps = {
   fallback: string;
   size?: "small" | "large";
   playback?: PlaybackPolicy;
+  paused?: boolean;
   surface?: ArtworkSurface;
   /** Load stills and symbols ahead of visibility inside a bounded virtual grid. */
   preload?: boolean;
@@ -65,6 +66,7 @@ function Artwork({
   fallback,
   size = "small",
   playback = "interaction",
+  paused = false,
   preload = false,
   className = "",
   placeholderKind = "gift",
@@ -123,6 +125,7 @@ function Artwork({
             ? 20
             : 10;
   const shouldAnimate =
+    !paused &&
     canAnimate &&
     visible &&
     (playback === "detail" ||

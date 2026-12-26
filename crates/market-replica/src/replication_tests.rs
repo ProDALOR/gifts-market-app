@@ -381,6 +381,7 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
             let first = match cursor.as_str() {
                 "baseline" => 0,
                 "c0" => 1,
+                "c1" => 2,
                 _ => panic!("unexpected resume cursor: {cursor}"),
             };
             let _ = self.cursors.send(cursor);
@@ -390,7 +391,11 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
             {
                 return Err(Status::unavailable("test transient Watch setup failure"));
             }
-            let frames = (first..3).map(|index| {
+            // An EOF after c1 must resume the live intake in place. Use the
+            // c0 reconnect case so the initial failed publication stays isolated.
+            let interrupted = first == 1;
+            let end = if interrupted { 2 } else { 3 };
+            let frames = (first..end).map(|index| {
                 let mut row = order(&format!("o{index}"), "1", (index == 0).then_some(42));
                 row.meta.insert("payload".into(), "x".repeat(600 * 1024));
                 Ok(w::Batch {
@@ -398,6 +403,9 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
                     changes: vec![upsert(entity(E::Order(row)))],
                 })
             });
+            if interrupted {
+                return Ok(Response::new(Box::pin(futures_util::stream::iter(frames))));
+            }
             Ok(Response::new(Box::pin(
                 futures_util::stream::iter(frames).chain(futures_util::stream::pending()),
             )))
@@ -461,6 +469,7 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
             );
         } else {
             assert_eq!(resumes.recv().await.unwrap(), "c0");
+            assert_eq!(resumes.recv().await.unwrap(), "c1");
         }
         let view = reader.view().unwrap();
         assert_eq!(
@@ -629,4 +638,26 @@ async fn storage_panic_releases_tracking_and_preserves_the_published_replica() {
     assert_eq!(writer.cursor().unwrap(), "saved");
     assert!(writer.reader().status().ready);
     assert!(writer.begin_snapshot().is_ok());
+}
+
+#[test]
+fn only_a_rejected_watch_cursor_forces_block_sync_after_publication() {
+    use super::{phase, watch_cursor_rejected};
+    for stage in ["watch.receive", "watch.setup"] {
+        assert!(watch_cursor_rejected(&phase(
+            Status::failed_precondition("expired"),
+            stage
+        )));
+        assert!(!watch_cursor_rejected(&phase(
+            Status::unavailable("offline"),
+            stage
+        )));
+    }
+    assert!(!watch_cursor_rejected(&Status::invalid_argument(
+        "local validation"
+    )));
+    assert!(!watch_cursor_rejected(&phase(
+        Status::failed_precondition("closed"),
+        "watch.journal"
+    )));
 }

@@ -25,6 +25,7 @@ import { criteriaPresentation, giftPresentation } from "../order-target.ts";
 /** One request/response model for concrete gifts and complete bid conditions. */
 export function useOrderValuation(
   input: ValuationSubject | { slug: string; currency: string },
+  active = true,
 ) {
   const order = "target" in input ? input : undefined;
   const lookup = "slug" in input ? input : undefined;
@@ -35,7 +36,7 @@ export function useOrderValuation(
   const gift = order && giftPresentation(order);
   const criteria = order && criteriaPresentation(order);
   const shared = useCollectionFloors(book.collection_id, book.currency_id);
-  const available = !!lookup || !!criteria || !!gift;
+  const available = active && (!!lookup || !!criteria || !!gift);
   const availability = useMarketStatus(available);
   const key = JSON.stringify([
     lookup?.slug,
@@ -52,6 +53,7 @@ export function useOrderValuation(
     error?: string;
     pending: boolean;
     generation?: number;
+    refreshAt?: number;
   }>({ key: "", pending: false });
   const pending = () =>
     setState((previous) => ({
@@ -83,7 +85,16 @@ export function useOrderValuation(
           };
     let running = false;
     let refreshGeneration = liveSocket.statusSnapshot().generation;
-    let nextRefresh = 0;
+    // A closed sale has no timer or subscription. Reopening the last sale
+    // can reuse its successful report until the original refresh deadline.
+    let nextRefresh =
+      state.key === key &&
+      state.generation === refreshGeneration &&
+      !state.pending &&
+      !state.error &&
+      !state.report?.stale
+        ? (state.refreshAt ?? 0)
+        : 0;
     let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const retrySoon = (delay = 0) => {
@@ -218,6 +229,7 @@ export function useOrderValuation(
             key,
             report,
             generation,
+            refreshAt: retryDelays.length ? undefined : nextRefresh,
             pending: false,
             valuations: valuations.map((row) => {
               const refreshError =

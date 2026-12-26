@@ -18,7 +18,6 @@ mod snapshot;
 mod sync_benchmark;
 use bootstrap_watch::{
     BoxWatchEvents, BufferedWatch, IntakeStats, JournalWatch, WatchEvent, follow_journal, phase,
-    resumable_intake,
 };
 pub(crate) mod storage_jobs;
 use repair::RepairPlan;
@@ -253,14 +252,7 @@ async fn bootstrap_inner(
         .await
         .map_err(|e| phase(e, "snapshot.setup"))?;
     let baseline = session.cursor().to_owned();
-    let stream = hub
-        .watch(baseline.clone())
-        .await
-        .map_err(|e| phase(e, "watch.setup"))?;
-    let mut intake = BufferedWatch::start(
-        resumable_intake(hub.clone(), stream, baseline.clone()),
-        jobs,
-    );
+    let mut intake = BufferedWatch::connect(hub, baseline.clone(), jobs).await?;
     let cleanup = jobs.clone();
     let mut lease = intake
         .healthy(replication.mutate(jobs, move |writer| {
@@ -826,12 +818,8 @@ async fn session(
         })
         .await?;
     let mut stream: BoxWatchEvents = if let Some(cursor) = cursor {
-        Box::pin(
-            hub.watch(cursor)
-                .await
-                .map_err(|e| phase(e, "watch.setup"))?
-                .map(|batch| batch.map(WatchEvent::Batch)),
-        )
+        let intake = BufferedWatch::connect(hub, cursor, jobs).await?;
+        Box::pin(intake.map(|batch| batch.map(WatchEvent::Batch)))
     } else {
         *recovery = Recovery::Bootstrap;
         let stream = bootstrap(replication, hub, jobs, recovery).await?;
@@ -842,9 +830,7 @@ async fn session(
     let mut pending = None;
     let mut cleanup_staging = allow_resume;
     loop {
-        let deliveries = live_deliveries(&mut stream, &mut pending, Vec::new())
-            .await
-            .map_err(|e| phase(e, "watch.receive"))?;
+        let deliveries = live_deliveries(&mut stream, &mut pending, Vec::new()).await?;
         let discard = !deliveries.batches.is_empty() && std::mem::take(&mut cleanup_staging);
         replication
             .mutate(jobs, move |writer| {
@@ -865,10 +851,26 @@ async fn session(
             .await?;
         *backoff = 1;
         if let Some(error) = deliveries.disconnected {
-            return Err(phase(error, "watch.receive"));
+            return Err(error);
         }
     }
 }
+// Local apply/storage errors can use the last committed cursor. Only a
+// rejection from Watch itself proves that replay cannot resume there.
+fn watch_cursor_rejected(error: &Status) -> bool {
+    let phase = error
+        .metadata()
+        .get("market-replica-phase")
+        .and_then(|v| v.to_str().ok());
+    matches!(phase, Some("watch.setup" | "watch.receive"))
+        && matches!(
+            error.code(),
+            tonic::Code::FailedPrecondition
+                | tonic::Code::OutOfRange
+                | tonic::Code::InvalidArgument
+        )
+}
+
 async fn run_replication(
     replication: &ReplicationWorker,
     hub: HubClient,
@@ -886,12 +888,7 @@ async fn run_replication(
         // or mutate the published replica. Shutdown drains the same tracker.
         jobs.drain().await;
         jobs.reopen();
-        if matches!(
-            error.code(),
-            tonic::Code::FailedPrecondition
-                | tonic::Code::OutOfRange
-                | tonic::Code::InvalidArgument
-        ) {
+        if watch_cursor_rejected(&error) {
             recovery = Recovery::Bootstrap;
         }
         tracing::warn!(code=?error.code(), message=error.message(), phase=error.metadata().get("market-replica-phase").and_then(|v|v.to_str().ok()).unwrap_or("live"), reset_reason=error.metadata().get("market-reset-reason").and_then(|v|v.to_str().ok()).unwrap_or("unspecified"), recovery=?recovery, "replica disconnected; reconnecting");

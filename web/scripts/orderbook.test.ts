@@ -5,7 +5,55 @@ import { listingLink, serial, modelName } from "../src/orderbook.ts";
 import type { Collection, CatalogOption, Order } from "../src/market.ts";
 import { criteriaPresentation, giftPresentation } from "../src/order-target.ts";
 import { modelMedia } from "../src/market.ts";
+import { previewSaleScopes } from "../src/previews/sales-history-data.ts";
 import { giftAppearance } from "../src/previews/gift-appearance.ts";
+
+test("sales filters describe only the traits actually matched", () => {
+  const book = { collection_id: "gift", currency_id: "GRAM" };
+  for (const [traits, label, filters] of [
+    [
+      { model: "m", backdrop: "b", pattern: "p" },
+      "Same model & backdrop",
+      { models: ["m"], backdrops: ["b"] },
+    ],
+    [{ model: "m", pattern: "p" }, "Same model", { models: ["m"] }],
+    [{ backdrop: "b" }, "Same backdrop", { backdrops: ["b"] }],
+    [{ pattern: "p" }, "Same symbol", { patterns: ["p"] }],
+  ] as const) {
+    const scopes = previewSaleScopes({
+      book,
+      target: { kind: "gift", id: "g", number: 123456, traits },
+    });
+    assert.deepEqual(scopes, [
+      {
+        id: "gift",
+        periodLabel: "All time",
+        label: "Gift #123\u00a0456",
+        filters: { ...book, number: { min: 123456, max: 123456 } },
+      },
+      {
+        id: "traits",
+        label,
+        periodLabel: "Last 30 days",
+        filters: { ...book, ...filters },
+      },
+    ]);
+  }
+  assert.deepEqual(
+    previewSaleScopes({
+      book,
+      kind: "executed",
+      target: {
+        kind: "criteria",
+        models: ["a", "b"],
+        backdrops: [],
+        patterns: [],
+        number: { min: 1, max: 2 },
+      },
+    }),
+    [],
+  );
+});
 
 test("executed criteria use gift presentation without changing their market target", async () => {
   const { giftDetails } = await import("../src/orderbook.ts");

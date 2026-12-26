@@ -425,6 +425,20 @@ impl BookIndex {
                 )
             })
     }
+    pub(crate) fn order_count(&self) -> usize {
+        self.locations.len()
+    }
+
+    /// Within one book the venue is fixed, so ID order is the Hub's wire order.
+    pub(crate) fn snapshot_books(
+        &self,
+    ) -> impl Iterator<Item = (&BookPartition, impl Iterator<Item = &w::Entity>)> {
+        self.asks
+            .iter()
+            .chain(self.bids.iter())
+            .filter(|(_, book)| !book.orders.is_empty())
+            .map(|(partition, book)| (partition.as_ref(), book.orders.values().map(Arc::as_ref)))
+    }
     pub(crate) fn locations(&self) -> impl Iterator<Item = (&Key, &BookPartition)> {
         self.locations
             .iter()

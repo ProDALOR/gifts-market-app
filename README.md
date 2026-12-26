@@ -37,7 +37,7 @@ Configuration migration: `MARKET_CORE_URL` / `--core` became `MARKET_HUB_URL` / 
 
 ## Synchronization and recovery
 
-A new replica or a rejected Watch cursor starts one block sync session. The Hub pins a manifest at one checkpoint. The app compares catalog and active book blocks only. It skips execution days even on an empty database. Watch journals newer updates independently through publication and catch-up.
+The app keeps reading Watch while storage is busy. Brief stream interruptions retry from the last queued cursor. A new replica or a rejected Watch cursor starts one block sync session. The Hub pins a manifest at one checkpoint. The app compares catalog and active book blocks only. It skips execution days even on an empty database. Watch journals newer updates independently through publication and catch-up. See [replica recovery](docs/replica-bootstrap.md#market-app) for replay limits and retention errors.
 
 The first start after this change uses `MARKET_DATA_DIR/active/replica.redb`. The app leaves the previous `MARKET_DATA_DIR/replica.redb` untouched for rollback. Ensure the Hub has exported your history and verify the projection before switching over. The automatic backfill reads Hub data and cannot recover sales held only in an old app database.
 

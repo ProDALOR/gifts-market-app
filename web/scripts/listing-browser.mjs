@@ -411,7 +411,17 @@ try {
             type: "result",
             id: command.id,
             method: command.method,
-            ...orderResult(command.params, [a, b]),
+            ...orderResult(
+              command.params,
+              command.params.source === "history"
+                ? [119466, 72358, 3421].map((number, i) => ({
+                    ...order("sold-" + number, number),
+                    kind: "executed",
+                    price: ["14.4942", "13.87", "9"][i],
+                    executed_at: "2026-11-18T11:00:00Z",
+                  }))
+                : [a, b],
+            ),
           }),
         );
         return;
@@ -1787,7 +1797,7 @@ try {
     "Unmount cancels an outstanding exit callback",
   );
   const history = {
-    ...a,
+    ...order("history", 156458),
     kind: "executed",
     executed_at: await page.evaluate(() =>
       new Date(Date.now() - 3 * 3600_000).toISOString(),
@@ -1832,6 +1842,77 @@ try {
   await page.screenshot({
     path: "/tmp/gifts-market-ui/history-time-details.png",
   });
+  const historyDialog = page.getByRole("dialog", { name: "Order details" });
+  await page.setViewportSize({ width: 390, height: 860 });
+  await historyDialog.locator(".detail-sales summary").click();
+  const controls = historyDialog.locator(".detail-sales-scopes");
+  await controls
+    .getByRole("button", { name: "Gift #156 458 All time", exact: true })
+    .waitFor();
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 860 });
+    assert.ok(
+      await controls.evaluate(
+        (el) =>
+          el.scrollWidth <= el.clientWidth &&
+          Array.from(el.children).every(
+            (button) => button.scrollWidth <= button.clientWidth,
+          ),
+      ),
+    );
+    await controls.screenshot({
+      path: `/tmp/gifts-market-ui/sales-controls-${width}.png`,
+    });
+  }
+  const matches = historyDialog.getByRole("button", {
+    name: "Same model & backdrop",
+  });
+  await matches.click();
+  const openSale = historyDialog.getByRole("button", {
+    name: /View sold gift #119 466/,
+  });
+  await openSale.scrollIntoViewIfNeeded();
+  await historyDialog
+    .locator(".detail-sales")
+    .evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await page.mouse.move(2, 2);
+  await historyDialog
+    .locator(".detail-sales")
+    .screenshot({ path: "/tmp/gifts-market-ui/sales-history.png" });
+  const scrollPosition = () =>
+    historyDialog.evaluate((dialog) => [
+      dialog.scrollTop,
+      dialog.querySelector(".detail-content").scrollTop,
+    ]);
+  const beforeSale = await scrollPosition();
+  await openSale.click();
+  const soldGift = page.getByRole("dialog", { name: "Sold gift" });
+  await soldGift.getByRole("heading", { name: "Gift #119 466" }).waitFor();
+  await soldGift.locator('.valuation-summary[aria-busy="false"]').waitFor();
+  assert.equal(
+    await soldGift.locator(".detail-price .quote-amount").textContent(),
+    "14.4942",
+  );
+  await page.keyboard.press("Escape");
+  await soldGift.waitFor({ state: "detached" });
+  assert.equal(await matches.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(await scrollPosition(), beforeSale);
+  const saleRequests = () =>
+    requests.filter((request) => request.gift.number === 119466).length;
+  assert.equal(saleRequests(), 1);
+  await refreshValuation();
+  assert.equal(saleRequests(), 1, "closed sale has no background renewal");
+  await openSale.click();
+  await soldGift.waitFor();
+  for (let i = 0; i < 100 && saleRequests() === 1; i++)
+    await page.waitForTimeout(10);
+  assert.equal(
+    saleRequests(),
+    2,
+    "reopening an expired sale refreshes its valuation once",
+  );
+  await page.keyboard.press("Escape");
+  await soldGift.waitFor({ state: "detached" });
   await page.evaluate(
     (order) => window.renderDetails({ ...order, executed_at: undefined }),
     history,

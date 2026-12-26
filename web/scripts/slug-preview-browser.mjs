@@ -27,7 +27,9 @@ try {
     cancelled = [],
     watched = [],
     collectionReads = [];
-  let held, pendingSales;
+  let held, pendingSales, pendingPage;
+  let pauseOlder = true;
+  let invalidRange = true;
   let failSimilar = true;
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
@@ -110,7 +112,10 @@ try {
             {
               id: "m",
               name: "ExtraordinarilyLongModelNameWithoutBreaks",
-              media: null,
+              media: {
+                thumbnail_url: "/media/icons/model",
+                preview_url: "/media/icons/model",
+              },
               rarity: { kind: "percentage", permille: 5 },
             },
           ],
@@ -132,9 +137,7 @@ try {
     },
   );
   await page.routeWebSocket("**/ws", (socket) => {
-    socket.send(
-      JSON.stringify({ type: "market.status", status: "available" }),
-    );
+    socket.send(JSON.stringify({ type: "market.status", status: "available" }));
     socket.onMessage((message) => {
       const command = JSON.parse(String(message));
       if (command.type.endsWith(".watch")) watched.push(command.type);
@@ -175,9 +178,20 @@ try {
         assert.equal(command.params.limit, 8);
         assert.equal(filters.collection_id, "c");
         assert.equal(filters.currency_id, "GRAM");
-        const number = filters.number?.min ?? 71;
-        if (filters.number) assert.equal(filters.number.max, number);
-        else {
+        const number =
+          filters.number?.min ?? (command.params.range.start ? 72 : 71);
+        const { period, range } = command.params;
+        const older = range.start === "bb";
+        assert.equal(range.end, null);
+        if (filters.number) {
+          assert.equal(filters.number.max, number);
+          assert.equal(period, null);
+        } else {
+          assert.equal(period.until, null);
+          assert.ok(
+            Math.abs(Date.now() - Date.parse(period.from) - 30 * 86400000) <
+              10000,
+          );
           assert.deepEqual(filters.models, ["m"]);
           assert.deepEqual(filters.backdrops, ["b"]);
         }
@@ -192,7 +206,12 @@ try {
           );
           return;
         }
-        const at = new Date(Date.now() - 3600000).toISOString();
+        const at =
+          older && filters.number
+            ? "2021-02-10T12:30:00Z"
+            : new Date(Date.now() - 3600000).toISOString();
+        const wrongBoundary = number === 2 && older && invalidRange;
+        if (wrongBoundary) invalidRange = false;
         const send = () =>
           socket.send(
             JSON.stringify({
@@ -201,7 +220,7 @@ try {
               method: command.method,
               data: [
                 {
-                  id: "sale-" + number,
+                  id: "sale-" + number + (older ? "-previous" : ""),
                   book: {
                     venue_id: "getgems",
                     collection_id: "c",
@@ -214,7 +233,11 @@ try {
                     kind: "gift",
                     id: "g" + number,
                     number,
-                    traits: { model: "m", backdrop: "b" },
+                    traits: {
+                      model: "m",
+                      backdrop: "b",
+                      ...(older && filters.number && { pattern: "historical" }),
+                    },
                   },
                   observed_at: at,
                   executed_at: at,
@@ -223,15 +246,23 @@ try {
                     rate_at: at,
                     resolution: "hourly",
                   },
-                  market_url: "https://getgems.io/history",
-                  key: "aa",
+                  market_url: filters.number
+                    ? "https://getgems.io/history"
+                    : undefined,
+                  key: older ? "bb" : "aa",
                 },
               ],
-              range: { start: null, end: null },
+              range: {
+                start: wrongBoundary ? null : range.start,
+                end: (number === 2 || !filters.number) && !older ? "bb" : null,
+              },
             }),
           );
         if (number === 3) pendingSales = { id: command.id, send };
-        else send();
+        else if (!filters.number && older && pauseOlder) {
+          pauseOlder = false;
+          pendingPage = { id: command.id, send };
+        } else send();
         return;
       }
       if (command.type !== "request" || command.method !== "valuation.query")
@@ -248,8 +279,12 @@ try {
         return;
       }
       queries.push(command);
-      const slug = command.params.target.gift;
-      const number = Number(slug.split("-")[1]);
+      const target = command.params.target;
+      const slug = target.gift;
+      const number =
+        target.kind === "gift_attributes"
+          ? target.number
+          : Number(slug.split("-")[1]);
       const send = () =>
         socket.send(
           JSON.stringify({
@@ -257,16 +292,19 @@ try {
             id: command.id,
             method: command.method,
             data: {
-              target: {
-                kind: "gift",
-                slug,
-                gift: {
-                  id: "g" + number,
-                  collection_id: "c",
-                  number,
-                  traits: { model: "m", backdrop: "b" },
-                },
-              },
+              target:
+                target.kind === "gift_attributes"
+                  ? target
+                  : {
+                      kind: "gift",
+                      slug,
+                      gift: {
+                        id: "g" + number,
+                        collection_id: "c",
+                        number,
+                        traits: { model: "m", backdrop: "b" },
+                      },
+                    },
               currency_id: command.params.currency_id,
               evaluated_at: new Date().toISOString(),
               stale: false,
@@ -387,32 +425,163 @@ try {
   const summary = sales.locator("summary");
   await page.setViewportSize({ width: 320, height: 844 });
   await summary.click();
-  await sales.getByText("#2", { exact: true }).waitFor();
+  await sales.getByRole("button", { name: /View sold gift #2 / }).waitFor();
   assert.equal(await sales.locator(".quote-amount").textContent(), "12.345");
   assert.match(
     await sales.locator(".detail-sale-price small").textContent(),
     /9[.,]87/,
   );
+  const exact = sales.getByRole("button", {
+    name: "Gift #2 All time",
+    exact: true,
+  });
+  assert.equal(await exact.getAttribute("aria-pressed"), "true");
+  assert.equal(await sales.locator(".gift-preview").count(), 0);
+  assert.match(
+    await sales.locator(".detail-sale-facts strong").textContent(),
+    /getgems/i,
+  );
+  await page.mouse.move(0, 0);
+  await sales.screenshot({ path: "/tmp/exact-sale.png" });
+  const beforeSold = queries.length;
+  const sold = page.getByRole("dialog", { name: "Sold gift", exact: true });
+  const exactSale = sales.getByRole("button", { name: /View sold gift #2 / });
+  await exactSale.click();
+  await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
   assert.equal(
-    await sales
-      .getByRole("link", { name: /View sale on/i })
-      .getAttribute("href"),
+    queries.length,
+    beforeSold,
+    "the parent already values these attributes",
+  );
+  assert.equal(
+    await sold.locator(".detail-market").getAttribute("href"),
     "https://getgems.io/history",
   );
-  await sales.getByRole("button", { name: "Similar gifts" }).click();
+  await page.keyboard.press("Escape");
+  await sold.waitFor({ state: "hidden" });
+  const olderPage = sales.getByRole("button", { name: "Older" });
+  await olderPage.click();
+  await sales.getByText("Sales unavailable").waitFor();
+  assert.equal(
+    await sales.getByText(/2021/).count(),
+    0,
+    "wrong page was rejected",
+  );
+  assert.ok(
+    await exactSale.isVisible(),
+    "a failed page does not clear the last rows",
+  );
+  await sales.getByRole("button", { name: "Retry", exact: true }).click();
+  await sales.getByText(/2021/).waitFor();
+  assert.ok(await sales.getByRole("button", { name: "Older" }).isDisabled());
+  await exactSale.click();
+  await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
+  assert.equal(
+    queries.length,
+    beforeSold + 1,
+    "historical traits require a distinct valuation",
+  );
+  assert.equal(queries.at(-1).params.target.traits.pattern, "historical");
+  await page.keyboard.press("Escape");
+  await sold.waitFor({ state: "hidden" });
+  await summary.click();
+  await sales.locator(".detail-sale").waitFor({ state: "detached" });
+  await summary.click();
+  await sales.getByText("Page 2").waitFor();
+  assert.equal(salesQueries.length, 3, "collapsing preserves the page");
+  const traits = sales.getByRole("button", {
+    name: "Same model & backdrop Last 30 days",
+    exact: true,
+  });
+  await traits.click();
+  assert.equal(await traits.getAttribute("aria-pressed"), "true");
   await sales.getByText("Sales unavailable").waitFor();
   await sales.getByRole("button", { name: "Retry", exact: true }).click();
   await sales.getByText("#71", { exact: true }).waitFor();
-  await sales.getByRole("button", { name: "This gift" }).click();
-  await sales.getByText("#2", { exact: true }).waitFor();
-  await summary.click();
-  await summary.click();
-  await sales.getByText("#2", { exact: true }).waitFor();
+  assert.equal(await sales.locator(".gift-preview").count(), 1);
+  await page.mouse.move(0, 0);
+
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(
+      await sales.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth + 1,
+      ),
+    );
+    await sales.screenshot({ path: "/tmp/sale-" + width + ".png" });
+  }
+  const beforeSimilar = queries.length;
+  const row = sales.getByRole("button", { name: /View sold gift #71 / });
+  const bounds = await sales.locator(".detail-sale-price").boundingBox();
+  await page.mouse.click(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+  );
+  await sold
+    .getByRole("heading", { name: "Catalog gift #71" })
+    .waitFor({ timeout: 3000 });
+  assert.equal(
+    await sold.locator(".detail-price .quote-amount").textContent(),
+    "12.345",
+  );
+  assert.equal(
+    await sold
+      .getByRole("link", { name: "Open in Telegram" })
+      .getAttribute("href"),
+    "https://t.me/nft/Gift-71",
+  );
+  assert.equal(await sold.locator(".detail-sales, .detail-market").count(), 0);
+  await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
+  assert.equal(queries.length, beforeSimilar + 1);
+  await sold.getByRole("button", { name: "Close details" }).click();
+  await sold.waitFor({ state: "hidden" });
+  assert.equal(await traits.getAttribute("aria-pressed"), "true");
+  await row.focus();
+  await page.keyboard.press("Enter");
+  await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
+  await page.keyboard.press("Escape");
+  await sold.waitFor({ state: "hidden" });
+  assert.equal(
+    queries.length,
+    beforeSimilar + 1,
+    "reopening reuses the sale report",
+  );
   assert.equal(
     salesQueries.length,
-    3,
-    "reopening and switching back use cached rows",
+    5,
+    "inspecting a sale never queries its history",
   );
+  const firstPeriod = salesQueries.at(-1).params.period;
+  await olderPage.click();
+  for (let n = 0; n < 100 && !pendingPage; n++) await page.waitForTimeout(10);
+  assert.ok(pendingPage);
+  assert.deepEqual(salesQueries.at(-1).params.period, firstPeriod);
+  await exact.click();
+  await sales.getByText(/2021/).waitFor();
+  assert.ok(
+    cancelled.includes(pendingPage.id),
+    "switching cancels the page being fetched",
+  );
+  pendingPage.send();
+  await traits.click();
+  await row.waitFor();
+  assert.equal(
+    salesQueries.length,
+    6,
+    "cancelled navigation keeps the previous cached page",
+  );
+  await olderPage.click();
+  await sales.getByText("#72", { exact: true }).waitFor();
+  assert.deepEqual(salesQueries.at(-1).params.period, firstPeriod);
+  await exact.click();
+  await sales.getByText(/2021/).waitFor();
+  await sales.getByRole("button", { name: "Newer" }).click();
+  await sales.getByText("Page 1").waitFor();
+  await traits.click();
+  await sales.getByText("#72", { exact: true }).waitFor();
+  await exact.click();
+  await sales.getByText("Page 1").waitFor();
+  assert.equal(salesQueries.length, 7, "each filter keeps its own cached page");
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(
@@ -424,8 +593,7 @@ try {
   await choose("Gift-3");
   await page.getByText("#3", { exact: true }).waitFor();
   await summary.click();
-  for (let n = 0; n < 100 && !pendingSales; n++)
-    await page.waitForTimeout(10);
+  for (let n = 0; n < 100 && !pendingSales; n++) await page.waitForTimeout(10);
   assert.ok(pendingSales);
   await choose("Gift-4");
   await page.getByText("#4", { exact: true }).waitFor();
@@ -435,8 +603,11 @@ try {
   );
   pendingSales.send();
   await summary.click();
-  await sales.getByText("#4", { exact: true }).waitFor();
-  assert.equal(await sales.getByText("#3", { exact: true }).count(), 0);
+  await sales.getByRole("button", { name: /View sold gift #4 / }).waitFor();
+  assert.equal(
+    await sales.getByRole("button", { name: /View sold gift #3 / }).count(),
+    0,
+  );
   const mark = queries.length;
   const startSales = salesQueries.length;
   await anotherGift.click();
@@ -473,7 +644,7 @@ try {
   await page.locator(".detail-sales summary").click();
   await page
     .locator(".detail-sales")
-    .getByText("#42", { exact: true })
+    .getByRole("button", { name: /View sold gift #42 / })
     .waitFor();
   assert.equal(salesQueries.length, startSales + 1);
   const market = page.getByRole("link", { name: "Open Market", exact: true });

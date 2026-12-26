@@ -434,34 +434,33 @@ async fn intake_and_journaling_progress_independently_and_handoff_is_exact() {
     let jobs = StorageJobs::new().unwrap();
     let polled = Arc::new(AtomicU64::new(0));
     let reads = polled.clone();
-    let source = futures_util::stream::iter((0..400).map(move |n| {
+    let total = MAX_WATCH_QUEUE_BATCHES + 2 * MAX_APPLY_BATCHES;
+    let source = futures_util::stream::iter((0..total).map(move |n| {
         reads.fetch_add(1, Ordering::Relaxed);
         Ok(frame(n))
     }))
     .chain(futures_util::stream::pending());
     let stream = BufferedWatch::start(source, &jobs);
     let pipe = JournalWatch::start(stream, journal.clone(), &jobs);
-    until(|| pipe.stats.received.load(Ordering::Relaxed) >= MAX_BOOTSTRAP_QUEUE_BATCHES as u64)
-        .await;
+    until(|| pipe.stats.received.load(Ordering::Relaxed) >= MAX_WATCH_QUEUE_BATCHES as u64).await;
     assert!(
-        polled.load(Ordering::Relaxed)
-            <= (MAX_BOOTSTRAP_QUEUE_BATCHES + MAX_APPLY_BATCHES + 2) as u64,
+        polled.load(Ordering::Relaxed) <= (MAX_WATCH_QUEUE_BATCHES + MAX_APPLY_BATCHES + 2) as u64,
         "full intake must apply bounded backpressure"
     );
-    assert!(pipe.stats.peak_bytes.load(Ordering::Relaxed) <= MAX_BOOTSTRAP_QUEUE_BYTES as u64);
+    assert!(pipe.stats.peak_bytes.load(Ordering::Relaxed) <= MAX_WATCH_QUEUE_BYTES as u64);
     drop(journal_lock);
-    until(|| journal.stats().unwrap().deliveries == 400).await;
+    until(|| journal.stats().unwrap().deliveries == total as u64).await;
     // The snapshot transaction is still held: a shared DB/writer would deadlock here.
     drop(staging_lock);
     let mut stream = pipe.handoff().await.unwrap();
     let mut position = 0;
     let mut checkpoint = String::new();
-    while let Some(replayed) = builder.replay_chunk(position, 400).unwrap() {
+    while let Some(replayed) = builder.replay_chunk(position, total as u64).unwrap() {
         position = replayed.next_position;
         checkpoint = replayed.cursor;
     }
-    assert_eq!(position, 400);
-    assert_eq!(checkpoint, "c399");
+    assert_eq!(position, total as u64);
+    assert_eq!(checkpoint, format!("c{}", total - 1));
     writer
         .install_snapshot(builder.finish(&checkpoint).unwrap())
         .unwrap();
@@ -694,9 +693,10 @@ async fn large_deliveries_respect_byte_budget_and_cancellation_releases_a_full_q
     }))
     .chain(futures_util::stream::pending());
     let stream = BufferedWatch::start(source, &jobs);
-    until(|| stream.stats.received.load(Ordering::Relaxed) >= 12).await;
-    assert!(stream.stats.received.load(Ordering::Relaxed) <= 14);
-    assert!(stream.stats.peak_bytes.load(Ordering::Relaxed) <= MAX_BOOTSTRAP_QUEUE_BYTES as u64);
+    let capacity = (MAX_WATCH_QUEUE_BYTES / (600 * 1024)) as u64;
+    until(|| stream.stats.received.load(Ordering::Relaxed) >= capacity).await;
+    assert_eq!(stream.stats.received.load(Ordering::Relaxed), capacity);
+    assert!(stream.stats.peak_bytes.load(Ordering::Relaxed) <= MAX_WATCH_QUEUE_BYTES as u64);
     drop(stream);
     tokio::time::timeout(Duration::from_secs(2), jobs.shutdown())
         .await
@@ -713,7 +713,9 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
     let journal = builder.journal();
     let (send, receive) = mpsc::channel(16);
     let input = BufferedWatch::start(tokio_stream::wrappers::ReceiverStream::new(receive), &jobs);
-    let pipe = JournalWatch::start(input, journal.clone(), &jobs);
+    let total = MAX_WATCH_QUEUE_BATCHES + 512;
+    let budget = (0..total).map(|i| frame(i).encoded_len() as u64).sum();
+    let pipe = JournalWatch::start_with_budget(input, journal.clone(), &jobs, budget);
     for n in 0..128 {
         send.send(Ok(frame(n))).await.unwrap();
     }
@@ -729,13 +731,12 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
         pipe,
         lease,
     );
-    // Leave the live application idle while another batch arrives. The
-    // old handoff would saturate its 64-delivery in-memory queue.
-    for n in 128..600 {
+    // The journal must keep accepting more than a full queue while apply stalls.
+    for n in 128..total {
         send.send(Ok(frame(n))).await.unwrap();
     }
-    until(|| journal.stats().unwrap().deliveries == 600).await;
-    for n in 0..600 {
+    until(|| journal.stats().unwrap().deliveries == total as u64).await;
+    for n in 0..total {
         let WatchEvent::Batch(batch) = stream.next().await.unwrap().unwrap() else {
             panic!("caught-up marker before the journal drained");
         };
@@ -744,12 +745,12 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
     let stats = journal.stats().unwrap();
     assert!(stats.discarded >= 256);
     assert!(stats.discarded_bytes > 0);
-    assert_eq!(stats.deliveries, 600);
+    assert_eq!(stats.deliveries, total as u64);
     // The temporary journal is released once caught up even if the source idles.
     drop(journal);
     assert!(matches!(
         stream.next().await.unwrap().unwrap(),
-        WatchEvent::CaughtUp(600)
+        WatchEvent::CaughtUp(end) if end == total as u64
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), stream.next())
@@ -771,6 +772,58 @@ async fn stalled_live_application_keeps_intake_journaling_and_reclaims_caught_up
         panic!("unexpected second caught-up marker");
     };
     assert_eq!(batch.cursor, "c600");
+    drop(stream);
+    jobs.shutdown().await;
+}
+
+#[tokio::test]
+async fn replay_reads_committed_prefix_while_next_journal_append_is_blocked() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut writer = ReplicaWriter::open(directory.path(), "replay-during-write").unwrap();
+    let mut builder = writer.begin_snapshot().unwrap();
+    builder.append(&catalog()).unwrap();
+    let jobs = StorageJobs::new().unwrap();
+    let journal = builder.journal();
+    journal
+        .push_many(&(0..320).map(frame).collect::<Vec<_>>())
+        .unwrap();
+    let mut snapshot = builder.finish_streaming("base").unwrap();
+    let lease = StorageValue::new(snapshot.take_journal_lease(), &jobs);
+    writer.install_snapshot(snapshot).unwrap();
+    let (send, receive) = mpsc::channel(2);
+    let input = BufferedWatch::start(tokio_stream::wrappers::ReceiverStream::new(receive), &jobs);
+    let pipe = JournalWatch::start(input, journal.clone(), &jobs);
+    let mut stream = follow_journal(
+        StorageValue::new(journal.clone(), &jobs),
+        0,
+        &jobs,
+        pipe,
+        lease,
+    );
+    let idle = journal.admitted_for_test();
+    let lock = journal.hold_write_for_test();
+    send.send(Ok(frame(320))).await.unwrap();
+    until(|| journal.admitted_for_test() > idle).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for index in 0..320 {
+            let WatchEvent::Batch(batch) = stream.next().await.unwrap().unwrap() else {
+                panic!("handoff before the committed prefix drained");
+            };
+            assert_eq!(batch.cursor, format!("c{index}"));
+        }
+    })
+    .await
+    .expect("replay waited for an unrelated journal append");
+    assert_eq!(journal.stats().unwrap().discarded, 0);
+    drop(lock);
+    until(|| journal.stats().unwrap().deliveries == 321).await;
+    assert!(
+        matches!(stream.next().await.unwrap().unwrap(), WatchEvent::Batch(b) if b.cursor == "c320")
+    );
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        WatchEvent::CaughtUp(321)
+    ));
     drop(stream);
     jobs.shutdown().await;
 }

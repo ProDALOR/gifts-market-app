@@ -31,10 +31,15 @@ export function sameCriteria(actual: Criteria, expected: Criteria) {
   return key(actual) === key(expected);
 }
 
-/** Attribute valuation does not require a listed identity; the entire supplied basis must echo back. */
+type GiftAttributes = Omit<
+  Extract<ValuationQuery["target"], { kind: "gift_attributes" }>,
+  "kind"
+>;
+
+/** Only the inputs to the calculation matter, independent of listing and venue. */
 export function sameGiftAttributes(
-  actual: Extract<ValuationResponse["target"], { kind: "gift_attributes" }>,
-  expected: Extract<ValuationQuery["target"], { kind: "gift_attributes" }>,
+  actual: GiftAttributes,
+  expected: GiftAttributes,
 ) {
   return (
     actual.collection_id === expected.collection_id &&

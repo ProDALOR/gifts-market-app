@@ -31,7 +31,7 @@ impl From<w::Batch> for WatchEvent {
 /// Keep a transient upstream disconnect inside the recovery attempt. The
 /// intake only polls for the next delivery after enqueuing the previous one,
 /// so this cursor always follows the accepted FIFO prefix when reconnecting.
-pub(super) fn resumable_intake(
+fn resumable_intake(
     hub: market_hub_client::HubClient,
     stream: tonic::Streaming<w::Batch>,
     cursor: String,
@@ -135,18 +135,33 @@ fn fail(errors: &watch::Sender<Option<Status>>, error: Status) {
     });
 }
 impl BufferedWatch {
+    pub async fn connect(
+        hub: &market_hub_client::HubClient,
+        cursor: String,
+        jobs: &StorageJobs,
+    ) -> Result<Self, Status> {
+        let stream = hub
+            .watch(cursor.clone())
+            .await
+            .map_err(|e| phase(e, "watch.setup"))?;
+        Ok(Self::start(
+            resumable_intake(hub.clone(), stream, cursor),
+            jobs,
+        ))
+    }
+
     pub fn start<S: Stream<Item = Result<w::Batch, Status>> + Send + Unpin + 'static>(
         mut source: S,
         jobs: &StorageJobs,
     ) -> Self {
-        let (send, queue) = mpsc::channel(MAX_BOOTSTRAP_QUEUE_BATCHES);
+        let (send, queue) = mpsc::channel(MAX_WATCH_QUEUE_BATCHES);
         let (errors, failed) = watch::channel(None);
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let failures = errors.clone();
         let stats = Arc::new(IntakeStats::default());
         let received = stats.clone();
-        let budget = Arc::new(Semaphore::new(MAX_BOOTSTRAP_QUEUE_BYTES));
+        let budget = Arc::new(Semaphore::new(MAX_WATCH_QUEUE_BYTES));
         jobs.spawn(async move {
             let work = async {
                 loop {
@@ -160,7 +175,7 @@ impl BufferedWatch {
                         _ = cancelled.cancelled() => return Ok(()),
                         permit = budget.clone().acquire_many_owned(size as u32) => permit.map_err(|_| Status::cancelled("Watch intake stopped"))?,
                     };
-                    received.peak_bytes.fetch_max((MAX_BOOTSTRAP_QUEUE_BYTES - budget.available_permits()) as u64, Ordering::Relaxed);
+                    received.peak_bytes.fetch_max((MAX_WATCH_QUEUE_BYTES - budget.available_permits()) as u64, Ordering::Relaxed);
                     tokio::select! { biased;
                         _ = cancelled.cancelled() => return Ok(()),
                         result = send.send(Ok(Queued { batch, _budget: permit })) => result.map_err(|_| Status::cancelled("Watch consumer stopped"))?,
@@ -173,7 +188,7 @@ impl BufferedWatch {
                 Ok(Err(error)) => error,
                 Err(_) => Status::internal("Watch intake worker panicked"),
             };
-            tracing::warn!(code=?error.code(), message=error.message(), reset_reason=error.metadata().get("market-reset-reason").and_then(|v|v.to_str().ok()).unwrap_or("unspecified"), phase="watch.receive", "replica bootstrap Watch failed");
+            tracing::warn!(code=?error.code(), message=error.message(), reset_reason=error.metadata().get("market-reset-reason").and_then(|v|v.to_str().ok()).unwrap_or("unspecified"), received=received.received.load(Ordering::Relaxed), queue_peak_bytes=received.peak_bytes.load(Ordering::Relaxed), phase="watch.receive", "replica Watch intake failed");
             let error = phase(error, "watch.receive");
             fail(&failures, error.clone());
             let _ = tokio::select! { _ = cancelled.cancelled() => Ok(()), result = send.send(Err(error)) => result.map_err(|_| ()) };
@@ -226,6 +241,7 @@ pub(super) struct JournalWatch {
     worker: Option<tokio::task::JoinHandle<Result<(BufferedWatch, JournalMode), Status>>>,
     stop: CancellationToken,
     failed: watch::Receiver<Option<Status>>,
+    reclaim_at_bytes: u64,
     commands: mpsc::Sender<(JournalCommand, oneshot::Sender<bool>)>,
     pub stats: Arc<IntakeStats>,
 }
@@ -333,7 +349,9 @@ impl JournalWatch {
                 Ok(Ok(result)) => Ok(result),
                 result => {
                     let error = match result { Ok(Err(error)) => error, _ => Status::internal("Watch journal worker panicked") };
-                    tracing::warn!(code=?error.code(), message=error.message(), phase="watch.journal", "replica bootstrap journal failed");
+                    if error.metadata().get("market-replica-phase").is_none() {
+                        tracing::warn!(code=?error.code(), message=error.message(), phase="watch.journal", "replica bootstrap journal failed");
+                    }
                     let error = phase(error, "watch.journal");
                     fail(&failures, error.clone());
                     Err(error)
@@ -345,6 +363,7 @@ impl JournalWatch {
             stop,
             failed,
             commands,
+            reclaim_at_bytes: byte_limit / 2,
             stats,
         }
     }
@@ -554,12 +573,20 @@ pub(super) fn follow_journal(
                 let at = state.position;
                 let count = (end - at).min(MAX_APPLY_BATCHES as u64) as usize;
                 let journal = state.journal.get().clone();
+                // Most journals are dropped intact at handoff. Only spend
+                // writer time deleting prefixes when the disk budget needs it.
+                let reclaim = stats.bytes.saturating_sub(stats.discarded_bytes)
+                    >= state.pipe.reclaim_at_bytes;
+                // Snapshot installation is finished. Read/decode on the storage
+                // worker so pending journal appends never queue behind replay.
                 let batches = state
                     .jobs
-                    .journal(move || {
+                    .run(move || {
                         // Older deliveries are already owned by the live apply
                         // path. On failure it resumes from the durable replica.
-                        journal.reclaim(at)?;
+                        if reclaim {
+                            journal.reclaim(at)?;
+                        }
                         journal.range(at, count, MAX_APPLY_BYTES)
                     })
                     .await?;
