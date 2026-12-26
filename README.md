@@ -94,7 +94,7 @@ The Dockerfile has three stages: Rust compilation, frontend compilation and the 
 
 ## ClickHouse sales
 
-Both services use native TCP on one existing ClickHouse server. The Hub creates `hub.executions`. The app creates the [igifts.sales materialized view](crates/market-sales/src/projection.sql) and fills missing sales in the background. Either service can start first. Live market startup does not wait for ClickHouse.
+Both services use native TCP on one existing ClickHouse server. The Hub owns execution history in `hub.executions`. The app creates the [igifts.sales materialized view](crates/market-sales/src/projection.sql) and fills missing sales in the background. A new or unfinished Hub journal needs ClickHouse to load the remaining terminal order IDs before serving live traffic. The Hub builds full fingerprints in the background and checkpoints each block. A completed journal supports offline restarts.
 
 ### Database and Hub server
 
@@ -103,7 +103,7 @@ Provision the two service accounts once as a ClickHouse administrator, for examp
 ```sql
 CREATE USER IF NOT EXISTS hub_writer IDENTIFIED BY '<writer password>';
 GRANT CREATE DATABASE ON hub.* TO hub_writer;
-GRANT CREATE TABLE, INSERT ON hub.executions TO hub_writer;
+GRANT CREATE TABLE, SELECT, INSERT ON hub.executions TO hub_writer;
 GRANT TABLE ENGINE ON ReplacingMergeTree TO hub_writer;
 
 CREATE USER IF NOT EXISTS igifts_owner IDENTIFIED BY '<owner password>';
@@ -113,7 +113,7 @@ GRANT CREATE VIEW, SELECT, INSERT, ALTER MODIFY COMMENT ON igifts.sales TO igift
 GRANT TABLE ENGINE ON ReplacingMergeTree TO igifts_owner;
 ```
 
-The Hub defaults to `tcp://clickhouse:9000` on the shared Docker network. Keep the signing key and set `MARKET_CLICKHOUSE_PASSWORD` to the writer password in its `.env`. Run `docker compose up --build -d --wait market-hub` in the Hub project. Keep the existing data volumes and export cursor.
+The Hub defaults to `tcp://clickhouse:9000` on the shared Docker network. Keep the signing key and set `MARKET_CLICKHOUSE_PASSWORD` to the writer password in its `.env`. Run `docker compose up --build -d --wait market-hub` in the Hub project. Keep the existing data volume. A new journal builds its terminal index from ClickHouse. Existing journals retain pending deliveries across restarts. The Hub ignores older archive files.
 
 For an app on another machine, bind the ClickHouse native port to the VPN interface in the database project, for example `10.0.0.1:9000:9000`. Alternatively use native TLS with a trusted certificate and restrict connections to the app server. Keep plaintext port 9000 private.
 

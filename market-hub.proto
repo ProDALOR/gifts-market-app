@@ -267,7 +267,7 @@ enum ReadSort {
 // A shared continuation binds client, selection and sort. LIVE uses its position only.
 // SNAPSHOT continues its retained view, or opens a new view at a LIVE continuation's position.
 // Price ties use venue/order identity; descending reverses the whole key.
-// Identity reads put current entities first, then executions by time, venue, ID.
+// Read pages contain current entities only. Watch includes new matching executions.
 message ReadRequest {
   Selection selection = 1;
   uint32 limit = 2;
@@ -324,7 +324,7 @@ message SnapshotBlockId {
   oneof kind {
     Empty catalog = 1;
     SnapshotBookSide book_side = 2;
-    int64 execution_day = 3; // UTC days since the Unix epoch
+    int64 execution_day = 3; // Retired. Hub rejects archive block requests.
   }
 }
 message SnapshotBlock {
@@ -356,7 +356,6 @@ message SnapshotRows {
 service MarketRead {
   rpc OpenSnapshot(Empty) returns (SnapshotSession);
   // Frames contain blocks in ascending block ID order at the session checkpoint.
-  // An empty frame can signal progress while hashing a large execution day.
   rpc GetSnapshotManifest(SnapshotToken) returns (stream SnapshotManifest);
   // Read at most 256 distinct blocks from the pinned view.
   rpc ReadSnapshotBlocks(SnapshotBlocksRequest) returns (stream SnapshotRows);
