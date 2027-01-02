@@ -13,7 +13,6 @@ pub(super) struct SnapshotStats {
     pub feeds: u64,
     pub asks: u64,
     pub bids: u64,
-    pub executions: u64,
 }
 impl SnapshotStats {
     pub fn add(&mut self, other: Self) {
@@ -22,7 +21,6 @@ impl SnapshotStats {
         self.feeds += other.feeds;
         self.asks += other.asks;
         self.bids += other.bids;
-        self.executions += other.executions;
     }
 }
 
@@ -65,7 +63,6 @@ impl SnapshotBatch {
                 Some(w::entity::Entity::Order(order)) => match w::OrderMode::try_from(order.mode) {
                     Ok(w::OrderMode::Ask) => self.stats.asks += 1,
                     Ok(w::OrderMode::Bid) => self.stats.bids += 1,
-                    Ok(w::OrderMode::Executed) => self.stats.executions += 1,
                     _ => {} // Invalid rows are rejected by staging, never counted as successful work.
                 },
                 Some(w::entity::Entity::Feed(_)) => self.stats.feeds += 1,
@@ -101,11 +98,6 @@ pub(super) struct SnapshotPages {
     failed: Option<Status>,
 }
 impl SnapshotPages {
-    pub(super) async fn prefetch(mut self) -> Result<(Self, Option<SnapshotBatch>), Status> {
-        let first = self.next_batch().await?;
-        Ok((self, first))
-    }
-
     pub fn new(source: Snapshot) -> Self {
         Self {
             source,

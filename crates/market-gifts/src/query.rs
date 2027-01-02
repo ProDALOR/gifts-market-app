@@ -101,6 +101,12 @@ impl<C, M, B, P> GiftFilters<C, M, B, P> {
     pub fn new(collection_id: C, currency_id: CurrencyId) -> Self {
         Self {
             collection_id: Some(collection_id),
+            ..Self::all_collections(currency_id)
+        }
+    }
+    pub fn all_collections(currency_id: CurrencyId) -> Self {
+        Self {
+            collection_id: None,
             currency_id,
             venue_id: None,
             models: vec![],

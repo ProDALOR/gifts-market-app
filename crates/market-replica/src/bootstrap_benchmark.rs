@@ -67,97 +67,49 @@ fn bootstrap_storage_benchmark() {
     );
 }
 
-/// Reproduce the previous staging loop alongside the current production builder.
 #[test]
-#[ignore = "manual mixed active/history staging benchmark"]
+#[ignore = "manual active snapshot batching benchmark"]
 fn bootstrap_batching_benchmark() {
-    let mut rows = fixture(100_000);
-    for (i, row) in rows.iter_mut().enumerate() {
-        if let Some(w::change::Change::Upsert(w::Entity {
-            entity: Some(w::entity::Entity::Order(order)),
-        })) = &mut row.change
-            && i % 2 == 0
-        {
-            order.mode = w::OrderMode::Executed as i32;
-            order.executed_at_ms = Some(i as i64 + 1);
-        }
-    }
-    let expected = rows
-        .iter()
-        .filter(|row| {
-            !matches!(&row.change,
-        Some(w::change::Change::Upsert(w::Entity { entity: Some(w::entity::Entity::Order(order)) }))
-            if order.mode == w::OrderMode::Executed as i32)
-        })
-        .count();
-    for (label, batch_rows) in [
-        ("legacy_cow_500", 500),
-        ("unique_500", 500),
-        ("unique_4000", 4_000),
-    ] {
+    let rows = fixture(100_000);
+    let expected = rows.len();
+    for batch_rows in [500, 4_000] {
+        let label = format!("active_{batch_rows}");
         let mut samples = Vec::new();
         for _ in 0..3 {
             let directory = tempfile::tempdir().unwrap();
-            if label.starts_with("legacy") {
-                let store =
-                    crate::storage::Store::open(&directory.path().join("legacy.redb"), "benchmark")
-                        .unwrap();
-                let mut state = crate::state::State::default();
-                let started = Instant::now();
-                for page in rows.chunks(batch_rows) {
-                    let mut next = state.clone();
-                    next.apply(page).unwrap();
-                    store.apply(page, None).unwrap();
-                    state = next;
-                }
-                store.finish("benchmark").unwrap();
-                samples.push(started.elapsed());
-                assert_eq!(state.range(None, None).count(), expected);
-                assert_eq!(
-                    store
-                        .snapshot()
-                        .unwrap()
-                        .state()
-                        .unwrap()
-                        .range(None, None)
-                        .count(),
-                    expected
-                );
-            } else {
-                let mut writer = ReplicaWriter::open(directory.path(), "benchmark").unwrap();
-                let mut builder = writer.begin_snapshot().unwrap();
-                let started = Instant::now();
-                for page in rows.chunks(batch_rows) {
-                    builder.append(page).unwrap();
-                }
-                let snapshot = builder.finish("benchmark").unwrap();
-                let detail = snapshot.timings;
-                writer.install_snapshot(snapshot).unwrap();
-                samples.push(started.elapsed());
-                assert_eq!(
-                    writer
-                        .store
-                        .snapshot()
-                        .unwrap()
-                        .state()
-                        .unwrap()
-                        .range(None, None)
-                        .count(),
-                    expected
-                );
-                println!(
-                    "{label}: transactions={}; state={:?}; db_wait={:?}; db_write={:?}; db_commit={:?}",
-                    detail.transactions,
-                    detail.state,
-                    detail.db_wait,
-                    detail.db_write,
-                    detail.db_commit
-                );
+            let mut writer = ReplicaWriter::open(directory.path(), "benchmark").unwrap();
+            let mut builder = writer.begin_snapshot().unwrap();
+            let started = Instant::now();
+            for page in rows.chunks(batch_rows) {
+                builder.append(page).unwrap();
             }
+            let snapshot = builder.finish("benchmark").unwrap();
+            let detail = snapshot.timings;
+            writer.install_snapshot(snapshot).unwrap();
+            samples.push(started.elapsed());
+            assert_eq!(
+                writer
+                    .store
+                    .snapshot()
+                    .unwrap()
+                    .state()
+                    .unwrap()
+                    .range(None, None)
+                    .count(),
+                expected
+            );
+            println!(
+                "{label}: transactions={}; state={:?}; db_wait={:?}; db_write={:?}; db_commit={:?}",
+                detail.transactions,
+                detail.state,
+                detail.db_wait,
+                detail.db_write,
+                detail.db_commit
+            );
         }
         samples.sort();
         println!(
-            "{label}: 100,000 orders (50% executions); median={:?}; samples={samples:?}",
+            "{label}: 100,000 active orders; median={:?}; samples={samples:?}",
             samples[1]
         );
     }

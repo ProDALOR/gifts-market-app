@@ -47,13 +47,9 @@ impl MarketRuntime {
         let cancel = stop.clone().drop_guard();
         let sales_pool = market_sales::pool_from_env()?;
         let sales = Arc::new(market_sales::SalesArchive::default());
-        let market = market_replica::ReplicaRuntime::open_active(
-            directory,
-            source,
-            stop.clone(),
-            sales.clone(),
-        )
-        .await?;
+        let market =
+            market_replica::ReplicaRuntime::open(directory, source, stop.clone(), sales.clone())
+                .await?;
         let supervisor = Arc::new(TaskSupervisor::with_stop(stop));
         let diagnostics_stop = supervisor.token();
         supervisor.spawn_critical(

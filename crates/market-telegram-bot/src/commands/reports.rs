@@ -40,14 +40,29 @@ impl ReportAction {
 }
 #[derive(Clone)]
 pub(super) enum State {
-    Gift(views::View),
-    Market(browse::View),
+    Gift(Arc<views::View>),
+    Market(Arc<browse::View>),
     Portfolio {
         user: market_portfolio::UserId,
         currency: BotCurrency,
     },
 }
 impl State {
+    fn same_view(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Gift(a), Self::Gift(b)) => Arc::ptr_eq(a, b),
+            (Self::Market(a), Self::Market(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::Portfolio { user, currency },
+                Self::Portfolio {
+                    user: other_user,
+                    currency: other_currency,
+                },
+            ) => user == other_user && currency == other_currency,
+            _ => false,
+        }
+    }
+
     fn accepts(&self, action: ReportAction) -> bool {
         matches!(
             (self, action),
@@ -79,54 +94,45 @@ impl Responses {
 #[derive(Clone)]
 struct OwnedReport {
     creator: Option<u64>,
-    state: Arc<State>,
+    state: State,
     responses: Arc<Responses>,
 }
 pub(super) struct Reports(Cache<OwnedReport>);
 impl Default for Reports {
     fn default() -> Self {
-        Self(Cache::new("r", 320))
+        Self(Cache::new(320))
     }
-}
-fn token_id(token: &[u8]) -> u64 {
-    interactions::callback_id(std::str::from_utf8(&token[2..]).expect("ASCII token"))
-        .expect("report ID")
 }
 impl Reports {
     fn insert(&self, state: State) -> u64 {
-        token_id(&self.0.insert(OwnedReport {
+        self.0.insert(OwnedReport {
             creator: None,
-            state: Arc::new(state),
+            state,
             responses: Default::default(),
-        }))
+        })
     }
     pub fn gift(&self, view: views::View) -> u64 {
-        self.insert(State::Gift(view))
+        self.insert(State::Gift(Arc::new(view)))
     }
     pub fn market(&self, view: browse::View) -> u64 {
-        self.insert(State::Market(view))
+        self.insert(State::Market(Arc::new(view)))
     }
     #[cfg(test)]
     pub fn gift_view(&self, callback: ReportCallback) -> Option<views::View> {
-        match self.0.get(callback.id)?.state.as_ref() {
-            State::Gift(view) => Some(view.clone()),
+        match self.0.get(callback.id)?.state {
+            State::Gift(view) => Some((*view).clone()),
             _ => None,
         }
     }
+    /// Bind the first creator in place. Only return text when a control needs rewriting.
     fn bind(&self, creator: u64, data: &str) -> Option<String> {
         let (report, action) = if let Ok(callback) = data.parse::<ReportCallback>() {
-            let (report, same_creator) = self.0.update(callback.id, |report| {
+            let report = self.0.update(callback.id, |report| {
                 if !report.state.accepts(callback.action) {
                     return None;
                 }
-                if report.creator.is_none() {
-                    report.creator = Some(creator);
-                }
-                Some((report.clone(), report.creator == Some(creator)))
+                (*report.creator.get_or_insert(creator) != creator).then(|| report.clone())
             })??;
-            if same_creator {
-                return Some(callback.to_string());
-            }
             (report, callback.action)
         } else {
             // Legacy private portfolio markup already carries an absolute destination.
@@ -138,7 +144,7 @@ impl Reports {
             (
                 OwnedReport {
                     creator: None,
-                    state: Arc::new(state),
+                    state,
                     responses: Default::default(),
                 },
                 ReportAction::Portfolio {
@@ -149,11 +155,14 @@ impl Reports {
                 },
             )
         };
-        let (token, _) = self.0.find_or_insert(
-            |existing| existing.creator == Some(creator) && (Arc::ptr_eq(&existing.state, &report.state) || matches!((existing.state.as_ref(), report.state.as_ref()), (State::Portfolio { user: a, currency: b }, State::Portfolio { user: c, currency: d }) if a == c && b == d)),
-            || OwnedReport { creator: Some(creator), ..report.clone() },
+        let id = self.0.find_or_insert(
+            OwnedReport {
+                creator: Some(creator),
+                ..report
+            },
+            |a, b| a.creator == b.creator && a.state.same_view(&b.state),
         );
-        Some(ReportCallback::new(token_id(&token), action).to_string())
+        Some(ReportCallback::new(id, action).to_string())
     }
     pub fn reply(&self, creator: u64, mut reply: Reply) -> Reply {
         for button in reply.buttons.iter_mut().flatten() {
@@ -167,25 +176,23 @@ impl Reports {
         }
         if let Some(html) = &mut reply.rich_html {
             const PREFIX: &str = super::rich::CALLBACK_PREFIX;
-            let mut remaining = html.as_str();
-            let mut rendered = String::with_capacity(html.len());
-            while let Some(start) = remaining.find(PREFIX) {
-                let end_prefix = start + PREFIX.len();
-                rendered.push_str(&remaining[..end_prefix]);
-                remaining = &remaining[end_prefix..];
-                let Some(end) = remaining.find('"') else {
+            let mut rendered = String::new();
+            let mut copied = 0;
+            for (offset, _) in html.match_indices(PREFIX) {
+                let start = offset + PREFIX.len();
+                let Some((original, _)) = html[start..].split_once('"') else {
                     break;
                 };
-                let original = &remaining[..end];
-                rendered.push_str(
-                    &self
-                        .bind(creator, original)
-                        .unwrap_or_else(|| original.to_owned()),
-                );
-                remaining = &remaining[end..];
+                if let Some(bound) = self.bind(creator, original) {
+                    rendered.push_str(&html[copied..start]);
+                    rendered.push_str(&bound);
+                    copied = start + original.len();
+                }
             }
-            rendered.push_str(remaining);
-            *html = rendered;
+            if copied > 0 {
+                rendered.push_str(&html[copied..]);
+                *html = rendered;
+            }
         }
         reply
     }
@@ -269,7 +276,7 @@ impl MarketCommands {
         let slot = report.responses.slot(callback.action).await;
         let result = slot
             .get_or_try_init(|| async {
-                let reply = match (report.state.as_ref(), callback.action) {
+                let reply = match (&report.state, callback.action) {
                     (State::Gift(view), ReportAction::Gift(destination)) => {
                         self.navigate_gift(view, destination).await
                     }

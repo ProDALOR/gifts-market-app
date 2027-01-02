@@ -642,3 +642,40 @@ test("large portfolios resume at the visible page and never fetch skipped pages"
   assert.equal(pager.current().items[310]?.number, 311);
   pager.dispose();
 });
+
+test("an empty summary cancels old page demand and loads no rows until inventory returns", async () => {
+  let source = report(150);
+  const reads: number[] = [];
+  const pager = new PortfolioPager({
+    query,
+    request: async (q) => {
+      reads.push(q.offset!);
+      return portfolioPage(source, q);
+    },
+    changed: () => {},
+    refreshSummary: () => assert.fail(),
+  });
+  const update = () => {
+    const { version, selection } = portfolioSnapshot(source).valuation;
+    pager.update(version, selection);
+  };
+  update();
+  await settled(pager);
+  assert.ok(pager.contains("1"));
+  pager.loadMore();
+  source = report(0, 2);
+  update();
+  pager.pause();
+  update();
+  await settled(pager);
+  assert.equal(pager.current().items.length, 0);
+  assert.equal(pager.current().selection?.count, 0);
+  assert(!pager.contains("1"));
+  assert.deepEqual(reads, [0, 100]);
+  source = report(2, 3);
+  update();
+  await settled(pager);
+  assert.equal(pager.current().items.length, 2);
+  assert.deepEqual(reads, [0, 100, 0]);
+  pager.dispose();
+});

@@ -39,7 +39,7 @@ for (const count of [1_000, 10_000, 50_000]) {
       data: next,
       range: { start: bound(data[0]), end: bound(rows[start + 80]) },
     };
-    cache.watch = { kind: "live", view };
+    cache.watch = { kind: "live", range: view.range };
     const before = performance.now();
     cache.accept(view);
     if (i >= 8) samples.push(performance.now() - before);

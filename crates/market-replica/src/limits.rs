@@ -8,7 +8,6 @@ pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_WATCH_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_WATCH_QUEUE_BATCHES: usize = 1024;
 pub(crate) const MAX_BOOTSTRAP_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
-pub(crate) const MAX_HISTORY_INDEX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReadLimits {

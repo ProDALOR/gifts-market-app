@@ -39,12 +39,12 @@ fn single_pages_are_checked_before_staging_and_batches_preserve_entity_order() {
 }
 
 #[test]
-fn snapshot_diagnostics_separate_catalog_feeds_active_orders_and_executions() {
+fn snapshot_diagnostics_separate_catalog_feeds_active_orders() {
     let mut source = page(1, 0);
     source.entities.push(w::Entity {
         entity: Some(w::entity::Entity::Feed(w::Feed::default())),
     });
-    for mode in [w::OrderMode::Ask, w::OrderMode::Bid, w::OrderMode::Executed] {
+    for mode in [w::OrderMode::Ask, w::OrderMode::Bid] {
         source.entities.push(w::Entity {
             entity: Some(w::entity::Entity::Order(w::Order {
                 mode: mode as i32,
@@ -55,16 +55,15 @@ fn snapshot_diagnostics_separate_catalog_feeds_active_orders_and_executions() {
     let bytes = source.encoded_len() as u64;
     let mut batch = SnapshotBatch::default();
     batch.push(BufferedPage::new(source).unwrap());
-    assert_eq!(batch.rows, 5);
+    assert_eq!(batch.rows, 4);
     assert_eq!(
         (
             batch.stats.catalog,
             batch.stats.feeds,
             batch.stats.asks,
             batch.stats.bids,
-            batch.stats.executions
         ),
-        (1, 1, 1, 1, 1)
+        (1, 1, 1, 1)
     );
     assert_eq!(batch.stats.bytes, bytes);
 }

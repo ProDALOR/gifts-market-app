@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { CatalogController } from "../src/catalog/controller.ts";
+import {
+  CatalogController,
+  previewCollections,
+} from "../src/catalog/controller.ts";
 import { ApiFailure } from "../src/market.ts";
 import type { Catalog, CollectionCatalog } from "../src/market.ts";
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -180,7 +183,10 @@ test("gift and directory scopes share options and collection metadata without a 
   f.controller.start("collection");
   await until(() => f.controller.getSnapshot().item?.name === "A");
   const options = f.controller.getSnapshot().options;
-  assert.deepEqual(f.requests.map((r) => r.kind), ["choices"]);
+  assert.deepEqual(
+    f.requests.map((r) => r.kind),
+    ["choices"],
+  );
   assert.equal(f.watchCommands.length, 0);
 
   f.controller.suspend();
@@ -190,12 +196,18 @@ test("gift and directory scopes share options and collection metadata without a 
   assert.equal(choiceCalls(f), 1, "websocket versions reuse the gift catalog");
   f.definitions.get("a")!.version = "a2";
   f.emit();
-  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
+  await until(
+    () => f.controller.getSnapshot().options.get("a.0")?.name === "a2",
+  );
 
   f.controller.suspend();
   f.controller.start("collection");
   assert.equal(f.controller.getSnapshot().options.get("a.0")?.name, "a2");
-  assert.equal(choiceCalls(f), 2, "the gift page reuses Market's updated options");
+  assert.equal(
+    choiceCalls(f),
+    2,
+    "the gift page reuses Market's updated options",
+  );
   assert.equal(f.requests.filter((r) => r.kind === "directory").length, 1);
 });
 test("switching to Market reuses an in-flight gift catalog read", async (t) => {
@@ -230,7 +242,9 @@ test("a newer Market revision wins over an in-flight gift catalog response", asy
   });
   t.after(unsubscribe);
   read.release();
-  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
+  await until(
+    () => f.controller.getSnapshot().options.get("a.0")?.name === "a2",
+  );
   assert.equal(choiceCalls(f), 2);
   assert.ok(!versions.includes("a1"));
 });
@@ -246,8 +260,13 @@ test("reopening a gift revalidates an older cached collection without opening a 
   f.definitions.get("a")!.version = "a2";
   f.controller.start("collection");
   assert.equal(f.controller.getSnapshot().options.get("a.0")?.name, "a1");
-  await until(() => f.controller.getSnapshot().options.get("a.0")?.name === "a2");
-  assert.deepEqual(f.requests.map((r) => r.kind), ["choices", "choices"]);
+  await until(
+    () => f.controller.getSnapshot().options.get("a.0")?.name === "a2",
+  );
+  assert.deepEqual(
+    f.requests.map((r) => r.kind),
+    ["choices", "choices"],
+  );
   assert.equal(f.watchCommands.length, 0);
 });
 test("suspending catalog work preserves values and unchanged resume performs no reads", async (t) => {
@@ -627,6 +646,8 @@ test("compact tokens retain selective refreshes and recover missed changes on re
 test("mixed portfolio previews share bounded reads, live versions and the selected picker cache", async (t) => {
   const ids = Array.from({ length: 40 }, (_, i) => `c${i}`);
   const revisions = new Map(ids.map((id) => [id, "v1"]));
+  const updates: string[] = [],
+    retries: string[] = [];
   const watches = new Map<
     string,
     { command: any; frame: (value: any) => void }
@@ -663,10 +684,12 @@ test("mixed portfolio previews share bounded reads, live versions and the select
         };
       },
       update(command) {
+        updates.push(command.id);
         watches.get(command.id)!.command = command;
         queueMicrotask(emit);
       },
-      retry() {
+      retry(id) {
+        retries.push(id);
         queueMicrotask(emit);
       },
     },
@@ -766,8 +789,17 @@ test("mixed portfolio previews share bounded reads, live versions and the select
     /first group disconnected/,
     "another group's success cannot hide a failed watch",
   );
-  emit();
+  controller.retryCatalog();
+  assert.deepEqual(retries, ["catalog"]);
   await until(() => !controller.getSnapshot().startupError);
+  updates.length = 0;
+  controller.scope("c2", ids.slice(1, 33));
+  await until(() => controller.getSnapshot().previewOptions.has("c32.model"));
+  assert.equal(
+    updates.length,
+    1,
+    "one new collection replaces one catalog watch",
+  );
   controller.close();
   assert.equal(watches.size, 0);
 });
@@ -832,4 +864,20 @@ test("all collections use shared alias choices without requesting collection mod
     0,
   );
   assert.equal(choiceReads, 0);
+});
+
+test("mixed grids prioritize the anchor, wrap overscan and reuse equivalent demands", () => {
+  const items = [undefined, "a", "b", "c", "c", undefined, "b"];
+  const update = previewCollections(1, items.length, 3, (i) => items[i]);
+  const ids = update([]);
+  assert.deepEqual(ids, ["c", "b", "a"]);
+  assert.equal(update(ids), ids);
+  let reads = 0;
+  const many = previewCollections(100, 200, 190, (i) => {
+    reads++;
+    return String(i);
+  })([]);
+  assert.equal(many.length, 32);
+  assert.equal(reads, 32);
+  assert.equal(many[10], "100");
 });

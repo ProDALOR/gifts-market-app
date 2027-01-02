@@ -1124,3 +1124,49 @@ test("server retry delay applies to page requests despite repeated scroll demand
   await until(() => f.state.orders.length === 180);
   assert.equal(f.queries.length, 2);
 });
+
+test("scrolling back to cached orders retires a slow offscreen page without retrying it", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.feed.loadMore();
+  await until(() => f.state.orders.length === 180);
+  f.feed.setVisibleRange(120, 144, 120);
+  t.mock.timers.tick(80);
+  await tick();
+  let release!: () => void;
+  f.hold(
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  f.feed.loadMore();
+  assert.equal(f.queries.length, 2);
+  f.feed.setVisibleRange(0, 15);
+  t.mock.timers.tick(80);
+  await tick();
+  assert.equal(f.commands.at(-1).params.range.start, null);
+  assert.ok(f.signals[1].aborted);
+  assert.equal(f.state.loadingMore, false);
+  release();
+  await tick();
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.state.orders.length, 180);
+});
+
+test("a viewport move during reconnect is reconciled after the baseline arrives", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.feed.loadMore();
+  await until(() => f.state.orders.length === 180);
+  f.reconnect();
+  f.feed.setVisibleRange(123, 142);
+  t.mock.timers.tick(100);
+  await tick();
+  t.mock.timers.tick(100);
+  await tick();
+  assert.equal(f.commands.at(-1).params.range.start, row(103).key);
+  assert.equal(f.commands.length, 2);
+  assert.equal(f.queries.length, 1);
+});

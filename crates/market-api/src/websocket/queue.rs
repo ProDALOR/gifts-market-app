@@ -201,7 +201,6 @@ mod tests {
         let frame: serde_json::Value = serde_json::from_slice(
             &Payload::MarketStatus(crate::status::MarketAvailability {
                 status: crate::models::MarketStatus::Available,
-                orders: None,
             })
             .into_parts(None)
             .0,

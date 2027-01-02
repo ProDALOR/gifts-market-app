@@ -407,10 +407,7 @@ fn pinned_read_allocation_benchmark() {
     // Recreate the previously eager parts of a detached reader for comparison.
     let eager = allocations("eager detached reader", || {
         black_box(Arc::new((
-            RwLock::new(Published {
-                complete: Some(view.clone()),
-                active: None,
-            }),
+            RwLock::new(Some(view.clone())),
             watch::channel(reader.status_for(&view)).0,
             watch::channel(0u64).0,
             SnapshotViews::default(),

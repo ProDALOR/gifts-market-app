@@ -1290,3 +1290,67 @@ async fn interesting_filters_quotes_and_sales_at_five_percent_before_applying_th
     drop(bids);
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn older_pages_wait_for_notifications_and_forward_backlogs_drain_without_them() {
+    let rig = RunningFeed::new(FeedConfig::default()).await;
+    let identity = rig.writer.reader().snapshot_identity().unwrap();
+    let append = |id| {
+        assert!(
+            rig.feed
+                .0
+                .history
+                .lock()
+                .unwrap()
+                .append(event(id, identity))
+        );
+    };
+    rig.feed.0.changed.send_replace(true);
+    let query = FeedQuery {
+        limit: 1,
+        ..Default::default()
+    };
+    append(1);
+    let first = rig.feed.query(query.clone()).await.unwrap().cursor;
+    append(2);
+    append(3);
+    let mut head = rig.feed.watch(query.clone()).await.unwrap();
+    assert!(head.current().more);
+    let old = head.shared_page();
+    let mut resumed = rig
+        .feed
+        .watch(FeedQuery {
+            after: Some(first),
+            ..query
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.current().events[0].order.id.as_str(), "2");
+    let next = tokio::time::timeout(Duration::from_secs(1), resumed.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.events[0].order.id.as_str(), "3");
+    append(4);
+    // No notification yet. The initial more flag refers to older pages only.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), head.changed())
+            .await
+            .is_err()
+    );
+    rig.feed.0.changed.send_replace(true);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), head.changed())
+            .await
+            .is_err()
+    );
+    assert!(head.pending_read);
+    let next = tokio::time::timeout(Duration::from_secs(1), head.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.events[0].order.id.as_str(), "4");
+    assert_eq!(old.events[0].order.id.as_str(), "3");
+    drop((head, resumed));
+    rig.finish().await;
+}

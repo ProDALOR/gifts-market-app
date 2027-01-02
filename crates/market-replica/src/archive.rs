@@ -7,7 +7,66 @@ use crate::{
     read_key::{Edge, PositionSource},
     types::Key,
 };
+use prost::Message;
 use rust_decimal::Decimal;
+
+#[derive(Clone, Default)]
+pub(crate) struct RecentSales {
+    recent: im::Vector<Arc<Key>>,
+    orders: im::HashMap<Arc<Key>, Arc<w::Order>>,
+    recent_bytes: usize,
+}
+impl RecentSales {
+    /// Bridge the Hub's asynchronous export. This tail is part of the pinned
+    /// view, independent of when local checkpoint writes complete.
+    pub(crate) fn with_recent<'a>(
+        &self,
+        changes: impl Iterator<Item = &'a w::Change>,
+    ) -> Result<(Self, bool), Status> {
+        let mut tail = self.clone();
+        let mut changed = false;
+        for change in changes {
+            let Some(w::change::Change::Upsert(entity)) = &change.change else {
+                continue;
+            };
+            let Some(order) =
+                state::order(entity).filter(|o| o.mode == w::OrderMode::Executed as i32)
+            else {
+                continue;
+            };
+            if order.executed_at_ms.is_none() {
+                return Err(Status::data_loss("missing execution time"));
+            }
+            let key = Arc::new(state::entity_key(entity)?);
+            if let Some(previous) = tail.orders.get(&key) {
+                // Delivery timestamps can change on retry. The execution itself is immutable.
+                let mut retry = order.clone();
+                retry.observed_at_ms = previous.observed_at_ms;
+                if retry != **previous {
+                    return Err(Status::data_loss("executed identity changed contents"));
+                }
+                continue;
+            }
+            changed = true;
+            tail.recent_bytes += order.encoded_len();
+            tail.orders.insert(key.clone(), Arc::new(order.clone()));
+            tail.recent.push_back(key);
+            while tail.recent.len() > 2048 || tail.recent_bytes > 4 * 1024 * 1024 {
+                let oldest = tail.recent.pop_front().expect("nonempty sale tail");
+                tail.recent_bytes -= tail
+                    .orders
+                    .remove(&oldest)
+                    .expect("retained order")
+                    .encoded_len();
+            }
+        }
+        Ok((tail, changed))
+    }
+    pub(crate) fn recent(&self) -> impl Iterator<Item = &w::Order> {
+        self.recent.iter().map(|key| self.orders[key].as_ref())
+    }
+}
+
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
@@ -67,15 +126,6 @@ pub trait ExecutionArchive: Send + Sync {
 }
 
 impl ReplicaReader {
-    /// Backfill may become visible independently of the local Watch revision.
-    pub fn history_updates_independently(&self) -> bool {
-        self.archive().is_some()
-    }
-
-    pub(crate) fn archive(&self) -> Option<&dyn ExecutionArchive> {
-        self.observations.archive.get().map(Arc::as_ref)
-    }
-
     pub(crate) fn archive_page(
         &self,
         view: &ReplicaView,
@@ -86,7 +136,7 @@ impl ReplicaReader {
     ) -> Result<Vec<(ReadPosition, w::Entity)>, Status> {
         self.check_cancelled()?;
         let history = view.execution_snapshot()?;
-        let archive = self.archive().expect("external history selected");
+
         let scope = filter
             .scope
             .as_ref()
@@ -96,18 +146,24 @@ impl ReplicaReader {
                 "key lists are unsupported for archived orders",
             ));
         }
-        let rows = archive.read(
-            ArchiveQuery {
-                scope,
-                period: filter.period.as_ref(),
-                sort: filter.sort,
-                limit,
-                start: range.start.as_ref().map(|p| bound(p, true)).transpose()?,
-                end: range.end.as_ref().map(|p| bound(p, false)).transpose()?,
-                fence: &self.archive_fence,
-            },
-            &self.cancelled,
-        )?;
+        // ReplicaRuntime always supplies an archive, including when ClickHouse
+        // is unavailable. Only isolated writer fixtures use the Watch tail alone.
+        let rows = if let Some(archive) = self.observations.archive.get() {
+            archive.read(
+                ArchiveQuery {
+                    scope,
+                    period: filter.period.as_ref(),
+                    sort: filter.sort,
+                    limit,
+                    start: range.start.as_ref().map(|p| bound(p, true)).transpose()?,
+                    end: range.end.as_ref().map(|p| bound(p, false)).transpose()?,
+                    fence: &self.archive_fence,
+                },
+                &self.cancelled,
+            )?
+        } else {
+            Vec::new()
+        };
         let source = PositionSource::from_filter(filter);
         let mut page = BTreeMap::new();
         let sales = rows
@@ -258,16 +314,29 @@ mod tests {
                 Some(30)
             );
             writer.finish_persistence().unwrap();
-            assert!(
+            // Watch rows can appear in the temporary journal, never in the durable schema.
+            use redb::TableHandle;
+            let tables = writer
+                .store
+                .snapshot()
+                .unwrap()
+                .read
+                .list_tables()
+                .unwrap()
+                .map(|table| table.name().to_owned())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(tables, ["current".to_owned(), "metadata".to_owned()].into());
+
+            assert_eq!(
                 writer
                     .store
                     .snapshot()
                     .unwrap()
-                    .execution_blocks(false, || Ok(()))
+                    .current_manifest(None, || Ok(()))
                     .unwrap()
-                    .is_empty()
+                    .len(),
+                1
             );
-
             let mut req = read(w::ReadMode::Snapshot as i32, true);
             for expected in ["older", "sold", "fresh"] {
                 let page = writer.reader.read(req.clone()).unwrap().page;
@@ -322,14 +391,56 @@ mod tests {
                 .entities
                 .is_empty()
         );
+        // A restart clears the bridge. Only the archive can provide historical rows.
+        assert_eq!(
+            writer
+                .reader
+                .view()
+                .unwrap()
+                .execution_snapshot()
+                .unwrap()
+                .recent()
+                .count(),
+            0
+        );
         assert!(
             writer
                 .reader
-                .read(read(w::ReadMode::Live as i32, true))
-                .unwrap()
-                .page
-                .entities
-                .is_empty()
+                .observations
+                .archive
+                .set(Arc::new(Sales))
+                .is_ok()
+        );
+        let mut query = read(w::ReadMode::Live as i32, true);
+        query.limit = 10;
+        assert_eq!(
+            ids(&writer.reader.read(query).unwrap().page),
+            ["older", "sold"]
+        );
+    }
+
+    #[test]
+    fn invalid_sale_cannot_remove_the_ask_or_advance_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = seed(dir.path());
+        let mut sale = order("sold", "2", Some(30));
+        sale.executed_at_ms = None;
+        let result = writer.apply(w::Batch {
+            cursor: "bad".into(),
+            changes: vec![upsert(entity(E::Order(sale)))],
+        });
+        assert_eq!(result.unwrap_err().code(), tonic::Code::DataLoss);
+        assert_eq!(writer.resume_cursor().unwrap(), "first");
+        assert_eq!(
+            ids(&writer.reader.read(read(1, false)).unwrap().page),
+            ["sold"]
+        );
+        drop(writer);
+        let reopened = ReplicaWriter::open(dir.path(), "test").unwrap();
+        assert_eq!(reopened.cursor().unwrap(), "first");
+        assert_eq!(
+            ids(&reopened.reader.read(read(1, false)).unwrap().page),
+            ["sold"]
         );
     }
 

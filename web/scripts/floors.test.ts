@@ -795,3 +795,29 @@ test("a slow selected detail request owns its summary slot across refreshes and 
     "4",
   );
 });
+
+test("strategy-level capacity delays do not split and immediately replay the summary batch", async (t) => {
+  const f = fixture(t);
+  f.load(async (q) => ({
+    ...report(q),
+    results: [
+      {
+        strategy: "catalog_floor",
+        revision: "r1",
+        error: {
+          code: "capacity_exceeded",
+          message: "Busy",
+          retry_after_ms: 5000,
+        },
+      },
+    ],
+  }));
+  f.controller.configure("GRAM", ["a", "b", "c"], "", null);
+  await flush(t);
+  await flush(t, 4999);
+  assert.equal(f.calls.length, 1);
+  f.load(async (q) => report(q));
+  await flush(t, 1);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.controller.getSnapshot().entries.size, 3);
+});

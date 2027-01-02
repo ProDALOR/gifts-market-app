@@ -205,17 +205,11 @@ impl ReplicaReader {
         };
         // Ranked scans start strictly after a key. Include a surviving lower
         // bound only when it still occupies that exact observed ordering position.
-        let external = filter.history() && reader.archive().is_some();
+
         let pivot = if let Some(p) = &position
-            && !external
+            && !filter.history()
         {
-            let existing = if filter.history() {
-                view.execution_snapshot()?
-                    .execution(&p.history_position()?)?
-                    .map(Arc::new)
-            } else {
-                view.state.books().get(&p.key).cloned()
-            };
+            let existing = view.state.books().get(&p.key).cloned();
             existing
                 .filter(|_| p.edge != Edge::After)
                 .map(|entity| {
@@ -236,46 +230,11 @@ impl ReplicaReader {
         let mut resume = None;
         let mut scan = || -> Result<Vec<(Key, Decimal, Arc<w::Entity>)>, Status> {
             let boundary = position.as_ref();
-            if external {
+            if filter.history() {
                 let page = reader.archive_page(&view, &filter, &read.range, size + 1, &include)?;
                 return page
                     .into_iter()
                     .map(|(key, entity)| Ok((key.key, key.rank, Arc::new(entity))))
-                    .collect();
-            }
-            if filter.history() {
-                let mut scan_filter = filter.clone();
-                if scan_filter.sort == Sort::Identity {
-                    scan_filter.sort = Sort::TimeAsc;
-                }
-                let after = boundary
-                    .map(|p| Ok::<_, Status>((p.rank.to_string(), p.history_position()?)))
-                    .transpose()?;
-                let end = end
-                    .as_ref()
-                    .map(|p| Ok::<_, Status>((p.rank.to_string(), p.history_position()?)))
-                    .transpose()?;
-                let (rows, next) = view.execution_snapshot()?.ranked_history_between(
-                    &scan_filter,
-                    after,
-                    end,
-                    size + 1,
-                    &eligible,
-                )?;
-                if let Some((rank, at)) = next.filter(|_| rows.len() < size + 1) {
-                    resume = Some(make_position(
-                        Key::order(at.venue_id.clone(), at.order_id.clone()),
-                        rank.parse().map_err(storage::failure)?,
-                        Some(at.executed_at_ms),
-                    ));
-                }
-                return rows
-                    .into_iter()
-                    .map(|entity| {
-                        let key = state::entity_key(&entity)?;
-                        let rank = entity_rank(&entity, filter.sort, true)?;
-                        Ok((key, rank, Arc::new(entity)))
-                    })
                     .collect();
             }
             let rows: Box<dyn Iterator<Item = (&Key, Decimal, &Arc<w::Entity>)> + '_> =

@@ -1,5 +1,5 @@
 //! Ordered bounded writes. Replication waits for capacity on its storage worker.
-use crate::storage::{Snapshot, Store};
+use crate::storage::Store;
 use market_hub_protocol::wire as w;
 use prost::Message;
 use std::sync::{Arc, mpsc};
@@ -8,12 +8,10 @@ use tonic::Status;
 const MAX_JOBS: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct Completed {
-    pub sequence: u64,
-    pub snapshot: Result<Snapshot, Status>,
+    pub result: Result<(), Status>,
     _permits: Vec<OwnedSemaphorePermit>,
 }
 struct Write {
-    sequence: u64,
     batches: Vec<w::Batch>,
     permits: Vec<OwnedSemaphorePermit>,
 }
@@ -23,7 +21,6 @@ pub(super) struct Persistence {
     completed: mpsc::Receiver<Completed>,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
-    sequence: u64,
     panicked: bool,
 }
 impl Persistence {
@@ -35,26 +32,23 @@ impl Persistence {
             .spawn(move || {
                 while let Ok(mut write) = receiver.recv() {
                     while let Ok(next) = receiver.try_recv() {
-                        write.sequence = next.sequence;
                         write.batches.extend(next.batches);
                         write.permits.extend(next.permits);
                     }
                     let last = write.batches.last().expect("nonempty write");
-                    let snapshot = store
+                    let result = store
                         .apply(
                             write.batches.iter().flat_map(|batch| &batch.changes),
                             Some(&last.cursor),
                         )
                         .inspect(|applied| {
-                            let elapsed = applied.timings.wait
-                                + applied.timings.write
-                                + applied.timings.commit;
+                            let elapsed = applied.wait + applied.write + applied.commit;
                             if elapsed >= std::time::Duration::from_secs(1) {
                                 tracing::info!(
                                     deliveries = write.batches.len(),
-                                    wait_ms = applied.timings.wait.as_millis(),
-                                    write_ms = applied.timings.write.as_millis(),
-                                    commit_ms = applied.timings.commit.as_millis(),
+                                    wait_ms = applied.wait.as_millis(),
+                                    write_ms = applied.write.as_millis(),
+                                    commit_ms = applied.commit.as_millis(),
                                     "replica persistence batch completed"
                                 );
                             }
@@ -66,12 +60,11 @@ impl Persistence {
                             );
                             error.status
                         })
-                        .and_then(|_| store.snapshot());
-                    let failed = snapshot.is_err();
+                        .map(|_| ());
+                    let failed = result.is_err();
                     if complete
                         .send(Completed {
-                            sequence: write.sequence,
-                            snapshot,
+                            result,
                             _permits: write.permits,
                         })
                         .is_err()
@@ -90,14 +83,8 @@ impl Persistence {
             completed,
             slots: Arc::new(Semaphore::new(MAX_JOBS)),
             bytes: Arc::new(Semaphore::new(MAX_BYTES)),
-            sequence: 0,
             panicked: false,
         })
-    }
-    pub fn next_sequence(&self) -> Result<u64, Status> {
-        self.sequence
-            .checked_add(1)
-            .ok_or_else(|| Status::resource_exhausted("persistence sequence exhausted"))
     }
     pub fn weight(batches: &[w::Batch]) -> Result<u32, Status> {
         let bytes = batches
@@ -120,7 +107,7 @@ impl Persistence {
             .recv()
             .map_err(|_| Status::unavailable("replica persistence worker stopped"))
     }
-    pub fn submit(&mut self, batches: Vec<w::Batch>, bytes: u32) -> Result<u64, Status> {
+    pub fn submit(&mut self, batches: Vec<w::Batch>, bytes: u32) -> Result<(), Status> {
         let permits = vec![
             self.slots
                 .clone()
@@ -133,18 +120,12 @@ impl Persistence {
                     Status::resource_exhausted("replica persistence byte limit reached")
                 })?,
         ];
-        let sequence = self.next_sequence()?;
         self.sender
             .as_ref()
             .ok_or_else(|| Status::unavailable("replica persistence stopped"))?
-            .send(Write {
-                sequence,
-                batches,
-                permits,
-            })
+            .send(Write { batches, permits })
             .map_err(|_| Status::unavailable("replica persistence stopped"))?;
-        self.sequence = sequence;
-        Ok(sequence)
+        Ok(())
     }
     pub fn completed(&self) -> Result<Option<Completed>, Status> {
         if self.panicked {
@@ -202,7 +183,7 @@ mod tests {
         drop(blocked);
         persistence.finish();
         while let Some(completed) = persistence.completed().unwrap() {
-            completed.snapshot.as_ref().unwrap();
+            completed.result.as_ref().unwrap();
         }
         assert_eq!(persistence.slots.available_permits(), MAX_JOBS);
         assert_eq!(persistence.bytes.available_permits(), MAX_BYTES);

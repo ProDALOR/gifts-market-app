@@ -1,6 +1,5 @@
 //! Watch intake stays independent of both journal I/O and snapshot construction.
 use super::{StorageJobs, StorageValue, live_deliveries};
-use crate::active_recovery::ActiveRecovery;
 use crate::{SnapshotJournal, limits::*, staging::SnapshotLease};
 use futures_util::{FutureExt, Stream, StreamExt};
 use market_hub_protocol::wire as w;
@@ -13,7 +12,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 pub(super) type BoxWatch = Pin<Box<dyn Stream<Item = Result<w::Batch, Status>> + Send>>;
@@ -238,26 +237,12 @@ async fn healthy<T>(
     }
 }
 pub(super) struct JournalWatch {
-    worker: Option<tokio::task::JoinHandle<Result<(BufferedWatch, JournalMode), Status>>>,
+    worker: Option<tokio::task::JoinHandle<Result<BufferedWatch, Status>>>,
     stop: CancellationToken,
     failed: watch::Receiver<Option<Status>>,
     reclaim_at_bytes: u64,
-    commands: mpsc::Sender<(JournalCommand, oneshot::Sender<bool>)>,
     pub stats: Arc<IntakeStats>,
 }
-enum JournalCommand {
-    Project(StorageValue<ActiveRecovery>),
-    History(StorageValue<crate::storage::Snapshot>),
-    Finalize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JournalMode {
-    Recording,
-    ProjectionOnly,
-    Finalizing,
-}
-
 fn journal_requires_rebase() -> Status {
     phase(
         Status::failed_precondition(
@@ -286,64 +271,29 @@ impl JournalWatch {
         let stats = stream.stats.clone();
         let jobs = jobs.clone();
         let spawning = jobs.clone();
-        let (commands, mut command_queue) =
-            mpsc::channel::<(JournalCommand, oneshot::Sender<bool>)>(1);
         let worker = spawning.spawn(async move {
             let mut journal = StorageValue::new(journal, &jobs);
             let work = async {
                 let mut pending = None;
                 let mut batches = Vec::new();
-                let mut projection: Option<StorageValue<ActiveRecovery>> = None;
-                let mut mode = JournalMode::Recording;
                 loop {
                     let deliveries = tokio::select! { biased;
                         _ = cancelled.cancelled() => break,
-                        Some((command, ready)) = command_queue.recv() => {
-                            let applied = match command {
-                                JournalCommand::Project(active) if mode != JournalMode::ProjectionOnly => {
-                                    projection = Some(catch_up_active(active, journal.get(), &jobs, &cancelled).await?);
-                                    true
-                                }
-                                JournalCommand::History(history) if projection.is_some() => {
-                                    projection = Some(jobs.journal(move || {
-                                        let mut active = projection.ok_or_else(|| Status::internal("missing active book projection"))?;
-                                        active.get().replace_history(history.take())?;
-                                        Ok(active)
-                                    }).await?);
-                                    true
-                                }
-                                JournalCommand::Finalize if mode != JournalMode::ProjectionOnly => {
-                                    mode = JournalMode::Finalizing;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            let _ = ready.send(applied);
-                            batches = Vec::new();
-                            continue;
-                        }
                         deliveries = live_deliveries(&mut stream, &mut pending, batches) => deliveries?,
                     };
                     let writing = journal.get().clone();
-                    (batches, projection, mode) = jobs.journal(move || {
-                        if mode != JournalMode::ProjectionOnly && !writing.try_push_many(&deliveries.batches, byte_limit)? {
-                            if mode == JournalMode::Finalizing {
-                                return Err(Status::resource_exhausted("snapshot journal exceeds disk budget"));
-                            }
-                            mode = JournalMode::ProjectionOnly;
-                            tracing::warn!(byte_limit, "replica Watch journal full; finishing block download before refreshing checkpoint");
-                        }
-                        if let Some(active) = projection.as_mut() {
-                            active.get().apply_live(&deliveries.batches)?;
+                    batches = jobs.journal(move || {
+                        if !writing.try_push_many(&deliveries.batches, byte_limit)? {
+                            return Err(journal_requires_rebase());
                         }
                         if let Some(error) = deliveries.disconnected { return Err(error); }
                         let mut batches = deliveries.batches;
                         batches.clear();
-                        Ok((batches, projection, mode))
+                        Ok(batches)
                     }).await?;
                 }
                 stream.pending = pending;
-                Ok((stream, mode))
+                Ok(stream)
             };
             match std::panic::AssertUnwindSafe(work).catch_unwind().await {
                 Ok(Ok(result)) => Ok(result),
@@ -362,37 +312,9 @@ impl JournalWatch {
             worker: Some(worker),
             stop,
             failed,
-            commands,
             reclaim_at_bytes: byte_limit / 2,
             stats,
         }
-    }
-    pub async fn project(&mut self, active: StorageValue<ActiveRecovery>) -> Result<bool, Status> {
-        self.command(JournalCommand::Project(active)).await
-    }
-    pub async fn project_history(
-        &mut self,
-        history: StorageValue<crate::storage::Snapshot>,
-    ) -> Result<bool, Status> {
-        self.command(JournalCommand::History(history)).await
-    }
-    pub async fn begin_finalization(&mut self) -> Result<(), Status> {
-        if !self.command(JournalCommand::Finalize).await? {
-            return Err(journal_requires_rebase());
-        }
-        Ok(())
-    }
-    async fn command(&mut self, command: JournalCommand) -> Result<bool, Status> {
-        let (ready, initialized) = oneshot::channel();
-        self.commands
-            .try_send((command, ready))
-            .map_err(|_| Status::unavailable("Watch journal worker stopped"))?;
-        self.healthy(async {
-            initialized
-                .await
-                .map_err(|_| Status::unavailable("Watch journal command stopped"))
-        })
-        .await
     }
     pub async fn healthy<T>(
         &mut self,
@@ -402,52 +324,16 @@ impl JournalWatch {
     }
     pub async fn handoff(mut self) -> Result<BufferedWatch, Status> {
         self.stop.cancel();
-        let (stream, mode) = self
+        let stream = self
             .worker
             .take()
             .expect("journal worker")
             .await
             .map_err(|_| Status::internal("Watch journal worker stopped"))??;
-        if mode == JournalMode::ProjectionOnly {
-            return Err(journal_requires_rebase());
-        }
         Ok(stream)
     }
 }
 
-async fn catch_up_active(
-    mut active: StorageValue<ActiveRecovery>,
-    journal: &SnapshotJournal,
-    jobs: &StorageJobs,
-    stop: &CancellationToken,
-) -> Result<StorageValue<ActiveRecovery>, Status> {
-    // Journal intake may buffer during this finite prefix. After attachment the
-    // same writer projects each admitted delivery before replay can reclaim it.
-    let end = journal.stats()?.deliveries;
-    let mut position = 0;
-    while position < end {
-        if stop.is_cancelled() {
-            return Err(Status::cancelled("active book catch-up stopped"));
-        }
-        let reading = journal.clone();
-        let count = (end - position).min(MAX_APPLY_BATCHES as u64) as usize;
-        (active, position) = jobs
-            .journal(move || {
-                let batches = reading.range(position, count, MAX_APPLY_BYTES)?;
-                if batches.is_empty() {
-                    return Err(Status::data_loss("missing active book journal prefix"));
-                }
-                active.get().replay(&batches)?;
-                Ok((active, position + batches.len() as u64))
-            })
-            .await?;
-    }
-    jobs.journal(move || {
-        active.get().activate()?;
-        Ok(active)
-    })
-    .await
-}
 impl Drop for JournalWatch {
     fn drop(&mut self) {
         self.stop.cancel();

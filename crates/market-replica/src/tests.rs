@@ -284,7 +284,7 @@ fn terminal_transitions_late_backfills_and_snapshots_remain_consistent() {
     let mut history = read(0, true);
     history.limit = 20;
     let result = reopened.read(history).unwrap();
-    assert_eq!(ids(&result.page), ["a", "b", "c"]);
+    assert!(result.page.entities.is_empty());
     assert_eq!(result.page.cursor, "c3");
 }
 #[test]
@@ -407,7 +407,14 @@ fn checkpoint_only_and_identical_updates_do_not_invalidate_data_but_remain_durab
         ids(&restored.read(read(1, false)).unwrap().page),
         ["listing"]
     );
-    assert_eq!(ids(&restored.read(read(0, true)).unwrap().page), ["sale"]);
+    assert!(
+        restored
+            .read(read(0, true))
+            .unwrap()
+            .page
+            .entities
+            .is_empty()
+    );
 }
 
 #[test]
@@ -473,7 +480,7 @@ fn grouped_deliveries_publish_once_and_reject_invalid_later_deliveries_atomicall
 }
 
 #[test]
-fn resume_repairs_committed_but_unpublished_current_and_history_without_marking_live() {
+fn resume_repairs_active_orders_without_recreating_sales_or_marking_live() {
     let (_dir, replica) = setup();
     let mut writer = replica.writer.lock().unwrap();
     writer.mark(SyncState::Stale);
@@ -503,7 +510,14 @@ fn resume_repairs_committed_but_unpublished_current_and_history_without_marking_
         ids(&replica.read(read(1, false)).unwrap().page),
         ["listing"]
     );
-    assert_eq!(ids(&replica.read(read(0, true)).unwrap().page), ["sale"]);
+    assert!(
+        replica
+            .read(read(0, true))
+            .unwrap()
+            .page
+            .entities
+            .is_empty()
+    );
     let before = replica.view().unwrap();
     assert_eq!(writer.resume_cursor().unwrap(), "committed");
     assert!(
@@ -788,9 +802,13 @@ fn background_failures_recover_durable_state_even_with_a_repeated_cursor() {
             replica.read(read(1, false)).unwrap().page.entities.len(),
             usize::from(committed)
         );
-        assert_eq!(
-            replica.read(read(0, true)).unwrap().page.entities.len(),
-            usize::from(committed)
+        assert!(
+            replica
+                .read(read(0, true))
+                .unwrap()
+                .page
+                .entities
+                .is_empty()
         );
         let before = replica.view().unwrap();
         writer.resume_cursor().unwrap();
@@ -852,9 +870,13 @@ fn failed_snapshot_publication_reuses_the_prepared_database_and_persists_future_
             .price,
         "7"
     );
-    assert_eq!(
-        ids(&restored.read(read(0, true)).unwrap().page),
-        ["new-sale"]
+    assert!(
+        restored
+            .read(read(0, true))
+            .unwrap()
+            .page
+            .entities
+            .is_empty()
     );
 }
 
@@ -940,7 +962,7 @@ fn contains(name: &str, wear: &str, min: u32) -> w::AttributePredicate {
     }
 }
 #[test]
-fn history_leaf_indexes_preserve_duplicate_counts_and_same_object_correlation() {
+fn sales_filters_preserve_duplicate_counts_and_same_object_correlation() {
     let (_dir, replica) = setup();
     let mut row = order("stickers", "1", Some(10));
     row.attributes.insert(
@@ -1147,21 +1169,12 @@ fn shared_book_references_and_directory_pagination_survive_restart() {
 
 #[test]
 fn canonical_continuations_reject_obsolete_price_boundaries_and_preserve_exact_ties() {
-    use crate::types::{EntityKind, Key, Position, Sort};
+    use crate::types::{EntityKind, Key, Sort};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use serde_json::json;
     assert_eq!(
         serde_json::to_value(Key::order("venue".into(), "a".into())).unwrap(),
         json!([7, "venue", "a"])
-    );
-    let position = Position {
-        executed_at_ms: 10,
-        venue_id: "venue".into(),
-        order_id: "x".into(),
-    };
-    assert_eq!(
-        serde_json::to_value(position).unwrap(),
-        json!([10, "venue", "x"])
     );
     assert_eq!(serde_json::to_value(Sort::PriceDesc).unwrap(), json!(2));
     assert!(serde_json::from_value::<Key>(json!([0, "venue", "a"])).is_err());
@@ -1183,7 +1196,6 @@ fn canonical_continuations_reject_obsolete_price_boundaries_and_preserve_exact_t
         (false, 1, json!({"Ranked":["1",[7,"venue","a"]]}), "b"),
         (false, 2, json!({"Ranked":["2",[7,"venue","c"]]}), "b"),
         (false, 0, json!({"Current":[7,"venue","a"]}), "b"),
-        (true, 0, json!({"History":[10,"venue","x"]}), "y"),
     ] {
         let mut query = read(1, history);
         query.sort = sort;
@@ -1344,10 +1356,7 @@ fn time_number_and_price_sort_whole_books_and_history_with_stable_keyset_pages()
         collect(&reopened, 6, false),
         ["act-a", "act-d", "act-c", "act-b"]
     );
-    assert_eq!(
-        collect(&reopened, 4, true),
-        ["hist-a", "hist-d", "hist-c", "hist-b"]
-    );
+    assert!(collect(&reopened, 4, true).is_empty());
 }
 
 #[test]

@@ -1,39 +1,102 @@
+.activity-collections {
+  display: contents;
+}
+.activity-collections .collection-all {
+  flex: none;
+}
 .activity-filter-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--control-gap);
   margin-top: var(--control-gap);
 }
 .activity-filter-toolbar > .status {
   flex: none;
-  max-width: 45%;
+  max-width: 38%;
+  font-size: 12px;
+  line-height: 16px;
 }
 .activity-tab-bar {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--control-gap);
   margin-top: var(--control-gap);
 }
 .activity-tab-bar .segments > button {
   min-width: 0;
-  min-height: 34px;
   padding-inline: 4px;
 }
-.activity-tab-bar .activity-tabs {
-  padding: 0;
-  background: none;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
+.activity-tab-bar .segments,
+.activity-highlights,
+.activity-reset,
+.activity-empty button {
+  border-radius: 10px;
 }
-.activity-tab-bar .activity-tabs button.active {
-  background: none;
-  border-radius: 0;
+.activity-actions,
+.activity-highlights,
+.activity-reset {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.activity-actions {
+  gap: var(--control-gap);
+}
+.activity-highlights,
+.activity-reset,
+.activity-empty button {
+  min-height: 36px;
+  padding-inline: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
   color: var(--accent);
-  box-shadow: inset 0 -2px var(--accent);
+  font-weight: 650;
 }
-.activity-tabs button:not(.active):hover {
-  color: var(--ink);
+.activity-reset {
+  flex: none;
+  padding-inline: 8px;
+}
+.activity-highlights[aria-pressed="true"] {
+  background: var(--selection);
+  border-color: var(--selection);
+  color: var(--on-selection);
+}
+.activity-actions svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+.activity-tabs .live {
+  margin-left: 5px;
+  vertical-align: middle;
+}
+.activity-tabs .live i {
+  background: #aaf3cf;
+  box-shadow: 0 0 0 2px #aaf3cf24;
+  animation: activity-live 2.4s ease-in-out infinite alternate;
+}
+@keyframes activity-live {
+  to {
+    box-shadow: 0 0 0 4px #aaf3cf00;
+  }
+}
+.activity-layout.segments {
+  display: none;
+}
+.activity-shell
+  :is(
+    .segments button,
+    .activity-highlights,
+    .activity-reset,
+    .venue,
+    .pick-trigger
+  ) {
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    border-color 160ms ease;
 }
 .activity-new {
   position: sticky;
@@ -68,179 +131,212 @@
   .workspace:has(> .activity-shell) {
     max-width: none;
   }
+  .activity-collections {
+    display: flex;
+    gap: 7px;
+    align-items: flex-start;
+  }
+  .activity-collections .collection-all {
+    width: 60px;
+    height: 60px;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 0;
+    border-radius: 15px;
+    text-align: center;
+  }
+  .activity-collections .collection-all-label {
+    flex: none;
+    font-size: 10px;
+    line-height: 12px;
+  }
+  .activity-collections .collection-all-check,
+  .activity-collections:has(.searching) .collection-all {
+    display: none;
+  }
+  .activity-collections .collection-rail {
+    flex: 1;
+  }
+}
+@media (max-width: 450px) {
+  .activity-reset {
+    width: 36px;
+  }
+  .activity-reset span {
+    display: none;
+  }
+}
+@container feed-results (max-width: 360px) {
+  .activity-highlights {
+    padding-inline: 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .activity-tabs .live {
+    margin-left: 3px;
+  }
+  .activity-tab-bar .segments > button {
+    padding-inline: 2px;
+    font-size: clamp(11px, 3.7cqi, 12px);
+  }
+}
+@container feed-results (max-width: 315px) {
+  .activity-highlights svg {
+    display: none;
+  }
+}
+@container feed-results (max-width: 279px) {
+  .activity-tab-bar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .activity-highlights {
+    width: 100%;
+  }
 }
 /* The virtual grid measures the fixed row stride, including during live updates. */
 .activity-shell .market-results .activity-grid {
-  --feed-art-height: 80px;
-  --feed-copy-height: 88px;
   grid-template-columns: repeat(var(--feed-columns, 2), minmax(0, 1fr));
-  grid-auto-rows: calc(var(--feed-art-height) + var(--feed-copy-height) + 2px);
+  grid-auto-rows: 170px;
   gap: 8px;
 }
 .activity-card-trigger {
-  display: grid;
-  grid-template: var(--feed-art-height) 1fr / minmax(0, 1fr);
+  display: block;
   width: 100%;
   height: 100%;
   padding: 0;
-  overflow: hidden;
-  text-align: left;
-  border: 1px solid color-mix(in srgb, var(--line) 70%, var(--surface));
   border-radius: inherit;
-  background: var(--surface);
-  color: var(--ink);
 }
 .activity-card-trigger[aria-expanded="true"],
 .activity-nested .activity-card-trigger {
-  border-color: var(--accent-line);
-}
-.activity-card-trigger:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 1px solid var(--accent-line);
   outline-offset: 1px;
 }
-.activity-card-art {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  background: radial-gradient(ellipse at center, var(--raised), var(--surface));
+.activity-card .activity-card-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
-.activity-card-decoration {
-  display: block;
-  height: 100%;
+/* Use Market's full-bleed preview, reserving the lower track for event details. */
+.activity-card .gift-preview.card-preview {
+  --card-art-size: 104px;
+  --card-padding: 6px;
+  grid-template: minmax(0, 1fr) 70px / minmax(0, 1fr);
+  padding: 1px var(--card-padding) 3px;
+  border-radius: inherit;
 }
-.activity-card-decoration > .gift-preview.card-preview {
-  --card-art-size: calc(var(--feed-art-height) - 6px);
-  min-height: 0;
-  border-radius: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--muted);
+.activity-card .card-preview::after {
+  background: linear-gradient(
+    transparent 38%,
+    #130c1b21 50%,
+    #130c1bb0 67%,
+    #130c1bce
+  );
 }
-.activity-card-decoration .card-preview::after {
-  content: none;
+.activity-card .card-head {
+  height: auto;
+  pointer-events: auto;
 }
-.activity-card-trigger[data-kind$="removed"] .activity-card-decoration {
-  filter: saturate(0.45);
+.activity-card .venue-icon {
+  filter: drop-shadow(0 1px 2px #100c16b3);
 }
-.activity-corner {
-  position: absolute;
-  inset: 6px 6px auto;
-  display: flex;
-  align-items: start;
-  gap: 4px;
-}
-.activity-corner .serial,
-.activity-corner .venue-icon {
-  background: #17131fbd;
-  border-radius: 6px;
-}
-.activity-corner .serial {
-  max-width: 65%;
-  padding: 2px 5px;
-  font-variant-numeric: tabular-nums;
-}
-.activity-corner .venue-icon {
-  margin-inline-start: auto;
-  width: 24px;
-  height: 24px;
-}
-.activity-corner .venue-icon :is(svg, .venue-logo) {
-  width: 17px;
-  height: 16px;
-}
-.activity-card-copy {
+.activity-card .gift-preview.card-preview > .card-copy {
+  grid-row: 2;
+  align-self: stretch;
   display: grid;
-  grid-template: 18px 15px 1fr 20px / minmax(0, 1fr);
-  padding: 6px 9px 8px;
+  grid-template: 18px 1fr 22px / minmax(0, 1fr);
+  align-items: center;
+  pointer-events: auto;
 }
-.activity-title,
+.activity-name {
+  min-width: 0;
+}
+.activity-card .activity-title,
 .activity-collection,
 .activity-kind,
-.activity-previous,
-.activity-current .quote-amount {
+.activity-previous {
+  display: block;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.activity-title {
-  font-size: 14px;
-  font-weight: 650;
-  line-height: 18px;
-}
-.activity-title:has(+ .activity-meta) {
-  grid-row: span 2;
-  align-self: center;
-}
-.activity-collection,
-.activity-age {
-  color: var(--muted);
+.activity-collection {
+  color: #e4dfea;
   font-size: 11px;
-  line-height: 15px;
+  line-height: 13px;
 }
-.activity-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  font-size: 12px;
-  line-height: 16px;
-}
-.activity-kind {
-  color: var(--accent);
-  font-weight: 600;
-}
-.activity-card-trigger[data-kind="sold"] .activity-kind {
-  color: var(--success);
-}
-.activity-card-trigger[data-kind^="bid_"] .activity-kind {
-  color: var(--warning);
-}
-.activity-card-trigger[data-kind$="removed"]
-  :is(.activity-kind, .activity-price) {
-  color: var(--muted);
-}
-.activity-age {
-  flex: none;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.activity-value,
-.activity-price,
+.activity-meta,
+.activity-show,
 .activity-current {
   display: flex;
   align-items: center;
+  justify-content: center;
   min-width: 0;
   gap: 4px;
 }
-.activity-price {
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 20px;
+.activity-kind,
+.activity-meta .activity-discount {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: #17131fd9;
+  color: #e4d2ff;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 14px;
+  text-shadow: none;
+}
+.activity-card-trigger[data-kind^="bid_"] .activity-kind {
+  color: #ffda97;
+}
+.activity-card-trigger[data-kind="repriced"][data-direction="up"]
+  .activity-kind {
+  color: #ffb5ae;
+  background: #3d191ede;
+}
+.activity-card-trigger[data-kind="repriced"][data-direction="down"]
+  .activity-kind,
+.activity-card-trigger[data-kind="sold"] .activity-kind,
+.activity-meta .activity-discount {
+  color: #aaf3cf;
+  background: #102a24eb;
+}
+.activity-meta .activity-discount {
+  flex-shrink: 0;
+  max-width: 58%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.activity-card-trigger[data-kind$="removed"] :is(.activity-kind, .price) {
+  color: #d6d2dc;
+}
+.activity-card-trigger[data-kind$="removed"] .gift-model-image {
+  filter: saturate(0.45);
 }
 .activity-current {
   flex-shrink: 0;
   max-width: 100%;
-}
-.activity-current .quote-amount.precise {
-  font-size: 12px;
+  border-radius: 6px;
 }
 .activity-previous,
 .activity-price-arrow {
   font-size: 11px;
   font-weight: 500;
-  color: var(--muted);
+  color: #e5dfeb;
 }
 .activity-price-arrow {
   flex: none;
 }
+.activity-card-trigger[aria-expanded] .card-preview {
+  background: radial-gradient(
+    ellipse at top,
+    var(--selection),
+    var(--dark-surface) 80%
+  );
+}
 .activity-show {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  color: var(--accent);
+  color: var(--dark-accent);
   font-size: 12px;
   font-weight: 650;
 }
@@ -263,68 +359,51 @@
   font-weight: 650;
   line-height: 14px;
 }
-.activity-card-art > .activity-discount {
-  position: absolute;
-  inset: auto auto 6px 6px;
-  max-width: calc(100% - 12px);
-  color: #b6ffdc;
-  background: #102a24e6;
-  font-size: 11px;
-}
 .activity-detail-event {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
+  gap: 8px 12px;
   align-items: center;
   margin: 0 0 12px;
-  color: var(--muted);
+  padding: 8px 12px;
+  background: var(--surface);
+  border-radius: 10px;
+  color: var(--ink);
   font-size: 12px;
 }
 .activity-detail-event > span {
   display: inline-flex;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
 }
 .activity-detail-event .quote {
+  min-width: 0;
   font-size: inherit;
+  font-weight: 650;
 }
 .activity-notice {
   color: var(--muted);
   font-size: 12px;
 }
-@container feed-results (max-width: 320px) {
-  .activity-card-copy {
-    padding-inline: 7px;
-  }
-  .activity-meta {
-    font-size: 11px;
-  }
-  .activity-price {
-    font-size: 14px;
-    gap: 2px;
-  }
-}
 @container feed-results (min-width: 512px) {
   .activity-tab-bar {
-    grid-template-columns: minmax(0, 1fr) minmax(208px, 30%);
-    gap: 24px;
+    gap: 12px;
   }
   .activity-shell .market-results .activity-grid {
     --feed-columns: 3;
-    --feed-art-height: 92px;
-    --feed-copy-height: 96px;
+    grid-auto-rows: 184px;
     gap: 12px;
   }
-  .activity-card-copy {
-    padding: 9px 12px 10px;
+  .activity-card {
+    border-radius: 16px;
   }
-  .activity-price {
-    font-size: 16px;
-  }
-  .activity-collection,
-  .activity-age {
-    font-size: 12px;
+  .activity-card .gift-preview.card-preview {
+    --card-art-size: 114px;
+    padding-block: 2px 4px;
+    --card-padding: 8px;
   }
 }
 @container feed-results (min-width: 720px) {
@@ -338,12 +417,250 @@
   }
 }
 @media (min-width: 960px) {
+  .activity-shell .market-sidebar {
+    background: color-mix(in srgb, var(--surface) 32%, var(--paper));
+  }
+  .activity-layout.segments {
+    display: flex;
+  }
+  .activity-layout.segments > button {
+    display: grid;
+    place-items: center;
+    min-width: 36px;
+  }
   .activity-tab-bar {
-    margin: 0 0 14px;
+    margin: 0 0 16px;
   }
 }
 .activity-custom-events {
   margin: 2px 0 6px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.activity-card .card-copy .activity-title {
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 650;
+}
+.activity-grid .activity-card .activity-price {
+  align-items: center;
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  letter-spacing: -0.02em;
+}
+.activity-card .activity-price .currency-symbol {
+  width: 14px;
+  height: 14px;
+}
+.activity-card-trigger[data-direction="down"] {
+  --quote-flash: #35bc895c;
+}
+.activity-card-trigger[data-direction="up"] {
+  --quote-flash: #ff74685c;
+}
+.activity-card .execution-age {
+  background: #1a1223a3;
+  padding-block: 0;
+}
+.activity-card-trigger {
+  transition:
+    transform 160ms ease,
+    box-shadow 180ms ease;
+}
+.activity-card-trigger:active {
+  transform: scale(0.97);
+}
+@media (hover: hover) and (pointer: fine) {
+  .activity-card-trigger:hover:not(:active) {
+    transform: translateY(-2px);
+    box-shadow:
+      0 6px 16px #100c1626,
+      0 0 0 1px var(--accent-line);
+  }
+  .activity-shell
+    :is(
+      .activity-reset,
+      .activity-highlights[aria-pressed="false"],
+      .activity-empty button,
+      .segments button:not(.active)
+    ):hover {
+    background: var(--tint);
+    color: var(--accent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity-card-trigger:is(:active, :hover:not(:active)) {
+    transform: none;
+  }
+}
+.activity-grid:not(.activity-list) .activity-card-trigger[aria-expanded] {
+  height: calc(100% - 8px);
+  width: calc(100% - 8px);
+  margin: 8px auto 0;
+  box-shadow:
+    0 -4px 0 -1px var(--accent-line),
+    0 -9px 0 -2px var(--raised);
+}
+.activity-empty svg {
+  display: block;
+  margin: 0 auto 12px;
+}
+.activity-empty strong {
+  font-size: 16px;
+  color: var(--ink);
+}
+.activity-empty button {
+  margin-top: 16px;
+}
+.activity-grid .card-loading-copy {
+  bottom: 8px;
+  gap: 8px;
+}
+.activity-grid .card-loading-copy::before {
+  content: "";
+  width: 32%;
+  height: 14px;
+  border-radius: 6px;
+  background: var(--raised);
+}
+.activity-grid .gift-card-loading .gift-loading-placeholder {
+  height: 54%;
+  top: 1%;
+}
+@container feed-results (min-width: 512px) {
+  .activity-card .card-copy .activity-title {
+    font-size: 14px;
+  }
+  .activity-grid .activity-card .activity-price {
+    font-size: 16px;
+  }
+  .activity-meta :is(.activity-kind, .activity-discount) {
+    font-size: 11px;
+  }
+}
+
+/* One row per event, using the same measured window and controls as the grid. */
+.activity-shell .market-results .activity-list {
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: 68px;
+  gap: 8px;
+}
+.activity-list .gift-card {
+  border-radius: 12px;
+}
+.activity-list .activity-card-trigger {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 82px minmax(126px, 20%) 32px 80px;
+  align-items: center;
+  column-gap: 12px;
+  padding: 8px 12px 8px 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+}
+.activity-list :is(.card-head, .card-copy) {
+  display: contents;
+}
+.activity-list .activity-thumbnail {
+  grid-area: 1/1;
+  border: 0;
+  border-radius: 8px;
+  background: var(--dark-raised);
+}
+.activity-list .card-copy {
+  pointer-events: auto;
+}
+.activity-list .activity-name {
+  grid-area: 1/2;
+  text-align: left;
+}
+.activity-list
+  :is(.activity-collection, .activity-previous, .activity-price-arrow) {
+  color: var(--muted);
+}
+.activity-list .activity-meta {
+  grid-area: 1/3;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.activity-list .activity-meta > span {
+  max-width: 100%;
+}
+.activity-list :is(.activity-price, .activity-show) {
+  grid-area: 1/4;
+  justify-content: end;
+}
+.activity-list .activity-show {
+  color: var(--accent);
+}
+.activity-list .venue-icon {
+  grid-area: 1/5;
+  justify-self: center;
+}
+.activity-list .card-identity {
+  grid-area: 1/6;
+  max-width: 100%;
+  align-items: flex-end;
+}
+.activity-list :is(.execution-age, .serial) {
+  background: none;
+  padding: 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+.activity-list [data-kind$="removed"] .price {
+  color: var(--muted);
+}
+.activity-list .gift-card-loading .gift-loading-placeholder {
+  inset: 9px auto auto 8px;
+  width: 48px;
+  height: 48px;
+}
+.activity-list .card-loading-copy {
+  grid-template-columns: 1fr 82px 20%;
+  justify-items: start;
+  left: 68px;
+  width: calc(100% - 84px);
+  bottom: 26px;
+}
+.activity-list .card-loading-copy > span {
+  align-self: center;
+  width: 75%;
+}
+@container feed-results (min-width: 760px) {
+  .activity-list .activity-card-trigger {
+    grid-template-columns: 48px minmax(0, 1fr) 164px 19% 112px 80px;
+  }
+  .activity-list .activity-meta {
+    flex-direction: row;
+    align-items: center;
+    justify-content: start;
+  }
+  .activity-list .venue-icon {
+    display: flex;
+    justify-self: start;
+    width: 100%;
+    min-width: 0;
+    gap: 6px;
+    filter: none;
+    background: var(--dark-raised);
+    padding: 2px 6px;
+    height: 28px;
+    border-radius: 8px;
+  }
+  .activity-list .venue-icon > :first-child {
+    flex: none;
+  }
+  .activity-list .activity-venue-name {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    text-overflow: ellipsis;
+    font-size: 12px;
+    color: white;
+  }
 }

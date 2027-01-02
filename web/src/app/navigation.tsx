@@ -200,7 +200,7 @@ export function NavigationProvider({
         );
       (replace ? history.replaceState : history.pushState).call(
         history,
-        { ...history.state, giftsMarket: next },
+        { ...history.state, giftsMarket: next, giftSale: undefined },
         "",
         selectionHref(url.pathname, selectionAt(url)),
       );

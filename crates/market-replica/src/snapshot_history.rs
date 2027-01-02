@@ -278,15 +278,11 @@ impl SnapshotHistoryTask {
                     .published
                     .read()
                     .map_err(crate::storage::failure)?;
-                let Some(view) = published.visible() else {
+                let Some(view) = published.as_ref() else {
                     return Ok(());
                 };
                 let status = self.reader.status();
-                let live = if published.active.is_some() {
-                    status.active_live
-                } else {
-                    status.state == crate::SyncState::Live
-                };
+                let live = status.state == crate::SyncState::Live;
                 (view.clone(), Instant::now(), crate::now(), live)
             };
         let history = &self.reader.observations.history;

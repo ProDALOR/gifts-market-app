@@ -7,6 +7,7 @@ import { useSheetSwipe } from "./use-sheet-swipe";
 
 export function Modal({
   close,
+  back,
   children,
   label,
   describedBy,
@@ -18,6 +19,7 @@ export function Modal({
   scrollKey,
 }: {
   close: () => void;
+  back?: () => void;
   children: ReactNode;
   label: string;
   describedBy?: string;
@@ -31,6 +33,7 @@ export function Modal({
   const scrolls = useHistorySlot<
     Map<string, { sheet: number; content: number }>
   >("modal.scrolls", () => new Map());
+  const activeScrollKey = useRef(scrollKey);
   const dialog = useRef<HTMLDialogElement>(null);
   const closeAction = useRef(close);
   const animation = useRef<Animation | undefined>(undefined);
@@ -48,6 +51,16 @@ export function Modal({
   const dismiss = () => {
     const element = dialog.current;
     if (!element || phase.current !== "open") return;
+    if (back) {
+      if (element.dataset.swipeDismiss) {
+        delete element.dataset.swipeDismiss;
+        element
+          .querySelector<HTMLElement>(":scope > .modal-sheet")
+          ?.style.removeProperty("transform");
+      }
+      back();
+      return;
+    }
     phase.current = "closing";
     animation.current?.cancel();
     if (!motion || !element.animate) return finish();
@@ -91,14 +104,6 @@ export function Modal({
     const previous = document.activeElement;
     phase.current = "open";
     element?.showModal();
-    if (element && scrollKey) {
-      const saved = scrolls.current.get(scrollKey);
-      if (saved) {
-        element.scrollTop = saved.sheet;
-        const content = element.querySelector(".detail-content");
-        if (content) content.scrollTop = saved.content;
-      }
-    }
     if (element?.animate && motion) {
       const enter = element.animate(
         [
@@ -117,9 +122,10 @@ export function Modal({
       animation.current = enter;
     }
     return () => {
-      if (element && scrollKey) {
-        scrolls.current.delete(scrollKey);
-        scrolls.current.set(scrollKey, {
+      const key = activeScrollKey.current;
+      if (element && key) {
+        scrolls.current.delete(key);
+        scrolls.current.set(key, {
           sheet: element.scrollTop,
           content: element.querySelector(".detail-content")?.scrollTop ?? 0,
         });
@@ -133,6 +139,16 @@ export function Modal({
         previous.focus({ preventScroll: true });
     };
   }, []);
+  // A link may resolve after the dialog opens. Restore once its content exists.
+  useLayoutEffect(() => {
+    activeScrollKey.current = scrollKey;
+    const element = dialog.current;
+    const saved = scrollKey && scrolls.current.get(scrollKey);
+    if (!element || !saved) return;
+    element.scrollTop = saved.sheet;
+    const content = element.querySelector(".detail-content");
+    if (content) content.scrollTop = saved.content;
+  }, [scrollKey, scrolls]);
   useLayoutEffect(() => {
     if (!motion) {
       animation.current?.cancel();
@@ -150,11 +166,26 @@ export function Modal({
   const closeButton = (
     <button
       className="modal-close"
-      aria-label={closeLabel}
+      aria-label={back ? "Back to sales" : closeLabel}
+      title={back ? "Back to sales" : closeLabel}
       onClick={dismiss}
       autoFocus
     >
-      <CloseIcon />
+      {back ? (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m14 5-7 7 7 7" />
+        </svg>
+      ) : (
+        <CloseIcon />
+      )}
     </button>
   );
   return (

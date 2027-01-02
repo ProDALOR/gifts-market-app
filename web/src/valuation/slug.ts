@@ -1,6 +1,4 @@
-function canonicalSlug(
-  value: string | null | undefined,
-): string | undefined {
+function canonicalSlug(value: string | null | undefined): string | undefined {
   if (!value || value.length > 512) return;
   const match = value.match(/^([a-zA-Z0-9]{1,128})-([0-9]+)$/);
   if (!match || +match[2] < 1 || +match[2] > 0xffffffff) return;
@@ -40,3 +38,18 @@ export function giftSlugFromInput(input: string): string | undefined {
 
 export const giftPagePath = (slug?: string) =>
   slug ? `/gift/${encodeURIComponent(slug)}` : "/gift";
+
+/** The lookup also accepts links copied by the app, without opening foreign URLs. */
+export function giftSlugForLookup(input: string, origin: string) {
+  if (input.length > 512) return;
+  const slug = giftSlugFromInput(input);
+  if (slug) return slug;
+  try {
+    const url = new URL(input, origin);
+    if (url.origin !== origin || url.username || url.password) return;
+    const path = /^\/gift\/([^/]+)\/?$/.exec(url.pathname);
+    if (path) return canonicalSlug(path[1]);
+  } catch {
+    return;
+  }
+}

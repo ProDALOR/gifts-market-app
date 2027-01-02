@@ -1844,10 +1844,12 @@ try {
   });
   const historyDialog = page.getByRole("dialog", { name: "Order details" });
   await page.setViewportSize({ width: 390, height: 860 });
-  await historyDialog.locator(".detail-sales summary").click();
+  await historyDialog
+    .getByRole("button", { name: "Sales history", exact: true })
+    .click();
   const controls = historyDialog.locator(".detail-sales-scopes");
   await controls
-    .getByRole("button", { name: "Gift #156 458 All time", exact: true })
+    .getByRole("button", { name: "This gift", exact: true })
     .waitFor();
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 860 });
@@ -1865,7 +1867,7 @@ try {
     });
   }
   const matches = historyDialog.getByRole("button", {
-    name: "Same model & backdrop",
+    name: "Similar gifts",
   });
   await matches.click();
   const openSale = historyDialog.getByRole("button", {

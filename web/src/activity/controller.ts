@@ -56,6 +56,7 @@ export class ActivityController {
   private generation = 0;
   private active = false;
   private pending: ActivityEvent[] = [];
+  private visible = new Set<string>();
   private snapshot: ActivityEvent[] = [];
   private replacing = false;
   private paused = false;
@@ -91,6 +92,7 @@ export class ActivityController {
     const changed = key !== this.key;
     if (changed) {
       this.key = key;
+      this.visible.clear();
       this.cursor = null;
       this.pending = [];
       this.snapshot = [];
@@ -213,17 +215,30 @@ export class ActivityController {
     } else if (baseline) {
       this.pending = [];
       pendingOverflow = false;
+      this.visible.clear();
       events = this.merge([], frame.data.events, true);
     } else if (this.paused) {
       if (frame.data.events.length) {
         const now = Date.now();
-        const visible = new Set(events.map((event) => event.id));
-        const incoming = frame.data.events.filter(
-          (event) => !visible.has(event.id) && isRecentActivity(event, now),
-        );
-        const pending = this.merge(this.pending, incoming, true);
-        pendingOverflow ||= pending.length > MAX_PENDING_EVENTS;
-        this.pending = pending.slice(0, MAX_PENDING_EVENTS);
+        const queued = new Set(this.pending.map((event) => event.id));
+        const incoming: ActivityEvent[] = [];
+        for (const event of frame.data.events) {
+          if (
+            this.visible.has(event.id) ||
+            queued.has(event.id) ||
+            !isRecentActivity(event, now)
+          )
+            continue;
+          queued.add(event.id);
+          incoming.push(event);
+        }
+        if (incoming.length) {
+          this.pending = incoming.reverse().concat(this.pending);
+          if (this.pending.length > MAX_PENDING_EVENTS) {
+            pendingOverflow = true;
+            this.pending.length = MAX_PENDING_EVENTS;
+          }
+        }
       }
     } else {
       events = this.merge(events, frame.data.events, true);
@@ -250,13 +265,18 @@ export class ActivityController {
   /** Incoming pages are chronological; visible rows are newest first. Never compare opaque IDs. */
   private merge(old: ActivityEvent[], rows: ActivityEvent[], newer: boolean) {
     if (!rows.length) return old;
-    const ids = new Set(old.map((event) => event.id));
-    const incoming = rows.filter((event) => !ids.has(event.id)).reverse();
+    const incoming: ActivityEvent[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const event = rows[i];
+      if (this.visible.has(event.id)) continue;
+      this.visible.add(event.id);
+      incoming.push(event);
+    }
     if (!incoming.length) return old;
-    return (newer ? [...incoming, ...old] : [...old, ...incoming]).slice(
-      0,
-      MAX_ACTIVITY_EVENTS,
-    );
+    const events = newer ? incoming.concat(old) : old.concat(incoming);
+    while (events.length > MAX_ACTIVITY_EVENTS)
+      this.visible.delete(events.pop()!.id);
+    return events;
   }
   readonly loadMore = async () => {
     if (
@@ -283,7 +303,10 @@ export class ActivityController {
       const events = this.merge(this.state.events, page.events, false);
       this.publish({
         events,
-        hasMore: page.more && events.length < MAX_ACTIVITY_EVENTS,
+        hasMore:
+          page.more &&
+          events.length < MAX_ACTIVITY_EVENTS &&
+          events.at(-1)?.id !== before,
       });
     } catch (error) {
       if (!this.active || generation !== this.generation || this.page !== abort)

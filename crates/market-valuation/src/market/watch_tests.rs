@@ -349,7 +349,7 @@ async fn narrow_ask_reports_apply_expiry_without_requiring_a_book_change() {
 }
 
 #[tokio::test]
-async fn finite_queries_retain_their_previous_result_past_the_refresh_boundary() {
+async fn finite_queries_revalidate_active_books_and_resample_external_sales_after_idle() {
     let (_dir, mut writer) = book();
     let data = MarketDataService::start(writer.reader(), 4, 1)
         .await
@@ -357,7 +357,9 @@ async fn finite_queries_retain_their_previous_result_past_the_refresh_boundary()
     let (handle, task) = ValuationHandle::start(&data.arbiter(), data.reader.executor())
         .await
         .unwrap();
-    let request = query(&["execution_mean", "execution_median"]);
+    let request = query(&["ask_floor"]);
+    let sales = query(&["execution_mean", "execution_median"]);
+    let initial_sales = handle.query(sales.clone()).await.unwrap();
     let report = handle.query(request.clone()).await.unwrap();
     let previous = Arc::downgrade(&report);
     drop(report);
@@ -379,14 +381,18 @@ async fn finite_queries_retain_their_previous_result_past_the_refresh_boundary()
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
     tokio::time::resume();
-    let idle = handle
-        .query(query(&["execution_mean", "execution_median"]))
-        .await
-        .unwrap();
     assert_eq!(
-        idle.evaluated_at, changed_at,
-        "Idle retention does not force recomputation"
+        handle
+            .query(query(&["ask_floor"]))
+            .await
+            .unwrap()
+            .evaluated_at,
+        changed_at,
+        "Idle retention does not force recomputation of unchanged active books"
     );
+    // ClickHouse backfills may arrive without any change to the replica cursor.
+    let idle = handle.query(sales.clone()).await.unwrap();
+    assert!(!Arc::ptr_eq(&initial_sales, &idle));
     writer
         .apply(w::Batch {
             cursor: "history-after-idle".into(),
@@ -395,13 +401,12 @@ async fn finite_queries_retain_their_previous_result_past_the_refresh_boundary()
                 .collect(),
         })
         .unwrap();
-    let request = query(&["execution_mean", "execution_median"]);
     assert!(
-        Arc::ptr_eq(&idle, &handle.query(request.clone()).await.unwrap()),
+        Arc::ptr_eq(&idle, &handle.query(sales.clone()).await.unwrap()),
         "Retention preserves the minute gate"
     );
     crate::test_support::refresh_interval().await;
-    let refreshed = handle.query(request).await.unwrap();
+    let refreshed = handle.query(sales).await.unwrap();
     assert!(!Arc::ptr_eq(&idle, &refreshed));
     assert!(
         matches!(&refreshed.results[0], StrategyOutcome::Value(StrategyValuation::ExecutionMean(value)) if value.price.value().unwrap().as_str() == "10")

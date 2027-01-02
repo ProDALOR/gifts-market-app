@@ -104,12 +104,6 @@ fn affected<'a>(entity: &'a w::Entity, books: &mut BTreeMap<Book<'a>, u8>) {
     }
 }
 impl Revisions {
-    pub(crate) fn archive_repaired(&self) -> Self {
-        let mut next = self.clone();
-        next.sequence += 1;
-        next.history = next.sequence;
-        next
-    }
     pub fn reset_dataset(&self) -> Self {
         let mut next = self.clone();
         next.sequence += 1;
@@ -302,7 +296,7 @@ impl ReplicaReader {
             {
                 view.execution_snapshot()?;
                 match (&scope.item_type_id, &scope.currency_id) {
-                    (Some(item), Some(currency)) if self.archive().is_some() => revisions
+                    (Some(item), Some(currency)) => revisions
                         .sales
                         .get(&(item.clone(), currency.clone()))
                         .copied()
@@ -310,13 +304,7 @@ impl ReplicaReader {
                     _ => revisions.history,
                 }
             }
-            Some(w::selection::Source::Scope(scope))
-                if request
-                    .selection
-                    .as_ref()
-                    .is_none_or(|selection| selection.executed_at.is_none())
-                    && !scope.modes.contains(&(w::OrderMode::Executed as i32)) =>
-            {
+            Some(w::selection::Source::Scope(scope)) => {
                 let mode = match scope.modes.as_slice() {
                     [mode] => ActiveMode::try_from(*mode).ok(),
                     _ => None,

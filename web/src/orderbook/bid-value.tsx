@@ -51,11 +51,7 @@ export function BidValue({
           <span />
         </span>
       ) : (
-        <span
-          className={error ? "floor-load-error" : "attribute-floor-missing"}
-        >
-          {error ? "!" : "—"}
-        </span>
+        <span className="attribute-floor-missing">—</span>
       )}
     </span>
   );

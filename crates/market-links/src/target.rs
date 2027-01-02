@@ -26,10 +26,11 @@ fn invalid() -> LinkError {
     LinkError::Invalid("Invalid navigation target")
 }
 fn currency(text: &str) -> Result<CurrencyId> {
-    let text = match text.to_ascii_uppercase().as_str() {
-        "TON" => "GRAM".to_owned(),
-        "STARS" => "XTR".to_owned(),
-        _ => text.to_ascii_uppercase(),
+    let upper = text.to_ascii_uppercase();
+    let text = match upper.as_str() {
+        "TON" => "GRAM",
+        "STARS" => "XTR",
+        _ => &upper,
     };
     CurrencyId::new(text).map_err(|_| invalid())
 }
@@ -74,9 +75,7 @@ impl Target {
             }
             Self::Market { selection } => {
                 params.append_pair("t", "market");
-                for (k, v) in url::form_urlencoded::parse(selection.to_query()?.as_bytes()) {
-                    params.append_pair(&k, &v);
-                }
+                selection.append_query(&mut params)?;
             }
             Self::Portfolio { target } => {
                 let selection = Self::portfolio_selection(target);
@@ -98,15 +97,27 @@ impl Target {
         }
     }
     pub fn from_query(query: &str) -> Result<Self> {
-        if query.len() > MAX_SELECTION_BYTES {
+        Self::from_params(codec::parse_params(query, |_| true)?)
+    }
+    // Inline commands and merged URL fields can grow when escaped. Enforce the
+    // same encoded limit without allocating and reparsing a second query.
+    fn from_merged(params: codec::Params) -> Result<Self> {
+        let encoded_len = |s: &str| {
+            url::form_urlencoded::byte_serialize(s.as_bytes())
+                .map(str::len)
+                .sum::<usize>()
+        };
+        let len = params
+            .iter()
+            .map(|(k, v)| encoded_len(k) + 1 + encoded_len(v))
+            .sum::<usize>()
+            + params.len().saturating_sub(1);
+        if len > MAX_SELECTION_BYTES {
             return Err(LinkError::TooLarge);
         }
-        let mut params = std::collections::BTreeMap::new();
-        for (k, v) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
-            if params.insert(k.into_owned(), v.into_owned()).is_some() {
-                return Err(invalid());
-            }
-        }
+        Self::from_params(params)
+    }
+    fn from_params(mut params: codec::Params) -> Result<Self> {
         let kind = params.remove("t").unwrap_or_else(|| {
             if params.contains_key("user") {
                 "portfolio"
@@ -117,23 +128,10 @@ impl Target {
             }
             .to_owned()
         });
-        const MARKET_KEYS: &[&str] = &[
-            "gift",
-            "currency",
-            "f",
-            "collection",
-            "mode",
-            "bid_match",
-            "sort",
-            "venue",
-            "filters",
-            "min",
-            "max",
-            "from",
-            "until",
-        ];
         if matches!(kind.as_str(), "gift" | "market")
-            && params.keys().any(|k| !MARKET_KEYS.contains(&k.as_str()))
+            && params
+                .keys()
+                .any(|k| k != "gift" && !codec::MARKET_KEYS.contains(&k.as_str()))
         {
             return Err(invalid());
         }
@@ -150,15 +148,9 @@ impl Target {
             *c = currency(c)?.to_string();
         }
         let target = match kind.as_str() {
-            "market" => {
-                let mut p = url::form_urlencoded::Serializer::new(String::new());
-                for (k, v) in params {
-                    p.append_pair(&k, &v);
-                }
-                Self::Market {
-                    selection: MarketSelection::from_query(&p.finish())?,
-                }
-            }
+            "market" => Self::Market {
+                selection: MarketSelection::from_params(&params)?,
+            },
             "portfolio" => {
                 if params.keys().any(|k| {
                     !["user", "currency", "f", "sort", "collection", "filters"]
@@ -181,11 +173,7 @@ impl Target {
                     "number_desc" => PortfolioSort::NumberDesc,
                     _ => return Err(invalid()),
                 };
-                let mut p = url::form_urlencoded::Serializer::new(String::new());
-                for (k, v) in params {
-                    p.append_pair(&k, &v);
-                }
-                let f = MarketSelection::from_query(&p.finish())?.filters;
+                let f = MarketSelection::from_params(&params)?.filters;
                 let number = if let Some(n) = f.number {
                     if n.min.is_none() || n.min != n.max {
                         return Err(invalid());
@@ -239,22 +227,17 @@ impl Target {
             return Ok(url);
         }
         let query = self.query()?;
-        let mut p = url::form_urlencoded::parse(query.as_bytes())
-            .filter(|(k, _)| k != "t")
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect::<Vec<_>>();
         if let Self::Portfolio { target } = self {
             url.set_path(&format!(
                 "{}/portfolio/{}",
                 origin.path().trim_end_matches('/'),
                 target.user_id.get()
             ));
-            p.retain(|(k, _)| k != "user");
         }
         let mut params = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in p {
-            params.append_pair(&k, &v);
-        }
+        params.extend_pairs(
+            url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k != "t" && k != "user"),
+        );
         url.set_query(None);
         url.set_fragment(Some(&params.finish()));
         Ok(url)
@@ -271,33 +254,11 @@ impl Target {
         {
             return Err(LinkError::TooLarge);
         }
-        const KEYS: &[&str] = &[
-            "t",
-            "user",
-            "currency",
-            "f",
-            "sort",
-            "gift",
-            "collection",
-            "mode",
-            "bid_match",
-            "venue",
-            "filters",
-            "min",
-            "max",
-            "from",
-            "until",
-        ];
-        fn source(value: Option<&str>) -> Result<std::collections::BTreeMap<String, String>> {
-            let mut p = std::collections::BTreeMap::new();
-            for (k, v) in url::form_urlencoded::parse(value.unwrap_or("").as_bytes()) {
-                if KEYS.contains(&k.as_ref()) && p.insert(k.into_owned(), v.into_owned()).is_some()
-                {
-                    return Err(invalid());
-                }
-            }
-            Ok(p)
-        }
+        let source = |value: Option<&str>| {
+            codec::parse_params(value.unwrap_or_default(), |k| {
+                matches!(k, "t" | "user" | "gift") || codec::MARKET_KEYS.contains(&k)
+            })
+        };
         let mut params = source(url.query())?;
         if let Some((_, slug)) = url.path().trim_end_matches('/').rsplit_once("/gift/") {
             return Ok(Self::Gift {
@@ -342,42 +303,29 @@ impl Target {
             params.insert("t".into(), "portfolio".into());
             params.insert("user".into(), user.into());
         }
-        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in params {
-            encoded.append_pair(&k, &v);
-        }
-        Self::from_query(&encoded.finish())
+        Self::from_merged(params)
     }
     pub fn inline_query(&self) -> Result<String> {
-        let query = self.query()?;
-        if let Self::Gift { slug, currency_id } = self {
-            return Ok(format!("{slug} {currency_id}"));
-        }
-        let (name, params) = match self {
-            Self::Market { .. } => ("market", query),
-            Self::Portfolio { .. } => ("portfolio", query),
-            _ => unreachable!(),
+        let name = match self {
+            Self::Gift { slug, currency_id } => return Ok(format!("{slug} {currency_id}")),
+            Self::Market { .. } => "market",
+            Self::Portfolio { .. } => "portfolio",
         };
-        let pairs = url::form_urlencoded::parse(params.as_bytes())
-            .filter(|(k, _)| k != "t")
-            .collect::<Vec<_>>();
-        Ok(format!(
-            "{name} {}",
-            pairs
-                .iter()
-                .map(|(k, v)| {
-                    let value = if k == "f" {
-                        v.to_string()
-                    } else {
-                        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-                        encoded.append_pair("", v);
-                        encoded.finish()[1..].to_owned()
-                    };
-                    format!("{k}={value}")
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        ))
+        let mut text = String::from(name);
+        for (key, value) in url::form_urlencoded::parse(self.query()?.as_bytes()) {
+            if key == "t" {
+                continue;
+            }
+            text.push(' ');
+            text.push_str(&key);
+            text.push('=');
+            if key == "f" {
+                text.push_str(&value);
+            } else {
+                text.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+            }
+        }
+        Ok(text)
     }
     pub fn share(&self, origin: Option<&url::Url>) -> Result<ShareDestination> {
         let query = self.inline_query()?;
@@ -462,7 +410,7 @@ impl Target {
                 if portfolio { "portfolio" } else { "market" }
             ));
         }
-        let mut params = std::collections::BTreeMap::<String, String>::new();
+        let mut params = codec::Params::new();
         let mut groups = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         params.insert(
@@ -565,10 +513,6 @@ impl Target {
             }
             params.insert("f".into(), groups.join("|"));
         }
-        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in params {
-            encoded.append_pair(&k, &v);
-        }
-        Self::from_query(&encoded.finish())
+        Self::from_merged(params)
     }
 }

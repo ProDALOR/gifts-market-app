@@ -69,8 +69,7 @@ export function usePortfolioRows(
   useLayoutEffect(() => {
     // Keep the inspected card stable until details close; its valuation has its own lifecycle.
     if (
-      (hold &&
-        pager.current?.current().items.some((item) => item?.id === hold)) ||
+      (hold && pager.current?.contains(hold)) ||
       !ready ||
       !summary?.version
     ) {
@@ -78,7 +77,7 @@ export function usePortfolioRows(
       return;
     }
     if (user && summary?.version && !document.hidden)
-      pager.current?.update(summary.version);
+      pager.current?.update(summary.version, summary.selection);
   }, [key, summary, user, hold, ready]);
   const setVisibleRange = useCallback(
     (start: number, end: number, anchor: number) =>

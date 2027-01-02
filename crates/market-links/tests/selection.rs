@@ -89,3 +89,19 @@ fn navigation_does_not_change_rest_or_websocket_query_shapes() {
     );
     assert!(json.get("f").is_none());
 }
+
+#[test]
+fn explicit_filter_line_replaces_legacy_fields_even_when_empty() {
+    let legacy = r#"collection=gift&filters={"models":["model"]}"#;
+    let selection = MarketSelection::from_query(legacy).unwrap();
+    assert_eq!(selection.filter_line(), "c=gift|m=model");
+    assert!(MarketSelection::from_query(r#"filters={"unexpected":1}"#).is_err());
+    for (line, expected) in [("", ""), ("b=black", "b=black")] {
+        let query = format!("{legacy}&f={line}&currency=XTR");
+        let selection = MarketSelection::from_query(&query).unwrap();
+        assert_eq!(selection.filter_line(), expected);
+        assert_eq!(selection.filters.currency_id.as_str(), "XTR");
+        let target = market_links::Target::from_query(&query).unwrap();
+        assert_eq!(target, market_links::Target::Market { selection });
+    }
+}

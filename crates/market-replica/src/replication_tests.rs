@@ -211,7 +211,7 @@ async fn cancellation_replays_buffered_frames_after_the_last_admitted_group() {
 
     for admitted in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let market = ReplicaRuntime::open(directory.path(), "buffered-cancellation")
+        let market = ReplicaRuntime::open_for_test(directory.path(), "buffered-cancellation")
             .await
             .unwrap();
         {
@@ -413,7 +413,7 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
     }
     for snapshot_publication in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let market = ReplicaRuntime::open(directory.path(), "publication-reconnect")
+        let market = ReplicaRuntime::open_for_test(directory.path(), "publication-reconnect")
             .await
             .unwrap();
         {
@@ -478,17 +478,12 @@ async fn reconnect_after_failed_publication_repairs_history_and_replays_remainin
                 .count(),
             2
         );
-        let sale = view
-            .execution_snapshot()
-            .unwrap()
-            .execution(&crate::types::Position {
-                executed_at_ms: 42,
-                venue_id: "venue".into(),
-                order_id: "o0".into(),
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(order_entity(&sale).unwrap().id, "o0");
+        assert!(
+            view.execution_snapshot()
+                .unwrap()
+                .recent()
+                .any(|sale| sale.id == "o0" && sale.executed_at_ms == Some(42))
+        );
         assert_ne!(history, Some(reader.read_revision(&read(0, true)).unwrap()));
         assert_eq!(reader.status().state, SyncState::Live);
         stop.cancel();
@@ -565,7 +560,7 @@ async fn draining_cancelled_storage_work_waits_for_returned_builder_cleanup() {
 async fn cancellation_drains_an_admitted_prepared_publication_retry_without_rebuilding() {
     use crate::replication::storage_jobs::StorageJobs;
     let directory = tempfile::tempdir().unwrap();
-    let market = ReplicaRuntime::open(directory.path(), "cancelled-publication")
+    let market = ReplicaRuntime::open_for_test(directory.path(), "cancelled-publication")
         .await
         .unwrap();
     let prepared = {

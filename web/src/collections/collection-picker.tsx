@@ -136,12 +136,20 @@ export const CollectionRail = memo(function CollectionRail({
         const precedingSlot =
           parseFloat(styles.getPropertyValue("--collection-tile-size")) +
           parseFloat(styles.columnGap);
+        // Only leave a preceding tile in view if the expanded selection still fits.
+        const selectedWidth = parseFloat(
+          styles.getPropertyValue("--collection-selected-width"),
+        );
+        const offset =
+          rail.current.clientWidth >= selectedWidth + precedingSlot
+            ? precedingSlot
+            : 0;
         const left = Math.max(
           0,
           selectedButton.current.getBoundingClientRect().left -
             rail.current.getBoundingClientRect().left +
             rail.current.scrollLeft -
-            precedingSlot,
+            offset,
         );
         rail.current.scrollTo({
           left,

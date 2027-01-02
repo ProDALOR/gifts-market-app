@@ -13,7 +13,7 @@ pub struct ReplicaRuntime {
 impl ReplicaRuntime {
     /// Keep only current state and a Watch checkpoint locally. A separate
     /// directory prevents opening or repairing a legacy execution database.
-    pub async fn open_active(
+    pub async fn open(
         directory: &Path,
         source: &str,
         stop: tokio_util::sync::CancellationToken,
@@ -28,7 +28,8 @@ impl ReplicaRuntime {
             .map_err(|_| Status::internal("execution archive already configured"))?;
         Ok(runtime)
     }
-    pub async fn open(directory: &Path, source: &str) -> Result<Self, Status> {
+    #[cfg(test)]
+    pub(crate) async fn open_for_test(directory: &Path, source: &str) -> Result<Self, Status> {
         Self::open_with_cancellation(
             directory,
             source,
@@ -38,7 +39,7 @@ impl ReplicaRuntime {
     }
     /// Cancellation stops between database operations/rows. An in-progress redb
     /// open or commit finishes before locks and partial state can be released.
-    pub async fn open_with_cancellation(
+    async fn open_with_cancellation(
         directory: &Path,
         source: &str,
         stop: tokio_util::sync::CancellationToken,

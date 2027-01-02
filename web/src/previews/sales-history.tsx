@@ -1,16 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { orderKey } from "../orderbook/order-activity";
 import { serial } from "../orderbook";
 import { modelMedia, type CatalogOption } from "../market";
 import { GiftPreview } from "./gift-preview";
 import type { ValuationSubject } from "../order-target";
-import { SharedIcon, VenueIcon } from "../ui/icons";
+import { VenueIcon } from "../ui/icons";
 import { Quote } from "../ui/market-controls";
 import { fullTimestamp } from "../ui/time";
 import {
+  appendSales,
   firstSalePage,
   salePageKey,
   type SalePosition,
+  type SalePage,
   previewSales,
   previewSaleScopes,
   type PreviewSale,
@@ -30,6 +32,9 @@ const olderSaleDate = new Intl.DateTimeFormat(undefined, {
   year: "numeric",
   month: "short",
   day: "numeric",
+  hour: "2-digit",
+  hourCycle: "h23",
+  minute: "2-digit",
 });
 
 type SaleListProps = {
@@ -38,104 +43,131 @@ type SaleListProps = {
   onSale: (order: PreviewSale) => void;
 };
 
+export type SalesView = {
+  restore?: { sheet: number; pane: number; focus: string };
+  history: boolean;
+  scope: SaleScope["id"];
+  pages: Map<string, SalePage>;
+};
+export const newSalesView = (): SalesView => ({
+  history: false,
+  scope: "gift",
+  pages: new Map(),
+});
+
 export function SalesHistory({
   subject,
+  view,
+  children,
   ...list
-}: SaleListProps & { subject: ValuationSubject }) {
+}: SaleListProps & {
+  subject: ValuationSubject;
+  view: SalesView;
+  children: ReactNode;
+}) {
   const scopes = previewSaleScopes(subject);
-  const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<SaleScope["id"]>("gift");
+  const [history, setHistory] = useState(view.history);
+  const [selected, setSelected] = useState(view.scope);
   const scope = scopes.find((item) => item.id === selected) ?? scopes[0];
-  if (!scope) return null;
+  if (!scope) return <>{children}</>;
+  function choose(id: SaleScope["id"]) {
+    view.scope = id;
+    setSelected(id);
+  }
   return (
-    <details
-      className="detail-sales"
-      onToggle={(event) => setOpen(event.currentTarget.open)}
-    >
-      <summary>
-        <SharedIcon name="history" />
-        <span>Sales</span>
-      </summary>
-      <div className="detail-sales-content">
-        {scopes.length > 1 ? (
-          <div
-            className="segments detail-sales-scopes"
-            role="group"
-            aria-label="Sales matching"
+    <>
+      <div
+        className="segments detail-tabs"
+        role="group"
+        aria-label="Gift information"
+      >
+        {["Details", "Sales history"].map((name, i) => (
+          <button
+            key={name}
+            type="button"
+            className={history === !!i ? "active" : ""}
+            aria-pressed={history === !!i}
+            onClick={() => {
+              view.history = !!i;
+              setHistory(!!i);
+            }}
           >
-            {scopes.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={item.id === scope.id ? "active" : ""}
-                aria-pressed={item.id === scope.id}
-                onClick={() => setSelected(item.id)}
-              >
-                {item.label}
-                <small>{item.periodLabel}</small>
-              </button>
-            ))}
-          </div>
-        ) : (
-          <div className="detail-sales-note">
-            <strong>{scope.label}</strong>
-            <span>{scope.periodLabel}</span>
-          </div>
-        )}
-        {scopes.map((item) => (
-          <SalesPages
-            key={JSON.stringify(item.filters)}
-            active={open && item === scope}
-            scope={item}
-            {...list}
-          />
+            {name}
+          </button>
         ))}
       </div>
-    </details>
+      {!history ? (
+        children
+      ) : (
+        <section className="detail-sales" aria-label="Sales history">
+          {scopes.length > 1 && (
+            <div
+              className="detail-sales-scopes"
+              role="group"
+              aria-label="Sales matching"
+            >
+              {scopes.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={item === scope}
+                  onClick={() => choose(item.id)}
+                >
+                  {item.id === "gift" ? "This gift" : "Similar gifts"}
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="detail-sales-caption">
+            {scope.label} · {scope.periodLabel}
+          </p>
+          <SalesResults
+            key={JSON.stringify(scope.filters)}
+            scope={scope}
+            pages={view.pages}
+            similar={
+              scope.id === "gift" && scopes.length > 1
+                ? () => choose("traits")
+                : undefined
+            }
+            {...list}
+          />
+        </section>
+      )}
+    </>
   );
-}
-
-// Keep just the current boundary and its predecessors for each filter. Only
-// the visible filter subscribes to page reads or mounts artwork.
-function SalesPages({
-  active,
-  ...props
-}: SaleListProps & { active: boolean; scope: SaleScope }) {
-  const [position, setPosition] = useState(firstSalePage);
-  return active ? (
-    <SalesResults {...props} position={position} setPosition={setPosition} />
-  ) : null;
 }
 
 function SalesResults({
   scope: { id, filters },
-  position,
-  setPosition,
+  pages,
+  similar,
   ...list
 }: SaleListProps & {
   scope: SaleScope;
-  position: SalePosition;
-  setPosition: (position: SalePosition) => void;
+  pages: SalesView["pages"];
+  similar?: () => void;
 }) {
-  const [data, setData] = useState(() =>
-    previewSales.peek(salePageKey(filters, position)),
+  const firstKey = salePageKey(filters, firstSalePage);
+  const [data, setData] = useState(
+    () => pages.get(firstKey) ?? previewSales.peek(firstKey),
   );
-  // Only commit navigation after the next page succeeds. A cancelled request
-  // must not change the position restored when this filter is opened again.
+  useEffect(() => {
+    if (data) pages.set(firstKey, data);
+  }, [pages, firstKey, data]);
   const [request, setRequest] = useState<SalePosition | null>(() =>
-    data ? null : position,
+    data ? null : firstSalePage,
   );
   const [failed, setFailed] = useState(false);
   const key = request && salePageKey(filters, request);
-  const loading = !!request && !failed;
   useEffect(() => {
     if (!key || !request || failed) return;
     const stop = new AbortController();
     previewSales.get(key, stop.signal).then(
-      (data) => {
+      (page) => {
         if (stop.signal.aborted) return;
-        setData(data);
-        setPosition(request);
+        const next = appendSales(data, page);
+        setData(next);
         setRequest(null);
       },
       () => {
@@ -143,24 +175,10 @@ function SalesResults({
       },
     );
     return () => stop.abort();
-  }, [key, request, failed, setPosition]);
-  const newer = position.newer;
-  const older: SalePosition | undefined = data?.end
-    ? {
-        start: data.end,
-        from: data.from,
-        page: position.page + 1,
-        newer: position,
-      }
-    : undefined;
-  function goTo(next: SalePosition | undefined) {
-    if (!next) return;
-    setFailed(false);
-    setRequest(next);
-  }
+  }, [key, request, failed, data]);
   return (
     <>
-      {data?.rows.length ? (
+      {!!data?.rows.length && (
         <ul className="detail-sales-list" aria-label="Sales history">
           {data.rows.map((order) => (
             <SaleRow
@@ -171,48 +189,46 @@ function SalesResults({
             />
           ))}
         </ul>
-      ) : data ? (
-        <p className="detail-sales-note" role="status">
-          {newer || older
-            ? "No matching sales on this page"
-            : id === "gift"
+      )}
+      {data && !data.rows.length && !data.end && (
+        <div className="detail-sales-empty">
+          <p role="status">
+            {id === "gift"
               ? "No sales recorded for this gift"
-              : "No matching sales"}
-        </p>
-      ) : null}
-      {failed && (
+              : "No matching sales in the last 30 days"}
+          </p>
+          {similar && (
+            <button type="button" onClick={similar}>
+              View similar sales
+            </button>
+          )}
+        </div>
+      )}
+      {failed ? (
         <div className="detail-sales-note" role="status">
-          <span>Sales unavailable</span>
+          Sales unavailable
           <button type="button" onClick={() => setFailed(false)}>
             Retry
           </button>
         </div>
-      )}
-      {loading && !data && (
-        <p className="detail-sales-note" role="status">
-          Loading sales…
-        </p>
-      )}
-      {(newer || older) && (
-        <div className="detail-sales-note">
-          <button
-            type="button"
-            disabled={loading || !newer}
-            onClick={() => goTo(newer)}
-          >
-            Newer
-          </button>
-          <span aria-live="polite">
-            {loading ? "Loading…" : `Page ${position.page}`}
-          </span>
-          <button
-            type="button"
-            disabled={loading || !older}
-            onClick={() => goTo(older)}
-          >
-            Older
-          </button>
+      ) : request && !data ? (
+        <div role="status" className="sale-skeleton">
+          <span className="sr">Loading sales…</span>
+          <i />
+          <i />
+          <i />
         </div>
+      ) : (
+        data?.end && (
+          <button
+            type="button"
+            className="sales-more"
+            disabled={!!request}
+            onClick={() => setRequest({ start: data.end, from: data.from })}
+          >
+            {request ? "Loading…" : "Load more"}
+          </button>
+        )
       )}
     </>
   );
@@ -243,7 +259,7 @@ function SaleRow({
       <button
         type="button"
         className="detail-sale"
-        aria-haspopup="dialog"
+        data-sale-key={orderKey(order)}
         aria-label={`View sold gift${number ? " #" + number : ""} on ${venue}, ${date}, ${order.price} ${order.book.currency_id}`}
         onClick={() => onSale(order)}
       >
@@ -263,13 +279,19 @@ function SaleRow({
         </span>
         <span className="detail-sale-facts">
           <strong>{!exact && number ? `#${number}` : venue}</strong>
+          {!exact && number && <span className="sale-market">{venue}</span>}
           <time dateTime={at} title={fullTimestamp(at)}>
             {date}
           </time>
         </span>
         <span className="detail-sale-price">
           <span className="detail-sale-quote">
-            <Quote currency={order.book.currency_id} price={order.price} wrap />
+            <Quote
+              currency={order.book.currency_id}
+              price={order.price}
+              format={/^0\.00/.test(order.price) ? "exact" : "rounded"}
+              wrap
+            />
           </span>
           {order.usd_at_sale && <UsdAtSale quote={order.usd_at_sale} compact />}
         </span>

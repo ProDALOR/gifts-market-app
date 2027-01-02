@@ -8,41 +8,39 @@ use std::{
     },
     time::{Duration, Instant},
 };
+const MAX_AGE: Duration = Duration::from_secs(1800);
+
 pub(super) struct Cache<T> {
     entries: Mutex<VecDeque<(u64, Instant, T)>>,
     next: AtomicU64,
     random: RandomState,
-    prefix: &'static str,
     limit: usize,
 }
 impl<T> Cache<T> {
-    pub fn new(prefix: &'static str, limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         assert!(limit > 0);
         Self {
             entries: Default::default(),
             next: Default::default(),
             random: Default::default(),
-            prefix,
             limit,
         }
     }
-}
-impl<T: Clone> Cache<T> {
-    pub fn insert(&self, view: T) -> Vec<u8> {
-        self.find_or_insert(|_| false, || view).0
+    pub fn insert(&self, view: T) -> u64 {
+        self.find_or_insert(view, |_, _| false)
     }
     /// Coalesce report/share records without extending their original expiry.
-    pub fn find_or_insert(
-        &self,
-        matches: impl Fn(&T) -> bool,
-        build: impl FnOnce() -> T,
-    ) -> (Vec<u8>, T) {
+    pub fn find_or_insert(&self, view: T, matches: impl Fn(&T, &T) -> bool) -> u64 {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        entries.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(1800));
-        let entry = if let Some(index) = entries.iter().position(|(_, _, view)| matches(view)) {
+        let now = Instant::now();
+        entries.retain(|(_, at, _)| now.duration_since(*at) < MAX_AGE);
+        let entry = if let Some(index) = entries
+            .iter()
+            .position(|(_, _, existing)| matches(existing, &view))
+        {
             entries.remove(index).expect("located cache entry")
         } else {
             let id = self
@@ -51,16 +49,16 @@ impl<T: Clone> Cache<T> {
             while entries.len() >= self.limit {
                 entries.pop_front();
             }
-            (id, Instant::now(), build())
+            (id, now, view)
         };
-        let result = (
-            format!("{}:{:016x}", self.prefix, entry.0).into_bytes(),
-            entry.2.clone(),
-        );
+        let id = entry.0;
         entries.push_back(entry);
-        result
+        id
     }
-    pub fn get(&self, id: u64) -> Option<T> {
+    pub fn get(&self, id: u64) -> Option<T>
+    where
+        T: Clone,
+    {
         self.update(id, |value| value.clone())
     }
     /// Change small report metadata atomically without replacing its shared data or expiry.
@@ -69,9 +67,11 @@ impl<T: Clone> Cache<T> {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        entries.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(1800));
-        let index = entries.iter().position(|(key, _, _)| *key == id)?;
+        let index = entries.iter().rposition(|(key, _, _)| *key == id)?;
         let mut entry = entries.remove(index)?;
+        if entry.1.elapsed() >= MAX_AGE {
+            return None;
+        }
         let result = apply(&mut entry.2);
         entries.push_back(entry);
         Some(result)
@@ -87,16 +87,15 @@ mod tests {
     use super::*;
     #[test]
     fn callbacks_expire_even_when_recently_accessed() {
-        let views = Cache::<u64>::new("t", 2);
-        let token = views.insert(1);
-        let id = u64::from_str_radix(std::str::from_utf8(&token[2..]).unwrap(), 16).unwrap();
+        let views = Cache::<u64>::new(2);
+        let id = views.insert(1);
         let created = views.entries.lock().unwrap()[0].1;
         assert!(views.get(id).is_some());
         assert_eq!(views.entries.lock().unwrap()[0].1, created);
         views.update(id, |value| *value = 2);
         assert_eq!(views.entries.lock().unwrap()[0].1, created);
         assert_eq!(views.get(id), Some(2));
-        views.entries.lock().unwrap()[0].1 = Instant::now() - Duration::from_secs(1801);
+        views.entries.lock().unwrap()[0].1 = Instant::now() - MAX_AGE;
         assert!(views.get(id).is_none());
         assert!(views.entries.lock().unwrap().is_empty());
     }

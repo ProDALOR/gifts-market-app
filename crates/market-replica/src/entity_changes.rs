@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
     #[test]
-    fn repair_reset_survives_publication_failures_without_duplicates() {
+    fn repair_baseline_survives_publication_failures_without_duplicates() {
         let (_dir, mut writer) = setup();
         let reader = writer.reader();
         let mut changes = reader.entity_changes();
@@ -256,7 +256,7 @@ mod tests {
         assert!(writer.resume_cursor().is_err());
         assert!(changes.try_recv().is_err());
         writer.resume_cursor().unwrap();
-        let EntityChanges::Reset { checkpoint } = changes.try_recv().unwrap() else {
+        let EntityChanges::Baseline { checkpoint, .. } = changes.try_recv().unwrap() else {
             panic!()
         };
         assert_eq!(checkpoint, reader.change_checkpoint().unwrap());
@@ -358,7 +358,7 @@ mod tests {
         assert_eq!(reader.cursor().unwrap(), "refreshed");
     }
     #[test]
-    fn bootstrap_and_oversized_publications_emit_resets_and_lag_never_blocks_replication() {
+    fn bootstrap_emits_a_baseline_and_oversized_publications_reset_without_blocking() {
         let (_dir, mut writer) = setup();
         let mut changes = writer.reader().entity_changes();
         let snapshot = writer
@@ -369,7 +369,7 @@ mod tests {
         writer.install_snapshot(snapshot).unwrap();
         assert!(matches!(
             changes.try_recv().unwrap(),
-            EntityChanges::Reset { .. }
+            EntityChanges::Baseline { .. }
         ));
         writer
             .apply(w::Batch {

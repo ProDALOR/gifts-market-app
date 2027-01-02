@@ -227,3 +227,20 @@ fn readable_and_legacy_query_text_apply_the_same_alias_validation() {
         assert!(Target::parse_text(text, 7).is_err(), "{text}");
     }
 }
+
+#[test]
+fn merged_fields_keep_the_encoded_query_budget() {
+    use market_links::{LinkError, MAX_SELECTION_BYTES};
+    let text = format!("market f=b={}", "|".repeat(MAX_SELECTION_BYTES / 2));
+    assert_eq!(Target::parse_text(&text, 1), Err(LinkError::TooLarge));
+    let url = url::Url::parse(&format!(
+        "https://app.example/?f=b={}",
+        "|".repeat(MAX_SELECTION_BYTES / 2)
+    ))
+    .unwrap();
+    assert_eq!(Target::from_url(&url), Err(LinkError::TooLarge));
+    assert_eq!(
+        Target::from_query(&"?".repeat(MAX_SELECTION_BYTES + 1)),
+        Err(LinkError::TooLarge)
+    );
+}

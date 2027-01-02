@@ -46,7 +46,8 @@ export class PortfolioPager {
   private restart = false;
   private aliasRestarts = 0;
   private desired: number;
-  private ids: Set<string>;
+  private ids = new Set<string>();
+  private readonly aliases: boolean;
   private viewport: { start: number; end: number; anchor: number };
   setVisibleRange(start: number, end: number, anchor = start) {
     const previous = this.viewport;
@@ -74,11 +75,18 @@ export class PortfolioPager {
   constructor(private options: Options) {
     this.rows = options.initial ?? emptyRows();
     this.desired = pageSpan(this.rows.items.length);
-    this.ids = new Set(
-      this.rows.items.flatMap((item) => (item ? [item.id] : [])),
-    );
+    for (const item of this.rows.items) if (item) this.ids.add(item.id);
+    const filters = options.query.filters;
+    this.aliases =
+      !!filters?.collection_id?.startsWith("@") ||
+      [filters?.models, filters?.backdrops, filters?.patterns].some((group) =>
+        group?.some((id) => id.startsWith("@")),
+      );
     const anchor = this.rows.anchor ?? 0;
     this.viewport = { start: anchor, end: anchor + 1, anchor };
+  }
+  contains(id: string) {
+    return this.ids.has(id);
   }
   current() {
     return this.rows;
@@ -87,7 +95,7 @@ export class PortfolioPager {
     this.rows = { ...this.rows, ...patch };
     this.options.changed(this.rows);
   }
-  update(version: string) {
+  update(version: string, inventory?: PortfolioRows["selection"]) {
     if (this.disposed) return;
     const resuming = this.paused;
     this.paused = false;
@@ -99,8 +107,17 @@ export class PortfolioPager {
       this.request = undefined;
       this.version = version;
       this.aliasRestarts = 0;
+      // An empty inventory also proves every filtered selection is empty.
+      if (inventory?.count === 0) {
+        this.ids.clear();
+        this.restart = false;
+        this.desired = PAGE_SIZE;
+        this.rows = { ...emptyRows(), version, selection: inventory };
+        this.options.changed(this.rows);
+        return;
+      }
     }
-    if (changed || resuming || !this.rows.error) void this.run();
+    if (changed || resuming) void this.run();
   }
   loadMore = () => {
     if (
@@ -146,14 +163,7 @@ export class PortfolioPager {
       this.restart || this.rows.version !== version || !this.rows.selection;
     let pageVersion = reset ? version : (this.rows.pageVersion ?? version);
     let restartAfter = false;
-    const filters = this.options.query.filters;
-    const aliases =
-      filters?.collection_id?.startsWith("@") ||
-      [
-        ...(filters?.models ?? []),
-        ...(filters?.backdrops ?? []),
-        ...(filters?.patterns ?? []),
-      ].some((id) => id.startsWith("@"));
+    const { aliases } = this;
     const missing = this.missing(
       reset ? this.desired : Math.min(this.desired, this.rows.selection!.count),
       reset,
@@ -181,7 +191,12 @@ export class PortfolioPager {
         stop.signal,
       );
       stop.signal.throwIfAborted();
-      if (offset === 0 && aliases && /^[0-9a-f]{32}$/.test(page.version))
+      if (
+        reset &&
+        offset === 0 &&
+        aliases &&
+        /^[0-9a-f]{32}$/.test(page.version)
+      )
         pageVersion = page.version;
       if (
         page.version !== pageVersion ||

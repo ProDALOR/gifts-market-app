@@ -2,12 +2,12 @@ use super::*;
 use crate::test_support::{catalog, entity, order, read};
 use w::entity::Entity as E;
 
-fn view(state: State, writer: &ReplicaWriter) -> ReplicaView {
+fn view(state: State, _writer: &ReplicaWriter) -> ReplicaView {
     ReplicaView {
         change_sequence: 0,
         revisions: crate::revisions::Revisions::replaced(None, &state),
         state,
-        history: Some(writer.store.snapshot().unwrap()),
+        history: Some(Default::default()),
         cursor: "test".into(),
         updated_at: None,
     }

@@ -33,3 +33,8 @@ export function useSession() {
   if (!value) throw new Error("Missing application session");
   return value;
 }
+
+/** Standalone detail previews can render without an active session. */
+export function useOptionalSession() {
+  return useContext(Context);
+}

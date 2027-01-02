@@ -13,16 +13,16 @@ const BATCHES: &str = "MARKET_RECOVERY_TEST_CHILD_BATCHES";
 const MODE: &str = "MARKET_RECOVERY_TEST_CHILD_MODE";
 const ROWS_PER_BATCH: usize = 128;
 
-fn sales(batch: usize) -> Vec<w::Change> {
+fn orders(batch: usize) -> Vec<w::Change> {
     (0..ROWS_PER_BATCH)
         .map(|row| {
-            let mut sale = order(
+            let mut order = order(
                 &format!("benchmark-recovery-{batch}-{row}"),
                 &(1 + row % 97).to_string(),
-                Some(1_791_000_000_000 + (batch * ROWS_PER_BATCH + row) as i64),
+                None,
             );
-            sale.book.as_mut().unwrap().venue_id = "recovery-benchmark".into();
-            upsert(entity(w::entity::Entity::Order(sale)))
+            order.book.as_mut().unwrap().venue_id = "recovery-benchmark".into();
+            upsert(entity(w::entity::Entity::Order(order)))
         })
         .collect()
 }
@@ -49,13 +49,13 @@ fn unclean_writer_child() {
     let mut timings = Vec::with_capacity(batches);
     for batch in 0..batches {
         let result = store
-            .apply(&sales(batch), Some(&format!("batch-{batch}")))
+            .apply(&orders(batch), Some(&format!("batch-{batch}")))
             .unwrap();
-        timings.push(result.timings.commit);
+        timings.push(result.commit);
     }
     timings.sort_unstable();
     println!(
-        "{mode:?}: commit p50={:?}, p95={:?} ({batches} batches, {ROWS_PER_BATCH} sales per batch)",
+        "{mode:?}: commit p50={:?}, p95={:?} ({batches} batches, {ROWS_PER_BATCH} orders per batch)",
         timings[batches / 2],
         timings[(batches * 95).div_ceil(100) - 1],
     );
@@ -103,41 +103,15 @@ fn crash_and_verify(
     let read = database.begin_read().unwrap();
     let meta = read.open_table(META).unwrap();
     assert_eq!(value(&meta, "cursor").unwrap(), b"saved");
-    let executions = read.open_table(EXECUTIONS).unwrap();
-    let identities = read.open_table(IDENTITIES).unwrap();
-    let book_index = read.open_table(INDEX).unwrap();
+    let current = read.open_table(CURRENT).unwrap();
     for batch in [0, batches - 1] {
-        for sale in sales(batch) {
-            let Some(w::change::Change::Upsert(sale)) = sale.change else {
+        for change in orders(batch) {
+            let Some(w::change::Change::Upsert(row)) = change.change else {
                 unreachable!()
             };
-            let order = state::order(&sale).unwrap();
-            let book = order.book.as_ref().unwrap();
-            let time = order.executed_at_ms.unwrap();
-            let position = (time, book.venue_id.as_str(), order.id.as_str());
-            assert_eq!(
-                identities
-                    .get((position.1, position.2))
-                    .unwrap()
-                    .unwrap()
-                    .value(),
-                time
-            );
-            assert_eq!(
-                w::Order::decode(executions.get(position).unwrap().unwrap().value()).unwrap(),
-                *order
-            );
-            assert!(
-                book_index
-                    .get((
-                        IndexKind::Book as u8,
-                        book.item_type_id.as_bytes(),
-                        book.currency_id.as_bytes(),
-                        position
-                    ))
-                    .unwrap()
-                    .is_some()
-            );
+            let key = state::entity_key(&row).unwrap();
+            let saved = current.get(key.stored()).unwrap().unwrap();
+            assert_eq!(w::Entity::decode(saved.value()).unwrap(), row);
         }
     }
     println!(
@@ -151,7 +125,7 @@ fn crash_and_verify(
 }
 
 #[test]
-fn unclean_reopen_keeps_the_last_committed_sale_batch() {
+fn unclean_reopen_keeps_the_last_committed_order_batch() {
     let executable = std::env::current_exe().unwrap();
     for mode in [CommitMode::Normal, CommitMode::QuickRepair] {
         let directory = tempfile::tempdir().unwrap();
@@ -182,7 +156,7 @@ fn replica_recovery_benchmark() {
     } else {
         let store = Store::open(&fixture, "recovery-benchmark").unwrap();
         for batch in 64..1_664 {
-            store.apply(&sales(batch), None).unwrap();
+            store.apply(&orders(batch), None).unwrap();
         }
         store.finish("fixture").unwrap();
         "recovery-benchmark".into()
@@ -193,13 +167,13 @@ fn replica_recovery_benchmark() {
         .snapshot()
         .unwrap()
         .read
-        .open_table(EXECUTIONS)
+        .open_table(CURRENT)
         .unwrap()
         .len()
         .unwrap();
     drop(store);
     println!(
-        "fixture bytes={}, executions={rows}, first open={:?}",
+        "fixture bytes={}, orders={rows}, first open={:?}",
         fixture.metadata().unwrap().len(),
         started.elapsed()
     );

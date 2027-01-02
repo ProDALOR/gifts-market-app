@@ -364,7 +364,10 @@ try {
   ]) {
     await page.setViewportSize(viewport);
     await page.waitForTimeout(200);
-    const details = page.locator(".gift-page-details");
+    const details = page.getByRole("dialog", {
+      name: "Gift details",
+      exact: true,
+    });
     assert.ok(await details.isVisible());
     assert.equal(
       await page.getByText("Ask price", { exact: true }).count(),
@@ -422,17 +425,21 @@ try {
     .click();
   assert.equal(salesQueries.length, 0, "closed sales cost no query");
   const sales = page.locator(".detail-sales");
-  const summary = sales.locator("summary");
+  const summary = page.getByRole("button", {
+    name: "Sales history",
+    exact: true,
+  });
+  const attributes = page.getByRole("button", { name: "Details", exact: true });
   await page.setViewportSize({ width: 320, height: 844 });
   await summary.click();
   await sales.getByRole("button", { name: /View sold gift #2 / }).waitFor();
-  assert.equal(await sales.locator(".quote-amount").textContent(), "12.345");
+  assert.equal(await sales.locator(".quote-amount").textContent(), "12.35");
   assert.match(
     await sales.locator(".detail-sale-price small").textContent(),
     /9[.,]87/,
   );
   const exact = sales.getByRole("button", {
-    name: "Gift #2 All time",
+    name: "This gift",
     exact: true,
   });
   assert.equal(await exact.getAttribute("aria-pressed"), "true");
@@ -457,9 +464,14 @@ try {
     await sold.locator(".detail-market").getAttribute("href"),
     "https://getgems.io/history",
   );
-  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("dialog.detail[open]").count(), 1);
+  assert.equal(
+    await sold.locator(".detail-price .quote-amount").textContent(),
+    "12.345",
+  );
+  await page.goBack();
   await sold.waitFor({ state: "hidden" });
-  const olderPage = sales.getByRole("button", { name: "Older" });
+  const olderPage = sales.getByRole("button", { name: "Load more" });
   await olderPage.click();
   await sales.getByText("Sales unavailable").waitFor();
   assert.equal(
@@ -473,8 +485,9 @@ try {
   );
   await sales.getByRole("button", { name: "Retry", exact: true }).click();
   await sales.getByText(/2021/).waitFor();
-  assert.ok(await sales.getByRole("button", { name: "Older" }).isDisabled());
-  await exactSale.click();
+  assert.equal(await olderPage.count(), 0);
+  assert.equal(await exactSale.count(), 2);
+  await exactSale.last().click();
   await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
   assert.equal(
     queries.length,
@@ -484,13 +497,13 @@ try {
   assert.equal(queries.at(-1).params.target.traits.pattern, "historical");
   await page.keyboard.press("Escape");
   await sold.waitFor({ state: "hidden" });
+  await attributes.click();
+  await sales.waitFor({ state: "detached" });
   await summary.click();
-  await sales.locator(".detail-sale").waitFor({ state: "detached" });
-  await summary.click();
-  await sales.getByText("Page 2").waitFor();
+  await sales.getByText(/2021/).waitFor();
   assert.equal(salesQueries.length, 3, "collapsing preserves the page");
   const traits = sales.getByRole("button", {
-    name: "Same model & backdrop Last 30 days",
+    name: "Similar gifts",
     exact: true,
   });
   await traits.click();
@@ -533,7 +546,7 @@ try {
   assert.equal(await sold.locator(".detail-sales, .detail-market").count(), 0);
   await sold.locator('.valuation-summary[aria-busy="false"]').waitFor();
   assert.equal(queries.length, beforeSimilar + 1);
-  await sold.getByRole("button", { name: "Close details" }).click();
+  await sold.getByRole("button", { name: "Back to sales" }).click();
   await sold.waitFor({ state: "hidden" });
   assert.equal(await traits.getAttribute("aria-pressed"), "true");
   await row.focus();
@@ -575,12 +588,11 @@ try {
   assert.deepEqual(salesQueries.at(-1).params.period, firstPeriod);
   await exact.click();
   await sales.getByText(/2021/).waitFor();
-  await sales.getByRole("button", { name: "Newer" }).click();
-  await sales.getByText("Page 1").waitFor();
+  assert.equal(await exactSale.count(), 2);
   await traits.click();
   await sales.getByText("#72", { exact: true }).waitFor();
   await exact.click();
-  await sales.getByText("Page 1").waitFor();
+  assert.equal(await exactSale.count(), 2);
   assert.equal(salesQueries.length, 7, "each filter keeps its own cached page");
   for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 844 });
@@ -608,9 +620,21 @@ try {
     await sales.getByRole("button", { name: /View sold gift #3 / }).count(),
     0,
   );
+  await page.getByRole("button", { name: "Add to favorites" }).click();
+  await page.getByRole("button", { name: "Remove from favorites" }).waitFor();
   const mark = queries.length;
   const startSales = salesQueries.length;
   await anotherGift.click();
+  await page.getByRole("button", { name: "Favorites", exact: true }).click();
+  await page.getByRole("button", { name: "Gift #4", exact: true }).waitFor();
+  await page
+    .getByRole("button", { name: "Remove Gift-4 from favorites" })
+    .click();
+  await page
+    .getByText("Bookmark a gift in its preview to save it here.")
+    .waitFor();
+  await page.getByRole("button", { name: "Recently viewed" }).click();
+  await page.getByRole("button", { name: "Gift #4", exact: true }).waitFor();
   await input.fill("https://not-telegram.test/nft/Gift-42");
   await openGift.click();
   await page
@@ -625,10 +649,9 @@ try {
   assert.equal(queries[mark].params.target.gift, "Gift-42");
   assert.deepEqual(collectionReads, ["/collections/c"]);
   assert.equal(directoryReads, 0, "a gift does not load the market catalog");
-  assert.equal(
-    await page.locator("dialog, .market-shell, .app-navigation").count(),
-    0,
-  );
+  assert.equal(await page.locator(".gift-shell .app-navigation").count(), 1);
+  assert.equal(await page.locator("dialog.detail[open]").count(), 1);
+  assert.equal(await page.locator(".market-results").count(), 0);
   assert.ok(
     !watched.some((type) => ["orders.watch", "catalog.watch"].includes(type)),
   );
@@ -637,11 +660,11 @@ try {
     await page.setViewportSize({ width, height: 844 });
     assert.ok(
       await page
-        .locator(".gift-page")
+        .locator("dialog.detail")
         .evaluate((el) => el.scrollWidth <= el.clientWidth),
     );
   }
-  await page.locator(".detail-sales summary").click();
+  await summary.click();
   await page
     .locator(".detail-sales")
     .getByRole("button", { name: /View sold gift #42 / })
@@ -666,6 +689,9 @@ try {
     ["/collections/c"],
     "Back reuses the same entry",
   );
+  await sales.getByRole("button", { name: /View sold gift #42 / }).waitFor();
+  assert.equal(await summary.getAttribute("aria-pressed"), "true");
+  assert.equal(salesQueries.length, startSales + 1);
   const directories = directoryReads;
   await page.goto(
     `${origin}/?tgWebAppStartParam=market-bids__ci-wrong__gift-Gift-43__currency-XTR`,

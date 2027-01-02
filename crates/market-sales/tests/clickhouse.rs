@@ -322,7 +322,7 @@ async fn verify_workers(archive: Arc<SalesArchive>) -> Result<()> {
         writer.install_snapshot(builder.finish("ready")?)?;
     }
     let stop = CancellationToken::new();
-    let replica = ReplicaRuntime::open_active(root.path(), "test", stop.clone(), archive).await?;
+    let replica = ReplicaRuntime::open(root.path(), "test", stop.clone(), archive).await?;
     let runtime = ReadRuntime::new(replica.reader, 2, stop)?;
     let reads = runtime.handle();
     let query = w::ReadRequest {

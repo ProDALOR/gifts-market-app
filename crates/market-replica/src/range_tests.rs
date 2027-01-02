@@ -548,14 +548,10 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
         ReplicaWriter::open(&directory.path().join("sparse-policy"), "sparse-policy").unwrap();
     let mut builder = writer.begin_snapshot().unwrap();
     builder.append(&catalog()).unwrap();
-    for history in [false, true] {
+    {
         let changes = (0..READ_LIMITS.max_scan_candidates + 2)
             .map(|i| {
-                let mut row = order(
-                    &format!("{}-{i:06}", if history { "h" } else { "a" }),
-                    "1",
-                    history.then_some(i as i64 + 1),
-                );
+                let mut row = order(&format!("a-{i:06}"), "1", None);
                 row.observed_at_ms = i as i64 + 1;
                 upsert(entity(E::Order(row)))
             })
@@ -566,7 +562,7 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
         .install_snapshot(builder.finish("sparse-policy").unwrap())
         .unwrap();
     let reader = writer.reader();
-    for history in [false, true] {
+    {
         let include = |entity: &w::Entity| {
             let id = &state::order(entity).unwrap().id;
             let index = id.split_once('-').unwrap().1.parse::<usize>().unwrap();
@@ -582,7 +578,7 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
             },
         };
         let first = reader
-            .query_range_checked(read(1, history), spec(open()), |_, _| Ok(()), include)
+            .query_range_checked(read(1, false), spec(open()), |_, _| Ok(()), include)
             .unwrap();
         assert!(first.entries.is_empty());
         assert!(
@@ -591,7 +587,7 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
         );
         let second = reader
             .query_range_checked(
-                read(1, history),
+                read(1, false),
                 spec(KeyRange {
                     start: first.range.end.clone(),
                     end: None,

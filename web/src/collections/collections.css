@@ -520,3 +520,42 @@
 .trait-group.shared {
   grid-template-columns: minmax(0, 1fr);
 }
+
+/* Mobile tiles use fixed dark swatches in every palette. */
+@media (max-width: 959px) {
+  .collection-list .collection-tile {
+    color: #f5f1f6;
+  }
+  .collection-list .collection-floor .floor-badge {
+    font-size: 10px;
+    font-weight: 600;
+  }
+  @supports (animation-timeline: scroll(self inline)) {
+    .collection-list:not(:focus-within) {
+      animation: collection-edges linear both;
+      animation-timeline: scroll(self inline);
+    }
+    @keyframes collection-edges {
+      0% {
+        mask-image: linear-gradient(
+          to right,
+          black calc(100% - 14px),
+          transparent
+        );
+      }
+      1%,
+      99% {
+        mask-image: linear-gradient(
+          to right,
+          transparent,
+          black 14px,
+          black calc(100% - 14px),
+          transparent
+        );
+      }
+      100% {
+        mask-image: linear-gradient(to right, transparent, black 14px);
+      }
+    }
+  }
+}

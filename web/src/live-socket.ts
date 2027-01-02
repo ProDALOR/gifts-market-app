@@ -29,6 +29,7 @@ type Subscription = {
   frame: (value: LiveFrame, command: SubscriptionCommand) => void;
   status?: (value: string) => void;
   failures: number;
+  terminal?: boolean;
   retry?: ReturnType<typeof setTimeout>;
 };
 type Pending = {
@@ -43,48 +44,33 @@ type MarketStatus = components["schemas"]["MarketStatus"];
 /** One bounded connection: persistent subscriptions reconnect; one-shot requests fail once. */
 export class LiveSocket {
   private statusListeners = new Set<() => void>();
-  private orderStatus: MarketStatus = "unavailable";
   private availability: Readonly<{
     status: MarketStatus;
     generation: number;
   }> = { status: "unavailable", generation: 0 };
   readonly statusSnapshot = () => this.availability;
-  readonly orderStatusSnapshot = () => this.orderStatus;
-  private publishStatus(status: MarketStatus, orders = status) {
-    if (status === this.availability.status && orders === this.orderStatus)
-      return;
-    if (status !== this.availability.status) {
-      const generation =
-        this.availability.generation +
-        Number(
-          this.availability.status === "available" && status !== "available",
-        );
-      this.availability = { status, generation };
-    }
-    this.orderStatus = orders;
+  private publishStatus(status: MarketStatus) {
+    if (status === this.availability.status) return;
+    const generation =
+      this.availability.generation +
+      Number(this.availability.status === "available");
+    this.availability = { status, generation };
     for (const callback of this.statusListeners) callback();
   }
-  watchStatus(callback: (status: MarketStatus) => void, scope?: "orders") {
-    let previous: MarketStatus | undefined;
-    const notify = () => {
-      const status =
-        scope === "orders" ? this.orderStatus : this.availability.status;
-      if (status === previous) return;
-      previous = status;
-      callback(status);
-    };
+  watchStatus(callback: (status: MarketStatus) => void) {
+    const notify = () => callback(this.availability.status);
     const unsubscribe = this.watchAvailability(notify);
     notify();
     return unsubscribe;
   }
-  readonly watchAvailability = (notify: () => void) => {
+  private watchAvailability(notify: () => void) {
     this.statusListeners.add(notify);
     this.ensureConnected();
     return () => {
       this.statusListeners.delete(notify);
       this.closeIdle();
     };
-  };
+  }
   private listeners = new Map<string, Subscription>();
   private operations = new Map<string, Operation>();
   private pending = new Set<Pending>();
@@ -260,12 +246,18 @@ export class LiveSocket {
     }
   }
   private start(listener: Subscription) {
+    // Status callbacks may add or replace listeners during the open pass.
+    if (listener.wire || listener.retry || listener.terminal) return;
     if (listener.resume) {
       listener.command = listener.resume;
       listener.resume = undefined;
     }
     listener.status?.("Connecting");
-    if (this.listeners.get(listener.command.id) !== listener || !this.opened)
+    if (
+      listener.wire ||
+      this.listeners.get(listener.command.id) !== listener ||
+      !this.opened
+    )
       return;
     const wire = this.id();
     listener.wire = wire;
@@ -273,6 +265,7 @@ export class LiveSocket {
     this.send({ ...listener.command, id: wire });
   }
   private restart(listener: Subscription) {
+    listener.terminal = false;
     this.release(listener);
     if (this.listeners.get(listener.command.id) === listener && this.opened)
       this.start(listener);
@@ -345,7 +338,10 @@ export class LiveSocket {
     );
     for (const operation of pending) operation.finish(error);
     for (const listener of listeners)
-      if (this.listeners.get(listener.command.id) === listener)
+      if (
+        !listener.terminal &&
+        this.listeners.get(listener.command.id) === listener
+      )
         listener.status?.("Reconnecting");
   }
   private connect() {
@@ -376,14 +372,14 @@ export class LiveSocket {
     this.socket = socket;
     this.handshake = setTimeout(() => this.disconnected(socket), 10000);
     for (const listener of this.listeners.values())
-      listener.status?.("Connecting");
+      if (!listener.terminal) listener.status?.("Connecting");
     socket.onopen = () => {
       if (this.socket !== socket) return;
       clearTimeout(this.handshake);
       this.handshake = undefined;
       for (const listener of this.listeners.values()) {
         if (this.socket !== socket) return;
-        if (!listener.retry) this.start(listener);
+        this.start(listener);
       }
       for (const operation of this.pending) {
         if (this.socket !== socket) return;
@@ -401,7 +397,7 @@ export class LiveSocket {
       }
       if (value.type === "market.status") {
         this.failures = 0;
-        this.publishStatus(value.status, value.orders ?? value.status);
+        this.publishStatus(value.status);
         return;
       }
       if (value.type === "command_error") {
@@ -450,11 +446,12 @@ export class LiveSocket {
       }
       if (value.type === "error") {
         this.release(operation, false);
+        operation.terminal = !retryableCode(value.error.code);
         operation.frame(
           { ...value, id: operation.command.id },
           operation.command,
         );
-        if (this.socket === socket && retryableCode(value.error.code))
+        if (this.socket === socket && !operation.terminal)
           this.scheduleRetry(operation, value.error.retry_after_ms);
       } else {
         operation.frame(

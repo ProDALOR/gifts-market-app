@@ -1,5 +1,4 @@
 //! Protocol-native, disposable read replica. No hub implementation dependencies.
-mod active_recovery;
 pub mod archive;
 mod entity_changes;
 pub use entity_changes::{ChangeCheckpoint, EntityChange, EntityChanges};
@@ -29,7 +28,6 @@ pub use snapshot_history::{
     SnapshotError, SnapshotHistoryConfig, SnapshotHistoryTask, SnapshotIdentity, SnapshotPolicy,
     SnapshotRead,
 };
-mod pending_history;
 mod persistence;
 mod staging;
 mod state;
@@ -47,7 +45,7 @@ use std::{
     sync::{Arc, Mutex, RwLock, Weak},
     time::{Duration, Instant},
 };
-use storage::{Snapshot, Store};
+use storage::Store;
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -67,8 +65,6 @@ pub struct SyncStatus {
     pub ready: bool,
     pub state: SyncState,
     pub updated_at: Option<i64>,
-    /// Active orders can be live while execution history catches up.
-    pub active_live: bool,
 }
 #[derive(Clone)]
 pub struct ReadResult {
@@ -80,12 +76,12 @@ struct ReplicaView {
     change_sequence: u64,
     revisions: revisions::Revisions,
     state: State,
-    history: Option<Snapshot>,
+    history: Option<archive::RecentSales>,
     cursor: String,
     updated_at: Option<i64>,
 }
 impl ReplicaView {
-    fn execution_snapshot(&self) -> Result<&Snapshot, Status> {
+    fn execution_snapshot(&self) -> Result<&archive::RecentSales, Status> {
         self.history.as_ref().ok_or_else(|| {
             Status::failed_precondition("this snapshot includes only asks and catalog")
         })
@@ -107,7 +103,7 @@ struct PinnedRead {
 }
 
 struct ReadState {
-    published: RwLock<Published>,
+    published: RwLock<Option<Arc<ReplicaView>>>,
     status: watch::Sender<SyncStatus>,
     changed: watch::Sender<u64>,
     views: Arc<SnapshotViews>,
@@ -124,20 +120,9 @@ enum ReadSource {
     Pinned(Arc<PinnedRead>),
 }
 #[derive(Default)]
-struct Published {
-    complete: Option<Arc<ReplicaView>>,
-    active: Option<Arc<ReplicaView>>,
-}
-impl Published {
-    fn visible(&self) -> Option<&Arc<ReplicaView>> {
-        self.active.as_ref().or(self.complete.as_ref())
-    }
-}
-#[derive(Default)]
 enum PublicationState {
     #[default]
     Current,
-    Repairing,
     Uncertain,
     UncertainCheckpoint,
     Prepared {
@@ -178,19 +163,13 @@ pub struct ReplicaWriter {
     persistence: Option<persistence::Persistence>,
     #[cfg(test)]
     fail_publish_once: bool,
-    #[cfg(test)]
-    small_index_batches: bool,
     // Keep this last: release writer admission after database/publication handles.
     // The lock file itself is never renamed or deleted with a database generation.
     _directory_lock: std::fs::File,
 }
 struct CachedManifest {
     change_sequence: Option<u64>,
-    blocks: ManifestBlocks,
-}
-enum ManifestBlocks {
-    Current(Vec<w::SnapshotBlock>),
-    Complete(Arc<[w::SnapshotBlock]>),
+    blocks: Arc<[w::SnapshotBlock]>,
 }
 impl ReplicaWriter {
     pub fn open(directory: &Path, source: &str) -> Result<Self, Status> {
@@ -221,17 +200,17 @@ impl ReplicaWriter {
         let store = Store::open_checked(&path, source, check)?;
         check()?;
         staging::discard_interrupted(directory, check)?;
-        let history = store.snapshot()?;
-        let storage::Checkpoint { cursor, updated_at } = history.checkpoint()?;
+        let snapshot = store.snapshot()?;
+        let storage::Checkpoint { cursor, updated_at } = snapshot.checkpoint()?;
         let mut sync_manifest = None;
         let published = if cursor.is_empty() {
             None
         } else {
-            let restored = history.restore_with_manifest(check)?;
+            let restored = snapshot.restore_with_manifest(check)?;
             let state = restored.state;
             sync_manifest = restored.current_blocks.map(|blocks| CachedManifest {
                 change_sequence: Some(0),
-                blocks: ManifestBlocks::Current(blocks),
+                blocks: blocks.into(),
             });
             let started = std::time::Instant::now();
             tracing::info!("rebuilding replica revision indexes");
@@ -244,7 +223,7 @@ impl ReplicaWriter {
                 change_sequence: 0,
                 revisions,
                 state,
-                history: Some(history),
+                history: Some(Default::default()),
                 cursor,
                 updated_at,
             }))
@@ -259,16 +238,12 @@ impl ReplicaWriter {
                 SyncState::Starting
             },
             updated_at,
-            active_live: false,
         });
         let (changed, _) = watch::channel(0);
         let replica = ReplicaReader {
             archive_fence: Default::default(),
             source: ReadSource::Live(Arc::new(ReadState {
-                published: RwLock::new(Published {
-                    complete: published,
-                    active: None,
-                }),
+                published: RwLock::new(published),
                 status,
                 changed,
                 views: Default::default(),
@@ -291,8 +266,6 @@ impl ReplicaWriter {
             persistence: None,
             #[cfg(test)]
             fail_publish_once: false,
-            #[cfg(test)]
-            small_index_batches: false,
             _directory_lock: directory_lock,
         })
     }
@@ -321,7 +294,7 @@ impl ReplicaReader {
             .ok_or_else(|| Status::unavailable("market replica is loading"))
     }
 
-    /// Pin the visible view, including an active Watch projection during archive repair.
+    /// Pin the latest view if the initial synchronization has completed.
     pub fn snapshot_if_published(&self) -> Result<Option<Self>, Status> {
         match self.source {
             ReadSource::Pinned(_) => {
@@ -427,20 +400,6 @@ impl ReplicaReader {
             .published
             .read()
             .map_err(storage::failure)?
-            .visible()
-            .cloned())
-    }
-    fn complete_view(&self) -> Result<Option<Arc<ReplicaView>>, Status> {
-        self.check_cancelled()?;
-        if let ReadSource::Pinned(pinned) = &self.source {
-            return Ok(Some(pinned.view.clone()));
-        }
-        Ok(self
-            .live_state()
-            .published
-            .read()
-            .map_err(storage::failure)?
-            .complete
             .clone())
     }
     fn notify_changed(&self) {
@@ -493,18 +452,12 @@ impl ReplicaWriter {
             self.publish_prepared(availability)?;
             return Ok(cursor);
         }
-        if matches!(
-            self.publication,
-            PublicationState::Uncertain | PublicationState::Repairing
-        ) {
+        if matches!(self.publication, PublicationState::Uncertain) {
             self.store.recover_repair()?;
-            if matches!(self.publication, PublicationState::Repairing) {
-                self.publication = PublicationState::Current;
-            }
         }
-        let history = self.store.snapshot()?;
-        let checkpoint = history.checkpoint()?;
-        let previous = self.reader.complete_view()?;
+        let snapshot = self.store.snapshot()?;
+        let checkpoint = snapshot.checkpoint()?;
+        let previous = self.reader.published_view()?;
         if previous.is_none() && checkpoint.cursor.is_empty() {
             self.publication = PublicationState::Current;
             return Ok(checkpoint.cursor);
@@ -517,7 +470,7 @@ impl ReplicaWriter {
                 self.publication = PublicationState::Current;
             } else {
                 let availability = self.reader.status().state;
-                self.publish_sync_checkpoint(history, checkpoint, previous, availability)?;
+                self.publish_sync_checkpoint(checkpoint, previous, availability)?;
             }
             return Ok(cursor);
         }
@@ -527,9 +480,9 @@ impl ReplicaWriter {
                 .is_none_or(|previous| previous.cursor != checkpoint.cursor)
         {
             let cursor = checkpoint.cursor.clone();
-            let state = history.state()?;
+            let state = snapshot.state()?;
             let availability = self.reader.status().state;
-            self.install_state(history, state, checkpoint, availability)?;
+            self.install_state(Default::default(), state, checkpoint, availability)?;
             return Ok(cursor);
         }
         Ok(checkpoint.cursor)
@@ -580,35 +533,23 @@ impl ReplicaWriter {
         &mut self,
         check: impl Fn() -> Result<(), Status>,
     ) -> Result<Arc<[w::SnapshotBlock]>, Status> {
-        let view = self.reader.complete_view()?;
+        let view = self.reader.published_view()?;
         let change_sequence = view.as_ref().map(|view| view.change_sequence);
         let cached = self
             .sync_manifest
             .as_ref()
             .filter(|cached| cached.change_sequence == change_sequence);
-        let blocks: Arc<[w::SnapshotBlock]> = match cached.map(|cached| &cached.blocks) {
-            Some(ManifestBlocks::Complete(blocks)) => return Ok(blocks.clone()),
-            Some(ManifestBlocks::Current(blocks)) => {
-                let mut blocks = blocks.clone();
-                if self.reader.archive().is_none() {
-                    blocks.extend(self.store.snapshot()?.execution_blocks(true, check)?);
-                }
-                blocks.into()
-            }
-            None if self.reader.archive().is_some() => self
-                .store
-                .snapshot()?
-                .current_manifest(view.as_deref().map(|view| &view.state), check)?
-                .into(),
-            None => self
-                .store
-                .snapshot()?
-                .blocks_with_state(view.as_deref().map(|view| &view.state), check)?
-                .into(),
-        };
+        if let Some(cached) = cached {
+            return Ok(cached.blocks.clone());
+        }
+        let blocks: Arc<[w::SnapshotBlock]> = self
+            .store
+            .snapshot()?
+            .current_manifest(view.as_deref().map(|view| &view.state), check)?
+            .into();
         self.sync_manifest = Some(CachedManifest {
             change_sequence,
-            blocks: ManifestBlocks::Complete(blocks.clone()),
+            blocks: blocks.clone(),
         });
         Ok(blocks)
     }
@@ -618,7 +559,7 @@ impl ReplicaWriter {
         check: &impl Fn() -> Result<(), Status>,
     ) -> Result<(), Status> {
         self.finish_persistence()?;
-        let previous = self.reader.complete_view()?;
+        let previous = self.reader.published_view()?;
         check()?;
         if let Err(error) = self.store.apply(std::iter::empty(), Some(cursor)) {
             if error.commit_attempted {
@@ -627,19 +568,23 @@ impl ReplicaWriter {
             return Err(error.status);
         }
         self.publication = PublicationState::UncertainCheckpoint;
-        let history = self.store.snapshot()?;
-        let checkpoint = history.checkpoint()?;
-        self.publish_sync_checkpoint(history, checkpoint, previous, self.watch_availability())
+        let snapshot = self.store.snapshot()?;
+        let checkpoint = snapshot.checkpoint()?;
+        self.publish_sync_checkpoint(checkpoint, previous, self.watch_availability())
     }
     fn publish_sync_checkpoint(
         &mut self,
-        history: Snapshot,
         checkpoint: storage::Checkpoint,
         previous: Option<Arc<ReplicaView>>,
         availability: SyncState,
     ) -> Result<(), Status> {
         let Some(previous) = previous else {
-            return self.install_state(history, State::default(), checkpoint, availability);
+            return self.install_state(
+                Default::default(),
+                State::default(),
+                checkpoint,
+                availability,
+            );
         };
         self.reader.expire();
         let view = Arc::new(ReplicaView {
@@ -649,7 +594,7 @@ impl ReplicaWriter {
                 .change_sequence
                 .checked_add(1)
                 .expect("change sequence exhausted"),
-            history: Some(history),
+            history: previous.history.clone(),
             cursor: checkpoint.cursor,
             updated_at: checkpoint.updated_at,
         });
@@ -658,61 +603,14 @@ impl ReplicaWriter {
     fn repair_base(&self) -> Result<State, Status> {
         Ok(self
             .reader
-            .complete_view()?
+            .published_view()?
             .map(|base| base.state.clone())
             .unwrap_or_default())
     }
-    fn publish_repair(&mut self, state: State) -> Result<(), Status> {
-        let history = self.store.snapshot()?;
-        let checkpoint = history.checkpoint()?;
-        self.install_state(history, state, checkpoint, self.watch_availability())
-    }
-    fn begin_active_repair(
-        &mut self,
-        staged: &Snapshot,
-        replace: &std::collections::BTreeSet<market_hub_protocol::sync_blocks::BlockId>,
-        cursor: String,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<(storage::SnapshotRepair, active_recovery::ActiveRecovery), Status> {
-        self.finish_persistence()?;
-        let previous = self.reader.complete_view()?;
-        let base = previous
-            .as_ref()
-            .map_or_else(State::default, |view| view.state.clone());
-        self.publication = PublicationState::Repairing;
-        let repair = self
-            .store
-            .begin_snapshot_repair(staged, replace, base, check)?;
-        let active = active_recovery::ActiveRecovery::new(
-            self.reader(),
-            previous.as_deref(),
-            repair.state.clone(),
-            repair.previous.clone(),
-            cursor,
-            check,
-        )?;
-        Ok((repair, active))
-    }
-    fn finish_active_repair(
-        &mut self,
-        repair: storage::SnapshotRepair,
-        snapshot: &PreparedSnapshot,
-        replace: &std::collections::BTreeSet<market_hub_protocol::sync_blocks::BlockId>,
-        cursor: &str,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        self.validate_snapshot_owner(snapshot)?;
-        let staged = snapshot.store.snapshot()?;
-        self.publication = PublicationState::Uncertain;
-        let state = self.store.finish_snapshot_repair(
-            repair,
-            &staged,
-            replace,
-            cursor,
-            &snapshot.verified_days,
-            check,
-        )?;
-        self.publish_repair(state)
+    fn publish_repair(&mut self, state: State, sales: archive::RecentSales) -> Result<(), Status> {
+        let snapshot = self.store.snapshot()?;
+        let checkpoint = snapshot.checkpoint()?;
+        self.install_state(sales, state, checkpoint, self.watch_availability())
     }
     fn repair_snapshot(
         &mut self,
@@ -728,15 +626,10 @@ impl ReplicaWriter {
         // reconciles it before issuing another Watch request.
         self.publication = PublicationState::Uncertain;
         let base = self.repair_base()?;
-        let state = self.store.repair_snapshot(
-            &staged,
-            replace,
-            cursor,
-            base,
-            &snapshot.verified_days,
-            check,
-        )?;
-        self.publish_repair(state)
+        let state = self
+            .store
+            .repair_snapshot(&staged, replace, cursor, base, check)?;
+        self.publish_repair(state, std::mem::take(&mut snapshot.sales))
     }
 
     fn validate_snapshot_owner(&self, snapshot: &PreparedSnapshot) -> Result<(), Status> {
@@ -758,7 +651,7 @@ impl ReplicaWriter {
         let replace = self
             .store
             .snapshot()?
-            .blocks_with_state(Some(&base), || Ok(()))?
+            .current_manifest(Some(&base), || Ok(()))?
             .into_iter()
             .map(|block| {
                 market_hub_protocol::sync_blocks::BlockId::try_from(
@@ -774,9 +667,6 @@ impl ReplicaWriter {
 impl ReplicaWriter {
     pub fn mark(&self, state: SyncState) {
         if self.reader.live_state().status.send_if_modified(|status| {
-            if status.active_live && state == SyncState::Live {
-                return false;
-            }
             if status.state == state {
                 return false;
             }
@@ -791,14 +681,14 @@ impl ReplicaWriter {
     }
     #[cfg(test)]
     fn install(&mut self, store: Store) -> Result<(), Status> {
-        let history = store.snapshot()?;
-        let checkpoint = history.checkpoint()?;
-        let state = history.state()?;
-        self.install_state(history, state, checkpoint, SyncState::Live)
+        let snapshot = store.snapshot()?;
+        let checkpoint = snapshot.checkpoint()?;
+        let state = snapshot.state()?;
+        self.install_state(Default::default(), state, checkpoint, SyncState::Live)
     }
     fn install_state(
         &mut self,
-        history: Snapshot,
+        history: archive::RecentSales,
         state: State,
         checkpoint: storage::Checkpoint,
         availability: SyncState,
@@ -808,12 +698,12 @@ impl ReplicaWriter {
     }
     fn replacement_view(
         &self,
-        history: Snapshot,
+        history: archive::RecentSales,
         state: State,
         checkpoint: storage::Checkpoint,
     ) -> Arc<ReplicaView> {
         self.reader.expire();
-        let previous = self.reader.complete_view().ok().flatten();
+        let previous = self.reader.published_view().ok().flatten();
         let revisions = revisions::Revisions::replaced(previous.as_deref(), &state);
         Arc::new(ReplicaView {
             change_sequence: previous.map_or(0, |previous| {
@@ -884,28 +774,23 @@ impl ReplicaWriter {
             self.resume_cursor()?;
         }
         self.reader.expire();
-        let previous = self.complete_view()?;
+        let previous = self.reader.view()?;
         if last.cursor == previous.cursor && batches.iter().all(|batch| batch.changes.is_empty()) {
             self.mark(self.watch_availability());
             return Ok(());
         }
         let weight = persistence::Persistence::weight(&batches)?;
-        let previous = if wait_for_persistence
+        if wait_for_persistence
             && self
                 .persistence
                 .as_ref()
                 .is_some_and(|persistence| !persistence.has_capacity(weight))
         {
             self.wait_for_persistence_capacity(weight)?;
-            // Waiting can merge a durable base into the same logical view.
-            self.complete_view()?
-        } else {
-            previous
-        };
+        }
         let changes = || batches.iter().flat_map(|batch| &batch.changes);
         let mut state = previous.state.clone();
-        let mut transitions = (!self.reader.live_state().status.borrow().active_live
-            && self.activity_observation != ActivityObservation::ResetPending
+        let mut transitions = (self.activity_observation != ActivityObservation::ResetPending
             && self.reader.observations.entity_changes.0.receiver_count() > 0)
             .then(entity_changes::Changes::default);
         if let Some(transitions) = &mut transitions {
@@ -918,17 +803,7 @@ impl ReplicaWriter {
         if self.persistence.is_none() {
             self.persistence = Some(persistence::Persistence::new(self.store.clone())?);
         }
-        let sequence = self
-            .persistence
-            .as_ref()
-            .expect("persistence")
-            .next_sequence()?;
-        let external = self.reader.archive().is_some();
-        let (history, history_changed) = if external {
-            previous.execution_snapshot()?.with_recent(changes())
-        } else {
-            previous.execution_snapshot()?.stage(sequence, changes())?
-        };
+        let (history, history_changed) = previous.execution_snapshot()?.with_recent(changes())?;
         let revisions =
             previous
                 .revisions
@@ -946,7 +821,7 @@ impl ReplicaWriter {
             updated_at: Some(now()),
         });
         let mut batches = batches.into_owned();
-        if external && history_changed {
+        if history_changed {
             archive::keep_active_mutations(&mut batches)?;
         }
         self.persistence
@@ -996,44 +871,11 @@ impl ReplicaWriter {
     }
 
     fn storage_completed(&mut self, completed: persistence::Completed) -> Result<(), Status> {
-        let base = match &completed.snapshot {
-            Ok(base) => base,
-            Err(error) => {
-                self.publication = PublicationState::Uncertain;
-                self.mark(SyncState::Stale);
-                tracing::error!(%error,"replica background persistence failed");
-                return Err(error.clone());
-            }
-        };
-        if let PublicationState::Prepared { view, .. } = &mut self.publication {
-            *view = Arc::new(ReplicaView {
-                history: Some(
-                    view.execution_snapshot()?
-                        .persisted(base, completed.sequence)?,
-                ),
-                ..view.as_ref().clone()
-            });
-        } else if matches!(self.publication, PublicationState::Current) {
-            let previous = self.complete_view()?;
-            let view = Arc::new(ReplicaView {
-                history: Some(
-                    previous
-                        .execution_snapshot()?
-                        .persisted(base, completed.sequence)?,
-                ),
-                ..previous.as_ref().clone()
-            });
-            let old = self
-                .reader
-                .live_state()
-                .published
-                .write()
-                .map_err(storage::failure)?
-                .complete
-                .replace(view);
-            drop(old);
-        }
-        Ok(())
+        completed.result.inspect_err(|error| {
+            self.publication = PublicationState::Uncertain;
+            self.mark(SyncState::Stale);
+            tracing::error!(%error,"replica background persistence failed");
+        })
     }
     fn poll_persistence(&mut self) -> Result<(), Status> {
         while let Some(completed) = self
@@ -1067,12 +909,9 @@ impl ReplicaWriter {
     ) -> Result<(), Status> {
         // Arc retention does not copy state. Retry this exact view and its scoped
         // revisions if publication fails, instead of rebuilding the dataset.
-        // With external sales there is no intermediate active projection.
         // Pin the catalog here so Feed cannot skip journal events while rebasing.
         let changes = Some(
-            if self.reader.archive().is_some()
-                && self.reader.observations.entity_changes.0.receiver_count() > 0
-            {
+            if self.reader.observations.entity_changes.0.receiver_count() > 0 {
                 EntityChanges::baseline(&view)
             } else {
                 EntityChanges::Reset {
@@ -1112,28 +951,24 @@ impl ReplicaWriter {
             return Err(Status::unavailable("test publication failure"));
         }
         let updated_at = view.updated_at;
-        let (old, projected) = {
+        let old = {
             let mut published = self
                 .reader
                 .live_state()
                 .published
                 .write()
                 .map_err(storage::failure)?;
-            (published.complete.replace(view), published.active.is_some())
+            published.replace(view)
         };
         let changes = changes.take();
         self.publication = PublicationState::Current;
         self.sync_manifest = None;
-        if projected {
-            return Ok(());
-        }
         let mut availability_changed = false;
         self.reader.live_state().status.send_if_modified(|old| {
             let status = SyncStatus {
                 ready: true,
                 state: availability,
                 updated_at,
-                active_live: false,
             };
             availability_changed = old.ready != status.ready || old.state != status.state;
             if *old == status {
@@ -1160,11 +995,6 @@ impl ReplicaWriter {
         // Readers must not wait on the retirement of the previous roots.
         drop(old);
         Ok(())
-    }
-    fn complete_view(&self) -> Result<Arc<ReplicaView>, Status> {
-        self.reader
-            .complete_view()?
-            .ok_or_else(|| Status::unavailable("market replica is loading"))
     }
 }
 

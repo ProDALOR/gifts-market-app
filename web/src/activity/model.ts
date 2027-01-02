@@ -124,23 +124,45 @@ export function activityTab(
   );
 }
 
+/** Compare decimal quotes exactly, even when a change is below display precision. */
 export function priceDirection(event: ActivityEvent) {
   if (!event.previous_price) return undefined;
-  const compare = (a: string, b: string) => {
-    const [wholeA, decimalA = ""] = a.split(".");
-    const [wholeB, decimalB = ""] = b.split(".");
-    return (
-      wholeA.length - wholeB.length ||
-      (wholeA === wholeB ? 0 : wholeA < wholeB ? -1 : 1) ||
-      (decimalA === decimalB ? 0 : decimalA < decimalB ? -1 : 1)
-    );
-  };
-  return compare(event.order.price, event.previous_price) < 0 ? "down" : "up";
+  const [a, fractionA = ""] = event.order.price.split(".");
+  const [b, fractionB = ""] = event.previous_price.split(".");
+  if (a.length !== b.length) return a.length < b.length ? "down" : "up";
+  if (a !== b) return a < b ? "down" : "up";
+  const digits = Math.max(fractionA.length, fractionB.length);
+  const left = fractionA.padEnd(digits, "0");
+  const right = fractionB.padEnd(digits, "0");
+  if (left !== right) return left < right ? "down" : "up";
+}
+
+/** Change from the previous quote, independent of the valuation comparison. */
+export function priceChangePercent(event: ActivityEvent) {
+  const valid = (value: string) =>
+    value.length <= 80 && /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value);
+  if (
+    !event.previous_price ||
+    !valid(event.previous_price) ||
+    !valid(event.order.price)
+  )
+    return undefined;
+  const [a, fractionA = ""] = event.order.price.split(".");
+  const [b, fractionB = ""] = event.previous_price.split(".");
+  const digits = Math.max(fractionA.length, fractionB.length);
+  const current = BigInt(a + fractionA.padEnd(digits, "0"));
+  const previous = BigInt(b + fractionB.padEnd(digits, "0"));
+  if (!previous || current === previous) return undefined;
+  const delta = current > previous ? current - previous : previous - current;
+  const tenths = (delta * 1000n + previous / 2n) / previous;
+  if (tenths === 0n) return "<0.1%";
+  if (tenths > 99999n) return ">9999%";
+  return discountNumber.format(Number(tenths) / 10) + "%";
 }
 
 export function activityLabel(event: ActivityEvent): string {
   const direction = priceDirection(event);
-  if (event.kind === "repriced")
+  if (event.kind === "repriced" && direction)
     return direction === "down" ? "Price cut" : "Price raised";
   if (event.kind === "bid_changed" && direction)
     return direction === "down" ? "Bid lowered" : "Bid raised";

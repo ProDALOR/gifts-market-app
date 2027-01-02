@@ -162,9 +162,9 @@ pub(crate) fn registration(id: &str) -> Option<&'static Registration> {
 }
 impl Registration {
     #[cfg(test)]
-    pub(crate) fn for_test<S: Strategy<Output = crate::FloorValuation>>() -> Self
+    pub(crate) fn for_test<S>() -> Self
     where
-        S: Default,
+        S: Strategy<Output = crate::FloorValuation> + Default,
     {
         Self {
             metadata: StrategyMetadata::of::<S>(),

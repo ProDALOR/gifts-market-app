@@ -113,14 +113,7 @@ async fn feed_watch(
     };
     let mut initial = true;
     loop {
-        let page = watch.current();
-        // Share event references; the blocking encoder borrows all order and valuation fields.
-        let page = market_feed::FeedPage {
-            include_valuation: page.include_valuation,
-            events: page.events.clone(),
-            cursor: page.cursor,
-            more: page.more,
-        };
+        let page = watch.shared_page();
         let key = context.key.clone();
         let rates = market.rates.snapshot();
         let encoded = market.encode_response(move |writer| {
@@ -363,12 +356,13 @@ async fn data_watch(
         Ok(value) => value,
         Err(end) => return end,
     };
-    let mut initial = Some(initial);
+    // The actor already acknowledged the initial order snapshot. Catalog
+    // subscriptions start with the current value of their receiver.
+    let mut initial = (!matches!(initial, DataUpdate::Connecting)).then_some(initial);
     let mut previous = None;
     let mut epoch: Option<market_actors::ReadRevision> = None;
     let mut sequence = 0u64;
     loop {
-        let first = initial.is_some();
         let update = initial
             .take()
             .unwrap_or_else(|| updates.borrow_and_update().clone());
@@ -437,10 +431,6 @@ async fn data_watch(
             if delivered.is_err() || terminal {
                 return end(delivered);
             }
-        }
-        // The seed is caller-specific. Consume the receiver's current value before waiting.
-        if first {
-            continue;
         }
         let changed = tokio::select! { biased; _ = context.cancel.cancelled() => return End::Cancelled, result = updates.changed() => result };
         if changed.is_err() {

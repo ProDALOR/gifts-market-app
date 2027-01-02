@@ -38,13 +38,25 @@ fn one_owned_record_serves_all_buttons_without_nested_tokens() {
     let raw = gift_reply(&reports);
     let destinations = controls(&raw);
     assert!(destinations.len() > 5);
+    assert!(
+        destinations
+            .iter()
+            .all(|callback| callback.to_string().len() <= 64)
+    );
     assert!(destinations.iter().all(|c| c.id == destinations[0].id));
     assert_eq!(
         reports.0.len(),
         1,
         "rendering buttons stores one view, not action destinations"
     );
-    let bound = reports.reply(7, raw.clone());
+    let input = raw.clone();
+    let original_html = input.rich_html.as_ref().unwrap().as_ptr();
+    let bound = reports.reply(7, input);
+    assert_eq!(
+        original_html,
+        bound.rich_html.as_ref().unwrap().as_ptr(),
+        "the first creator binds without rebuilding HTML"
+    );
     assert_eq!(
         reports.0.len(),
         1,
@@ -81,10 +93,11 @@ fn one_owned_record_serves_all_buttons_without_nested_tokens() {
         "a new sender gets an independent owner record"
     );
     assert_ne!(other[0].id, destinations[0].id);
-    assert!(Arc::ptr_eq(
-        &entry.state,
-        &reports.0.get(other[0].id).unwrap().state
-    ));
+    assert!(
+        entry
+            .state
+            .same_view(&reports.0.get(other[0].id).unwrap().state)
+    );
     assert_eq!(
         reports
             .parse(&event(7, other[0].to_string()), &[])
@@ -248,7 +261,7 @@ fn portfolio_buttons_share_one_target_and_keep_absolute_pages_and_private_refres
 }
 #[test]
 fn legacy_inline_tokens_unowned_reports_eviction_and_restart_fail_closed() {
-    let reports = Reports(Cache::new("r", 1));
+    let reports = Reports(Cache::new(1));
     let unowned = gift_reply(&reports);
     let first = controls(&unowned)[0];
     assert_eq!(

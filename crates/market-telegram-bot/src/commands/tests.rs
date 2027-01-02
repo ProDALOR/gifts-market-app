@@ -255,9 +255,8 @@ fn report_icons_keep_custom_emoji_fallbacks_and_one_artwork_reference() {
         !html.contains("<img"),
         "only the transport adds the single large artwork"
     );
-    let views = cache::Cache::new("t", 256);
-    let token = views.insert(views::View::initial(shared_report.clone()).unwrap());
-    let id = u64::from_str_radix(std::str::from_utf8(&token[2..]).unwrap(), 16).unwrap();
+    let views = cache::Cache::new(256);
+    let id = views.insert(views::View::initial(shared_report.clone()).unwrap());
     let restored = views.get(id).unwrap();
     assert!(Arc::ptr_eq(&shared_report.icons, &restored.report.icons));
     assert!(
@@ -270,24 +269,9 @@ fn report_icons_keep_custom_emoji_fallbacks_and_one_artwork_reference() {
     );
 }
 #[test]
-fn callback_cache_is_bounded_and_tokens_expire_without_sliding_their_deadline() {
-    let views = cache::Cache::new("t", 256);
-    let token = views.insert(report_view());
-    assert!(token.len() <= 64);
-    let event = Event::Callback {
-        id: 1,
-        user_id: 42,
-        data: token,
-        target: CallbackTarget::Inline(InlineMessageId::Standard {
-            dc_id: 2,
-            id: 1,
-            access_hash: 1,
-        }),
-    };
-    let Event::Callback { data, .. } = event else {
-        panic!()
-    };
-    let id = interactions::callback_id(std::str::from_utf8(&data[2..]).unwrap()).unwrap();
+fn callback_cache_evicts_old_reports_and_rejects_malformed_controls() {
+    let views = cache::Cache::new(256);
+    let id = views.insert(report_view());
     assert!(views.get(id).is_some());
     for _ in 0..256 {
         views.insert(report_view());
@@ -1292,16 +1276,14 @@ async fn send_live_rich_preview_to_authorized_recipient() {
                 .into_iter()
                 .collect();
             let mut patterns = std::collections::BTreeMap::new();
-            if let (Some(cover), Some(id)) = (
-                current.report.artwork,
+            if let (Some(document), Some(id)) = (
+                current.report.artwork.and_then(|cover| cover.pattern),
                 current
                     .report
                     .gift()
                     .and_then(|g| g.traits.pattern.as_ref()),
             ) {
-                if let Some(document) = cover.pattern {
-                    patterns.insert(id.clone(), document);
-                }
+                patterns.insert(id.clone(), document);
             }
             reply.artwork = Some(gallery::order_cells(
                 &result.data,

@@ -30,18 +30,11 @@ fn fixture(name: &str) -> Vec<w::Change> {
             item.name = name.into();
         }
     }
-    rows.extend([
-        upsert(entity(w::entity::Entity::Order(order(
-            &format!("{name}-ask"),
-            "1",
-            None,
-        )))),
-        upsert(entity(w::entity::Entity::Order(order(
-            &format!("{name}-sale"),
-            "2",
-            Some(10),
-        )))),
-    ]);
+    rows.push(upsert(entity(w::entity::Entity::Order(order(
+        &format!("{name}-ask"),
+        "1",
+        None,
+    )))));
     rows
 }
 
@@ -54,18 +47,11 @@ fn install(writer: &mut ReplicaWriter, name: &str) {
 
 fn verify(reader: &ReplicaReader, name: &str, cursor: &str, price: &str) {
     let view = reader.view().unwrap();
-    let checkpoint = view.execution_snapshot().unwrap().checkpoint().unwrap();
     assert_eq!(view.cursor, cursor);
-    assert_eq!(checkpoint.cursor, cursor);
-    assert_eq!(checkpoint.updated_at, view.updated_at);
-    assert!(checkpoint.updated_at.is_some());
+    assert!(view.updated_at.is_some());
     let asks = reader.read(read(1, false)).unwrap();
     assert_eq!(ids(&asks.page), [format!("{name}-ask")]);
     assert_eq!(order_entity(&asks.page.entities[0]).unwrap().price, price);
-    assert_eq!(
-        ids(&reader.read(read(0, true)).unwrap().page),
-        [format!("{name}-sale")]
-    );
     let Some(w::entity::Entity::ItemType(item)) =
         view.state.get(crate::types::EntityKind::ItemType, "gift")
     else {
@@ -153,7 +139,7 @@ fn directory_writer_lock_survives_repairs_and_needs_no_stale_cleanup() {
 }
 
 #[test]
-fn concurrent_readers_observe_matching_catalog_orders_history_and_checkpoint() {
+fn concurrent_readers_observe_matching_catalog_orders_and_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let mut writer = ReplicaWriter::open(directory.path(), "concurrent-replacement").unwrap();
     install(&mut writer, "generation-0");
@@ -272,7 +258,7 @@ fn initial_promotion_crashes_reopen_either_empty_or_fully_indexed() {
                         },
                     )
                     .unwrap();
-                assert_eq!(ids(&sales.page), ["new-sale"]);
+                assert!(sales.page.entities.is_empty());
             }
             writer
                 .apply(w::Batch {
@@ -359,7 +345,7 @@ fn crash_child() {
             Ok(())
         };
         writer
-            .install_initial_snapshot(&snapshot, "new-cursor", None, &check)
+            .install_initial_snapshot(&snapshot, "new-cursor", &check)
             .unwrap();
         panic!("expected to exit at initial promotion");
     }
@@ -385,7 +371,7 @@ fn crash_child() {
         let replace = store
             .snapshot()
             .unwrap()
-            .blocks(|| Ok(()))
+            .current_manifest(None, || Ok(()))
             .unwrap()
             .into_iter()
             .map(|block| BlockId::try_from(block.id.as_ref().unwrap()).unwrap())

@@ -1494,6 +1494,7 @@ try {
     );
     assert.equal(await page.locator(".portfolio-card").count(), 0);
     // An empty inventory is different from a filtered portfolio with no matches.
+    const beforeEmptyInventory = pageReads.length;
     report = state(8, 0, 2);
     send(peer, {
       type: "portfolio.snapshot",
@@ -1528,6 +1529,7 @@ try {
         .isVisible(),
       true,
     );
+    assert.equal(pageReads.length, beforeEmptyInventory, "empty inventory needs no page request");
     report.inventory.complete = false;
     send(peer, {
       type: "portfolio.snapshot",

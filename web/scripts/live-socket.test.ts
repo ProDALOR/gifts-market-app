@@ -626,41 +626,19 @@ test("a successful status-only connection resets reconnect backoff", (t) => {
   stop();
 });
 
-test("asks and bids keep their own availability through history recovery and reconnect", (t) => {
+test("duplicate market status frames do not restart consumers", (t) => {
   const { Socket, live } = setup(t);
-  const history: string[] = [];
-  const orders: string[] = [];
-  const stopHistory = live.watchStatus((status) => history.push(status));
-  const stopOrders = live.watchStatus(
-    (status) => orders.push(status),
-    "orders",
-  );
+  const states: string[] = [];
+  const stop = live.watchStatus((status) => states.push(status));
   const socket = Socket.all[0];
   socket.open();
-  socket.receive({ type: "market.status", status: "delayed" });
-  socket.receive({
-    type: "market.status",
-    status: "delayed",
-    orders: "available",
-  });
-  assert.equal(history.at(-1), "delayed");
-  assert.equal(orders.at(-1), "available");
-  socket.receive({ type: "market.status", status: "available" });
+  for (const status of ["delayed", "delayed", "available", "available"]) {
+    socket.receive({ type: "market.status", status });
+  }
   socket.close();
-  assert.deepEqual(history, [
-    "unavailable",
-    "delayed",
-    "available",
-    "unavailable",
-  ]);
-  assert.deepEqual(orders, [
-    "unavailable",
-    "delayed",
-    "available",
-    "unavailable",
-  ]);
-  stopHistory();
-  stopOrders();
+  assert.deepEqual(states, ["unavailable", "delayed", "available", "unavailable"]);
+  assert.equal(live.statusSnapshot().generation, 1);
+  stop();
 });
 
 test("a market interruption invalidates old estimates through recovery without extra requests", async (t) => {
@@ -985,4 +963,46 @@ test("retry hints survive transport reconnects and broken sequences respect canc
   stop();
   t.mock.timers.tick(5000);
   assert.equal(second.commands("catalog.watch").length, 1);
+});
+
+test("listeners created by an open callback receive one wire ID and release it once", (t) => {
+  const { live, Socket } = setup(t);
+  let nested: (() => void) | undefined;
+  const stop = live.subscribe(
+    catalog(),
+    () => {},
+    () => {
+      if (Socket.all[0]?.readyState === Socket.OPEN && !nested)
+        nested = live.subscribe(catalog("nested"), () => {});
+    },
+  );
+  const socket = Socket.all[0];
+  socket.open();
+  assert.equal(socket.commands("catalog.watch").length, 2);
+  nested!();
+  stop();
+  assert.equal(socket.commands("cancel").length, 2);
+});
+
+test("unrelated reconnects never replay rejected filters until the user changes them", (t) => {
+  const { live, Socket } = setup(t);
+  const stop = live.subscribe(catalog(), () => {});
+  const other = live.subscribe(catalog("healthy"), () => {});
+  const first = Socket.all[0];
+  first.open();
+  first.receive({
+    type: "error",
+    id: first.sent[0].id,
+    error: { code: "invalid_query", message: "Invalid filter" },
+  });
+  first.close();
+  t.mock.timers.tick(1000);
+  const second = Socket.all[1];
+  second.open();
+  assert.equal(second.sent.length, 1);
+  live.update({ ...catalog(), collection_ids: ["valid"] });
+  assert.equal(second.sent.length, 2);
+  assert.deepEqual(second.sent[1].collection_ids, ["valid"]);
+  stop();
+  other();
 });

@@ -1,8 +1,7 @@
 use crate::{
     AttributeMatch, ReadOptions,
     state::{self, Key, State},
-    storage,
-    types::{EntityKind, IndexKind, IndexTerm, Leaf, OrderMode, Sort},
+    types::{EntityKind, OrderMode, Sort},
 };
 use market_hub_protocol::wire as w;
 use prost::Message;
@@ -393,87 +392,6 @@ impl Filter {
             }
         }
         Ok(true)
-    }
-    pub fn index(&self) -> Result<Option<IndexTerm>, Status> {
-        if let Some(scope) = &self.scope {
-            for (id, predicate) in scope
-                .attributes
-                .iter()
-                .filter(|_| scope.attribute_match == AttributeMatch::Value)
-            {
-                if let Some(Leaf { path, value }) = necessary(&mut vec![id.clone()], predicate)? {
-                    return Ok(Some(IndexTerm {
-                        kind: IndexKind::Attribute,
-                        path,
-                        value,
-                    }));
-                }
-            }
-            if let (Some(item), Some(currency)) = (&scope.item_type_id, &scope.currency_id) {
-                return Ok(Some(IndexTerm {
-                    kind: IndexKind::Book,
-                    path: item.as_bytes().to_vec(),
-                    value: currency.as_bytes().to_vec(),
-                }));
-            }
-            if let Some(item) = &scope.item_type_id {
-                return Ok(Some(IndexTerm {
-                    kind: IndexKind::ItemType,
-                    path: vec![],
-                    value: item.as_bytes().to_vec(),
-                }));
-            }
-            if let Some(venue) = &scope.venue_id {
-                return Ok(Some(IndexTerm {
-                    kind: IndexKind::Venue,
-                    path: vec![],
-                    value: venue.as_bytes().to_vec(),
-                }));
-            }
-        }
-        Ok(None)
-    }
-}
-fn necessary(
-    path: &mut Vec<String>,
-    predicate: &w::AttributePredicate,
-) -> Result<Option<Leaf>, Status> {
-    use w::attribute_predicate::Predicate as P;
-    match &predicate.predicate {
-        Some(P::Eq(value)) => {
-            let mut facts = BTreeSet::new();
-            storage::leaves(path, value, &mut facts)?;
-            Ok(facts.into_iter().next())
-        }
-        Some(P::OneOf(values)) if values.values.len() == 1 => {
-            let mut facts = BTreeSet::new();
-            storage::leaves(path, &values.values[0], &mut facts)?;
-            Ok(facts.into_iter().next())
-        }
-        Some(P::Object(object)) => {
-            for (id, p) in &object.fields {
-                path.push(id.clone());
-                let found = necessary(path, p)?;
-                path.pop();
-                if found.is_some() {
-                    return Ok(found);
-                }
-            }
-            Ok(None)
-        }
-        Some(P::Contains(p)) if p.min_count.unwrap_or(1) > 0 => match &p.predicate {
-            Some(p) => necessary(path, p),
-            None => Ok(None),
-        },
-        Some(P::AllOf(values)) => {
-            for p in &values.predicates {
-                if let Some(found) = necessary(path, p)? {
-                    return Ok(Some(found));
-                }
-            }
-            Ok(None)
-        }
-        _ => Ok(None),
     }
 }
 fn compare(a: &w::AttributeValue, b: &w::AttributeValue) -> Option<std::cmp::Ordering> {

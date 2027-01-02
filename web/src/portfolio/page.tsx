@@ -22,6 +22,7 @@ import {
 } from "../app/navigation";
 import { portfolioUser } from "../app/routes";
 import { useCatalog } from "../catalog/use-catalog";
+import { previewCollections } from "../catalog/controller";
 import {
   AllCollectionsButton,
   CollectionRail,
@@ -348,18 +349,13 @@ function PortfolioView({
   const visible = useCallback(
     (start: number, end: number, anchor = start) => {
       rows.setVisibleRange(start, end, anchor);
-      const ids = [
-        ...new Set(
-          [
-            ...items.slice(Math.max(start, anchor), end),
-            ...items.slice(start, Math.max(start, anchor)),
-          ].flatMap((item) =>
-            item?.attributes ? [item.attributes.collection_id] : [],
-          ),
+      setPreviewIds(
+        previewCollections(
+          start,
+          end,
+          anchor,
+          (i) => items[i]?.attributes?.collection_id,
         ),
-      ];
-      setPreviewIds((old) =>
-        JSON.stringify(old) === JSON.stringify(ids) ? old : ids,
       );
     },
     [items, rows.setVisibleRange],

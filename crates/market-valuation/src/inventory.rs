@@ -711,7 +711,6 @@ mod scaling_tests {
                     ),
                 ]
                 .into(),
-                ..Default::default()
             })));
             for model in 0..MODELS {
                 let mut change = crate::gift_floor::tests::ask(

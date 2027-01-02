@@ -71,7 +71,7 @@ The latest visible anchor is remembered for reconnects without restarting health
 
 Each connection receives a `market.status` message initially and when availability changes, for example `{type:"market.status",status:"available"}`. Status is `available` when normal market updates are available, `delayed` when previously received data can still be served, or `unavailable` when market data is not available. This message has no operation ID and does not advance order sequences. Unchanged availability does not produce duplicate status messages. A connected socket does not itself establish market availability.
 
-When `market.status` reports `status:"delayed"` and `orders:"available"`, asks, bids and Feed can still serve live data. They use `orders` when present and fall back to `status`. Sales use `status`. The app reads older executions from ClickHouse.
+The status describes the live market. A ClickHouse outage can affect Sales and sales-based calculations independently. The affected operation reports the error.
 
 Valuation reports contain `evaluated_at`, `stale` and typed strategy results with calculation evidence and static contract revisions. `stale` describes delayed inputs at evaluation time. Clients should also react to current availability: after a delay or connection loss, treat a previously displayed estimate as potentially outdated until a fresh evaluation succeeds. A response to a request started before the interruption remains potentially outdated even if it arrives after recovery. Calculation time is not an assertion about when every underlying listing changed. Status changes do not require automatically issuing valuations.
 

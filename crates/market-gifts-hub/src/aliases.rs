@@ -628,8 +628,7 @@ mod typed_errors {
             catalog.collection(&"@name:Missing".into()),
             Err(AliasError::UnknownCollection)
         );
-        let mut filters: GiftFilters = GiftFilters::new("unused".into(), "GRAM".into());
-        filters.collection_id = None;
+        let mut filters: GiftFilters = GiftFilters::all_collections("GRAM".into());
         filters.patterns = vec!["@name:Crown".into()];
         assert_eq!(
             catalog.filters(&filters),

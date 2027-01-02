@@ -55,7 +55,6 @@ fn fixture() -> w::Page {
                 namespace: "tg.slug".into(),
                 id: slug.into(),
             }],
-            ..Default::default()
         }));
         for (prefix, mode, price) in [
             (

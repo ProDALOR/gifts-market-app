@@ -1,6 +1,7 @@
 //! Storage startup/upgrade regression tests, always against temporary databases.
-use super::schema::RANKS_READY;
 use super::*;
+use crate::Sort;
+use redb::TableHandle;
 
 use crate::test_support::{entity, order, upsert};
 use w::entity::Entity as E;
@@ -45,46 +46,35 @@ fn clean_validation_reads_committed_schema_without_waiting_for_writer() {
 }
 
 #[test]
-fn pre_upgrade_and_downgraded_replicas_require_resync_without_mutating_saved_rows() {
-    const OLD_RANKS: TableDefinition<RankedExecution<'static>, ()> =
-        TableDefinition::new("execution_ranks_v1");
-    for keep_current_marker in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("replica.redb");
+fn existing_active_database_ignores_old_execution_payloads_and_keeps_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.redb");
+    let old: TableDefinition<(i64, &str, &str), &[u8]> = TableDefinition::new("executions");
+    {
         let store = Store::open(&path, "source").unwrap();
-        let rows = [
-            upsert(entity(E::Order(order("ask", "2", None)))),
-            upsert(entity(E::Order(order("sale", "3", Some(100))))),
-        ];
-        store.apply(&rows, Some("saved")).unwrap();
-        let tx = store.0.begin_write().unwrap();
-        if !keep_current_marker {
-            tx.open_table(META).unwrap().remove(RANKS_READY).unwrap();
-            tx.delete_table(SORTED).unwrap();
-        }
-        tx.open_table(OLD_RANKS).unwrap();
+        store
+            .apply(
+                &[upsert(entity(E::Order(order("ask", "2", None))))],
+                Some("live"),
+            )
+            .unwrap();
+        let tx = store.begin_write().unwrap();
+        // An unreadable old payload must never be decoded or reindexed.
+        tx.open_table(old)
+            .unwrap()
+            .insert((1, "venue", "sale"), b"invalid".as_slice())
+            .unwrap();
         tx.commit().unwrap();
-        drop(store);
-
-        let error = Store::open(&path, "source").err().unwrap();
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-        assert!(
-            error
-                .message()
-                .contains("move replica.redb aside and resync")
-        );
-        let db = Database::open(&path).unwrap();
-        let saved = db.begin_read().unwrap();
-        let meta = saved.open_table(META).unwrap();
-        assert_eq!(value(&meta, "cursor").unwrap(), b"saved");
-        assert_eq!(
-            meta.get(RANKS_READY).unwrap().is_some(),
-            keep_current_marker
-        );
-        assert!(saved.open_table(OLD_RANKS).is_ok());
-        assert_eq!(saved.open_table(CURRENT).unwrap().len().unwrap(), 1);
-        assert_eq!(saved.open_table(EXECUTIONS).unwrap().len().unwrap(), 1);
     }
+    let store = Store::open(&path, "source").unwrap();
+    assert_eq!(store.cursor().unwrap(), "live");
+    assert_eq!(store.state().unwrap().range(None, None).count(), 1);
+    let read = store.0.begin_read().unwrap();
+    let table = read.open_table(old).unwrap();
+    assert_eq!(
+        table.get((1, "venue", "sale")).unwrap().unwrap().value(),
+        b"invalid"
+    );
 }
 
 #[test]
@@ -159,16 +149,7 @@ fn restore_rejects_identity_mismatch_and_invalid_active_order() {
 
 #[test]
 fn startup_rejects_missing_identity_or_primary_tables_without_adopting_checkpoint() {
-    for missing in [
-        "metadata",
-        "source",
-        "empty_source",
-        "current",
-        "executions",
-        "identities",
-        "index",
-        "execution_ranks_v2",
-    ] {
+    for missing in ["metadata", "source", "empty_source", "current"] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("replica.redb");
         let store = Store::open(&path, "source").unwrap();
@@ -197,18 +178,6 @@ fn startup_rejects_missing_identity_or_primary_tables_without_adopting_checkpoin
             }
             "current" => {
                 tx.delete_table(CURRENT).unwrap();
-            }
-            "executions" => {
-                tx.delete_table(EXECUTIONS).unwrap();
-            }
-            "identities" => {
-                tx.delete_table(IDENTITIES).unwrap();
-            }
-            "index" => {
-                tx.delete_table(INDEX).unwrap();
-            }
-            "execution_ranks_v2" => {
-                tx.delete_table(SORTED).unwrap();
             }
             _ => unreachable!(),
         }
@@ -304,32 +273,6 @@ fn restore_uses_one_pinned_transaction_for_rows_and_checkpoint() {
     assert_eq!(
         state::order(current.entity(&key).unwrap()).unwrap().price,
         "9"
-    );
-}
-
-#[test]
-fn current_schema_rejects_an_incompatible_rank_table() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("replica.redb");
-    let store = Store::open(&path, "source").unwrap();
-    let incompatible = TableDefinition::<u64, u64>::new(SORTED.name());
-    let tx = store.0.begin_write().unwrap();
-    tx.delete_table(SORTED).unwrap();
-    tx.open_table(incompatible).unwrap().insert(1, 2).unwrap();
-    tx.commit().unwrap();
-    drop(store);
-    assert!(Store::open(&path, "source").is_err());
-    let db = Database::create(&path).unwrap();
-    assert_eq!(
-        db.begin_read()
-            .unwrap()
-            .open_table(incompatible)
-            .unwrap()
-            .get(1)
-            .unwrap()
-            .unwrap()
-            .value(),
-        2
     );
 }
 

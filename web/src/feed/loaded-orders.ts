@@ -33,7 +33,7 @@ export class LoadedOrders {
   coveredRange(key: string) {
     return this.coverage.containing(key);
   }
-  merge(view: Result, requested?: OrderRange) {
+  merge(view: Result, requested?: OrderRange, live?: OrderRange) {
     const { start, end } = view.range;
     // A limited baseline certifies only its returned coverage. Retain rows
     // beyond it, but reopen the interval before the next cached row.
@@ -49,13 +49,23 @@ export class LoadedOrders {
     const moved: Entry[] = [];
     const added: Entry[] = [];
     const removed: { order: Entry; index: number }[] = [];
-    const incoming = view.data.map((row) => {
+    const incoming: Entry[] = [];
+    for (const row of view.data) {
       const old = this.identities.get(orderKey(row));
+      // A page can still contain the former rank of a listing now in the
+      // live window. Keep that newer row in place without merging the watch twice.
+      if (
+        live &&
+        old &&
+        (live.start === null || old.key >= live.start) &&
+        (live.end === null || old.key < live.end)
+      )
+        continue;
       if (!old) added.push(row);
       else if (old.key < (start ?? "") || (end !== null && old.key >= end))
         moved.push(old);
-      return old && sameValue(old, row) ? old : row;
-    });
+      incoming.push(old && sameValue(old, row) ? old : row);
+    }
     if (
       last - first !== incoming.length ||
       incoming.some((row, i) => row !== this.rows[first + i])

@@ -12,6 +12,8 @@ import {
   interestingRows,
   activitySnapshotKey,
   activityLabel,
+  priceChangePercent,
+  priceDirection,
   normalizeActivityFilters,
 } from "../src/activity/model.ts";
 import type { ActivityEvent, ActivityPage } from "../src/activity/model.ts";
@@ -653,4 +655,50 @@ test("burst headers only combine adjacent events in the same scope and direction
   assert.equal("expanded" in grown[0] && grown[0].expanded, true);
   assert.equal(activityLabel(drops[0]), "Price cut");
   assert.equal(activityLabel(increase), "Price raised");
+});
+
+test("overlapping feed pages cannot keep requesting the same boundary or duplicate queued rows", async () => {
+  const s = setup();
+  s.send("feed.snapshot", page([5, 6], 6, true));
+  s.controller.setPaused(true);
+  s.send("feed.events", page([6, 7, 7, 8], 8));
+  assert.equal(s.controller.getSnapshot().pendingCount, 2);
+  const read = s.controller.loadMore();
+  s.requests[0].resolve(page([5], 8, true));
+  await read;
+  await s.controller.loadMore();
+  assert.equal(s.requests.length, 1);
+  assert.equal(s.controller.getSnapshot().hasMore, false);
+  s.controller.setPaused(false);
+  assert.deepEqual(
+    s.controller.getSnapshot().events.map((e) => e.id),
+    [8, 7, 6, 5].map(cursor),
+  );
+  s.controller.stop();
+});
+
+test("Feed separates a reprice from the estimate, using exact decimal quotes", () => {
+  const reprice = (previous: string, current: string): ActivityEvent => ({
+    ...event(1),
+    kind: "repriced",
+    previous_price: previous,
+    order: { ...event(1).order, price: current },
+  });
+  const cut = reprice("12.50", "8");
+  assert.equal(priceDirection(cut), "down");
+  assert.equal(priceChangePercent(cut), "36%");
+  assert.equal(discount(cut)?.text, "−20%");
+  assert.equal(
+    priceChangePercent(reprice("17500000.5", "12345678.1234")),
+    "29.5%",
+  );
+  const increase = reprice("9007199254740992.01", "9007199254740992.02");
+  assert.equal(priceDirection(increase), "up");
+  assert.equal(priceChangePercent(increase), "<0.1%");
+  assert.equal(priceChangePercent(reprice("1", "2000")), ">9999%");
+  assert.equal(priceDirection(reprice("8.0", "8.00")), undefined);
+  assert.equal(activityLabel(reprice("8.0", "8.00")), "Repriced");
+  assert.equal(priceChangePercent(reprice("0", "8")), undefined);
+  assert.equal(priceChangePercent(reprice("2", "?")), undefined);
+  assert.equal(priceChangePercent(event(1)), undefined);
 });

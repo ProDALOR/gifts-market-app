@@ -18,6 +18,7 @@ mod journal;
 mod sync;
 pub(crate) use sync::SyncDownload;
 pub struct SnapshotBuilder {
+    pub(crate) sales: crate::archive::RecentSales,
     store: Store,
     file: Arc<StagingFile>,
     state: Option<State>,
@@ -33,8 +34,14 @@ pub(crate) struct BuildTimings {
     pub db_wait: Duration,
     pub db_write: Duration,
     pub db_commit: Duration,
-    pub history_payload: Duration,
-    pub history_indexes: Duration,
+}
+impl BuildTimings {
+    fn record_write(&mut self, timings: storage::WriteTimings) {
+        self.transactions += 1;
+        self.db_wait += timings.wait;
+        self.db_write += timings.write;
+        self.db_commit += timings.commit;
+    }
 }
 #[cfg(test)]
 pub(crate) struct Replayed {
@@ -43,13 +50,12 @@ pub(crate) struct Replayed {
 }
 /// An opaque, finalized snapshot that only `ReplicaWriter` can publish.
 pub struct PreparedSnapshot {
+    pub(crate) sales: crate::archive::RecentSales,
     pub(crate) store: Store,
     _file: Arc<StagingFile>,
     #[cfg(test)]
     pub(crate) timings: BuildTimings,
     pub(crate) owner: Arc<()>,
-    pub(crate) verified_days: Vec<(i64, market_hub_protocol::sync_blocks::DayCacheRow)>,
-    pub(crate) initial_indexed: bool,
     lease: Option<SnapshotLease>,
 }
 /// A temporary journal; writes seal at handoff and reads drain the remaining live tail.
@@ -159,6 +165,7 @@ impl SnapshotBuilder {
             store,
             file,
             state: Some(State::default()),
+            sales: Default::default(),
             timings: BuildTimings::default(),
         })
     }
@@ -186,7 +193,7 @@ impl SnapshotBuilder {
         if result.is_err() {
             self.state = None;
         }
-        self.record_write(result?);
+        self.timings.record_write(result?);
         Ok(())
     }
 
@@ -204,23 +211,13 @@ impl SnapshotBuilder {
         let mut state = self.state.take().ok_or_else(failed_builder)?;
         let started = Instant::now();
         state.apply(changes.clone())?;
+        self.sales = self.sales.with_recent(changes.clone().into_iter())?.0;
         let state_time = started.elapsed();
         let applied = self.store.apply(changes, None)?;
         self.state = Some(state);
         self.timings.state += state_time;
-        self.record_apply(applied);
+        self.timings.record_write(applied);
         Ok(())
-    }
-    fn record_apply(&mut self, applied: storage::Applied) {
-        self.record_write(applied.timings);
-    }
-    fn record_write(&mut self, timings: storage::WriteTimings) {
-        self.timings.transactions += 1;
-        self.timings.db_wait += timings.wait;
-        self.timings.db_write += timings.write;
-        self.timings.db_commit += timings.commit;
-        self.timings.history_payload += timings.history_payload;
-        self.timings.history_indexes += timings.history_indexes;
     }
     #[cfg(test)]
     pub fn replay(&mut self, position: u64) -> Result<Option<String>, Status> {
@@ -288,23 +285,18 @@ impl SnapshotBuilder {
             self.lease.journal.close()?;
         }
         let finalizing = self.store.finish(cursor)?;
-        self.timings.transactions += 1;
-        self.timings.db_wait += finalizing.wait;
-        self.timings.db_write += finalizing.write;
-        self.timings.db_commit += finalizing.commit;
-        self.timings.history_indexes += finalizing.history_indexes;
+        self.timings.record_write(finalizing);
         self.prepare()
     }
     pub(crate) fn prepare(self) -> Result<PreparedSnapshot, Status> {
         self.state.ok_or_else(failed_builder)?;
         Ok(PreparedSnapshot {
+            sales: self.sales,
             store: self.store,
             _file: self.file,
             #[cfg(test)]
             timings: self.timings,
             owner: self.owner,
-            verified_days: Vec::new(),
-            initial_indexed: false,
             lease: Some(self.lease),
         })
     }
@@ -553,12 +545,10 @@ mod tests {
                 Some(1),
             ))))])
             .unwrap();
-        // RAM accepts execution removal, while storage rejects changing immutable history.
+        builder.store.fail_commit_once(false);
         let rejected = upsert(entity(w::entity::Entity::Order(order("new", "2", None))));
         let conflict = upsert(entity(w::entity::Entity::Order(order(
-            "sale",
-            "3",
-            Some(1),
+            "another", "3", None,
         ))));
         assert!(builder.append(&[rejected, conflict]).is_err());
         assert!(builder.state.is_none());
@@ -756,15 +746,14 @@ mod tests {
             .price,
             "128"
         );
-        assert_eq!(
+        assert!(
             restored
                 .reader()
                 .read(read(0, true))
                 .unwrap()
                 .page
                 .entities
-                .len(),
-            1
+                .is_empty()
         );
     }
     #[test]
@@ -888,7 +877,7 @@ mod isolated_journal_tests {
         assert!(journal.0.store.range(0, 1, 1024).unwrap().is_empty());
     }
     #[test]
-    fn execution_indexes_are_complete_before_a_durable_snapshot_is_exposed() {
+    fn fixture_sales_are_visible_in_memory_but_never_stored() {
         let directory = tempfile::tempdir().unwrap();
         let mut writer = ReplicaWriter::open(directory.path(), "indexes").unwrap();
         let mut builder = writer.begin_snapshot().unwrap();
@@ -933,7 +922,7 @@ mod isolated_journal_tests {
                 .page
                 .entities
                 .len(),
-            9
+            0
         );
     }
 }

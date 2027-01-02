@@ -225,17 +225,15 @@ impl FeedTask {
                     for change in changes.iter() {
                         if let Some(w::entity::Entity::ItemType(item)) =
                             change.before.as_ref().and_then(|row| row.entity.as_ref())
+                            && self.collections.remove(&item.id)
                         {
-                            if self.collections.remove(&item.id) {
-                                removed.insert(item.id.clone());
-                            }
+                            removed.insert(item.id.clone());
                         }
                         if let Some(w::entity::Entity::ItemType(item)) =
                             change.after.as_ref().and_then(|row| row.entity.as_ref())
+                            && market_gifts_hub::is_gift(item)
                         {
-                            if market_gifts_hub::is_gift(item) {
-                                self.collections.insert(item.id.clone());
-                            }
+                            self.collections.insert(item.id.clone());
                         }
                     }
                     // Project outside the history lock. No media or valuation in ingestion.
@@ -474,6 +472,9 @@ impl FeedHandle {
         Ok(FeedWatch {
             handle: self.clone(),
             interesting,
+            // On the initial page "more" points backwards. Only a forward
+            // resume can have unread events at the head.
+            pending_read: query.after.is_some() && current.more,
             query,
             current,
             changed,
@@ -485,6 +486,7 @@ pub struct FeedWatch {
     handle: FeedHandle,
     query: FeedQuery,
     current: Arc<FeedPage>,
+    pending_read: bool,
     interesting: Option<(Arc<interesting::InterestingRefresh>, tokio::time::Instant)>,
     changed: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -492,6 +494,9 @@ pub struct FeedWatch {
 impl FeedWatch {
     pub fn current(&self) -> &FeedPage {
         &self.current
+    }
+    pub fn shared_page(&self) -> Arc<FeedPage> {
+        self.current.clone()
     }
     async fn coalesce(&self) -> Result<(), FeedError> {
         tokio::select! {biased;
@@ -520,29 +525,27 @@ impl FeedWatch {
                 }
             }
         }
-        // Bound empty checkpoint traffic as well as event bursts; drain paged backlog immediately.
-        if !self.current.more {
-            self.coalesce().await?;
-        }
         loop {
-            // Read before waiting and acknowledge before reading: setup/cancellation cannot lose events.
+            if !self.pending_read {
+                tokio::select! { biased;
+                    _ = self.handle.0.stopped.cancelled() => return Err(FeedError::Stopped),
+                    result = self.changed.changed() => result.map_err(|_| FeedError::Stopped)?,
+                }
+                // changed() acknowledges the notification. Cancellation during
+                // coalescing or readiness must leave the read owed to our caller.
+                self.pending_read = true;
+                self.coalesce().await?;
+            }
             self.changed.borrow_and_update();
             let page = self
                 .handle
                 .page(&self.query, Some(self.current.cursor))
                 .await?;
-            let emit = page.cursor != self.current.cursor || !page.events.is_empty();
-            if emit {
+            self.pending_read = page.more;
+            if page.cursor != self.current.cursor || !page.events.is_empty() {
                 self.current = Arc::new(page);
                 return Ok(&self.current);
             }
-            tokio::select! {biased;
-                _=self.handle.0.stopped.cancelled()=>return Err(FeedError::Stopped),
-                result=self.changed.changed()=>result.map_err(|_|FeedError::Stopped)?,
-            }
-            // Coalesce progress checkpoints and bursts; cancellation keeps the next read pending
-            // because every invocation reads before acknowledging another notification.
-            self.coalesce().await?;
         }
     }
 }

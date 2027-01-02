@@ -39,13 +39,13 @@ export function FloorValue({
         </span>
       ) : (
         <span
-          className={`attribute-floor-missing${error ? " floor-load-error" : ""}`}
+          className="attribute-floor-missing"
           aria-label={
             error ? `${label} could not be loaded` : `${label} unavailable`
           }
           title={error || undefined}
         >
-          {error ? "!" : "—"}
+          —
         </span>
       )}
     </span>

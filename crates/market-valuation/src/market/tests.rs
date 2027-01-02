@@ -560,9 +560,12 @@ async fn execution_strategies_share_one_external_scan_without_local_sales() {
         ) -> Result<Vec<w::Order>, tonic::Status> {
             assert_eq!(query.scope.item_type_id.as_deref(), Some("gift"));
             assert!(query.period.is_some());
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(["5", "15", "100"]
+            let scan = self.0.fetch_add(1, Ordering::Relaxed);
+            // Simulate a late export without advancing the Watch cursor.
+            let prices = ["5", "15", "100", "20"];
+            Ok(prices
                 .into_iter()
+                .take(if scan == 0 { 3 } else { 4 })
                 .enumerate()
                 .map(|(i, price)| {
                     let row = execution(i, price, "2026-01-15T00:00:00Z");
@@ -582,7 +585,7 @@ async fn execution_strategies_share_one_external_scan_without_local_sales() {
     let root = tempfile::tempdir().unwrap();
     std::fs::rename(fixture.path(), root.path().join("active")).unwrap();
     let archive = Arc::new(Archive::default());
-    let runtime = market_replica::ReplicaRuntime::open_active(
+    let runtime = market_replica::ReplicaRuntime::open(
         root.path(),
         "test",
         CancellationToken::new(),
@@ -596,13 +599,11 @@ async fn execution_strategies_share_one_external_scan_without_local_sales() {
     let (handle, task) = ValuationHandle::start(&data.arbiter(), data.reader.executor())
         .await
         .unwrap();
-    let report = handle
-        .query(request(ValuationTarget::Selection {
-            collection_id: "gift".into(),
-            criteria: Default::default(),
-        }))
-        .await
-        .unwrap();
+    let query = request(ValuationTarget::Selection {
+        collection_id: "gift".into(),
+        criteria: Default::default(),
+    });
+    let report = handle.query(query.clone()).await.unwrap();
     let [
         StrategyOutcome::Value(StrategyValuation::AskFloor(ask)),
         StrategyOutcome::Value(StrategyValuation::ExecutionMean(mean)),
@@ -614,7 +615,17 @@ async fn execution_strategies_share_one_external_scan_without_local_sales() {
     assert_eq!(ask.price.value().unwrap().as_str(), "3");
     assert_eq!(mean.price.value().unwrap().as_str(), "40");
     assert_eq!(median.price.value().unwrap().as_str(), "15");
+    assert!(Arc::ptr_eq(
+        &report,
+        &handle.query(query.clone()).await.unwrap()
+    ));
     assert_eq!(archive.0.load(Ordering::Relaxed), 1);
+    crate::test_support::refresh_interval().await;
+    let updated = handle.query(query).await.unwrap();
+    assert_eq!(archive.0.load(Ordering::Relaxed), 2);
+    assert!(
+        matches!(&updated.results[1], StrategyOutcome::Value(StrategyValuation::ExecutionMean(value)) if value.price.value().unwrap().as_str() == "35")
+    );
     task.shutdown().await.unwrap();
     let stop = CancellationToken::new();
     stop.cancel();

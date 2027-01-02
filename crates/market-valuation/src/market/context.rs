@@ -173,7 +173,7 @@ impl<'a> ValuationContext<'a> {
         mut visit: impl FnMut(GiftOrder) -> Result<(), ValuationError>,
     ) -> Result<(), ValuationError> {
         let read = OrderRead::new(query)?;
-        if read.source == OrderSource::History && self.snapshot.history_updates_independently() {
+        if read.source == OrderSource::History {
             // The archive can finish exporting older sales without a new Watch event.
             self.require_periodic_refresh();
         }
@@ -309,140 +309,6 @@ impl<'a> ValuationContext<'a> {
         }
         cache.push_back((input.clone(), result.clone()));
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ExecutionPeriod;
-    use crate::{
-        ResolvedTarget, StrategyInput, gift_floor::tests::book, market::tests::execution,
-        source::ValuationSource,
-    };
-    use market_gifts::Period;
-    use market_hub_protocol::wire as w;
-    use tokio_util::sync::CancellationToken;
-
-    #[tokio::test]
-    async fn sales_reference_and_gift_floor_share_the_delayed_context() {
-        use crate::{GiftFloor, SalesMark, Strategy};
-        let (_dir, writer) = book();
-        let data = crate::test_support::MarketDataService::start(writer.reader(), 2, 1)
-            .await
-            .unwrap();
-        let snapshot = data.reader.snapshot().unwrap();
-        let books = BookCache::default();
-        let currency = "GRAM".into();
-        let target = Arc::new(ResolvedTarget::GiftAttributes(crate::GiftAttributes {
-            collection_id: "gift".into(),
-            traits: market_gifts::GiftTraits {
-                model: Some("m".into()),
-                backdrop: Some("b".into()),
-                pattern: None,
-            },
-            number: None,
-        }));
-        let mut session = ValuationSession::new(&snapshot, &books);
-        session
-            .evaluate(
-                crate::strategy::registration(SalesMark::ID).unwrap(),
-                target.clone(),
-                None,
-                &currency,
-            )
-            .unwrap();
-        let reference = session
-            .context_index(GiftFloor::SNAPSHOT, &currency)
-            .unwrap();
-        let context = session.frames[reference].context.as_ref().unwrap();
-        assert_eq!(context.pairs.borrow().len(), 1);
-        let key = ("gift".into(), "m".into(), "b".into());
-        let sentinel = ValuationError::invalid("reused pair observation");
-        context.pairs.borrow_mut().insert(key, Err(sentinel));
-        let result = session.evaluate(
-            crate::strategy::registration(GiftFloor::ID).unwrap(),
-            target,
-            None,
-            &currency,
-        );
-        assert_eq!(result.unwrap_err().to_string(), "reused pair observation");
-        let observations = session.into_reads(&["gift".into()]).unwrap();
-        assert_eq!(observations.statistics().count(), 1);
-        let stop = CancellationToken::new();
-        stop.cancel();
-        data.task.run(stop).await.unwrap();
-    }
-    #[tokio::test]
-    async fn execution_cache_is_shared_for_equal_inputs_and_scoped_to_selection_and_period() {
-        let (_dir, mut writer) = book();
-        writer
-            .apply(w::Batch {
-                cursor: "executions".into(),
-                changes: (0..3)
-                    .map(|i| execution(i, "10", "2026-01-10T00:00:00Z"))
-                    .collect(),
-            })
-            .unwrap();
-        let reads =
-            market_replica::ReadRuntime::new(writer.reader(), 2, CancellationToken::new()).unwrap();
-        let source = ValuationSource::new(reads.handle());
-        source
-            .prepare(move |snapshot| -> Result<(), ValuationError> {
-                let books = BookCache::default();
-                let currency = "GRAM".into();
-                let context = ValuationContext::new(&snapshot, &currency, &books);
-                let target = Arc::new(ResolvedTarget::Selection {
-                    collection_id: "gift".into(),
-                    criteria: market_gifts::GiftCriteria::default(),
-                });
-                let january = Period {
-                    from: Some("2026-01-01T00:00:00Z".parse().unwrap()),
-                    until: Some("2026-02-01T00:00:00Z".parse().unwrap()),
-                };
-                let input = ExecutionInput::resolve(
-                    target.clone(),
-                    Some(ExecutionPeriod::resolve(Some(&january))?),
-                )?;
-                let first = context.executions(&input)?;
-                let second = context.executions(&input.clone())?;
-                assert!(Arc::ptr_eq(&first, &second));
-                assert_eq!(first.evidence.executions, 3);
-                assert_eq!(first.mean().value().unwrap().as_str(), "10");
-                let february = Period {
-                    from: january.until,
-                    until: Some("2026-03-01T00:00:00Z".parse().unwrap()),
-                };
-                let other_period = ExecutionInput::resolve(
-                    target,
-                    Some(ExecutionPeriod::resolve(Some(&february))?),
-                )?;
-                let later = context.executions(&other_period)?;
-                assert!(!Arc::ptr_eq(&first, &later));
-                assert_eq!(later.evidence.executions, 0);
-                let other_target = Arc::new(ResolvedTarget::Selection {
-                    collection_id: "gift".into(),
-                    criteria: market_gifts::GiftCriteria {
-                        models: vec!["otherm".into()],
-                        ..Default::default()
-                    },
-                });
-                let other_selection = ExecutionInput::resolve(
-                    other_target,
-                    Some(ExecutionPeriod::resolve(Some(&january))?),
-                )?;
-                let other = context.executions(&other_selection)?;
-                assert_eq!(other.evidence.executions, 0);
-                assert!(
-                    Arc::ptr_eq(&first, &context.executions(&input)?),
-                    "alternating batch inputs reuse their earlier scan"
-                );
-                Ok(())
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        reads.shutdown().await;
     }
 }
 
@@ -594,5 +460,139 @@ impl<'a> ValuationSession<'a> {
             }
         }
         Ok(reads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExecutionPeriod;
+    use crate::{
+        ResolvedTarget, StrategyInput, gift_floor::tests::book, market::tests::execution,
+        source::ValuationSource,
+    };
+    use market_gifts::Period;
+    use market_hub_protocol::wire as w;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn sales_reference_and_gift_floor_share_the_delayed_context() {
+        use crate::{GiftFloor, SalesMark, Strategy};
+        let (_dir, writer) = book();
+        let data = crate::test_support::MarketDataService::start(writer.reader(), 2, 1)
+            .await
+            .unwrap();
+        let snapshot = data.reader.snapshot().unwrap();
+        let books = BookCache::default();
+        let currency = "GRAM".into();
+        let target = Arc::new(ResolvedTarget::GiftAttributes(crate::GiftAttributes {
+            collection_id: "gift".into(),
+            traits: market_gifts::GiftTraits {
+                model: Some("m".into()),
+                backdrop: Some("b".into()),
+                pattern: None,
+            },
+            number: None,
+        }));
+        let mut session = ValuationSession::new(&snapshot, &books);
+        session
+            .evaluate(
+                crate::strategy::registration(SalesMark::ID).unwrap(),
+                target.clone(),
+                None,
+                &currency,
+            )
+            .unwrap();
+        let reference = session
+            .context_index(GiftFloor::SNAPSHOT, &currency)
+            .unwrap();
+        let context = session.frames[reference].context.as_ref().unwrap();
+        assert_eq!(context.pairs.borrow().len(), 1);
+        let key = ("gift".into(), "m".into(), "b".into());
+        let sentinel = ValuationError::invalid("reused pair observation");
+        context.pairs.borrow_mut().insert(key, Err(sentinel));
+        let result = session.evaluate(
+            crate::strategy::registration(GiftFloor::ID).unwrap(),
+            target,
+            None,
+            &currency,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "reused pair observation");
+        let observations = session.into_reads(&["gift".into()]).unwrap();
+        assert_eq!(observations.statistics().count(), 1);
+        let stop = CancellationToken::new();
+        stop.cancel();
+        data.task.run(stop).await.unwrap();
+    }
+    #[tokio::test]
+    async fn execution_cache_is_shared_for_equal_inputs_and_scoped_to_selection_and_period() {
+        let (_dir, mut writer) = book();
+        writer
+            .apply(w::Batch {
+                cursor: "executions".into(),
+                changes: (0..3)
+                    .map(|i| execution(i, "10", "2026-01-10T00:00:00Z"))
+                    .collect(),
+            })
+            .unwrap();
+        let reads =
+            market_replica::ReadRuntime::new(writer.reader(), 2, CancellationToken::new()).unwrap();
+        let source = ValuationSource::new(reads.handle());
+        source
+            .prepare(move |snapshot| -> Result<(), ValuationError> {
+                let books = BookCache::default();
+                let currency = "GRAM".into();
+                let context = ValuationContext::new(&snapshot, &currency, &books);
+                let target = Arc::new(ResolvedTarget::Selection {
+                    collection_id: "gift".into(),
+                    criteria: market_gifts::GiftCriteria::default(),
+                });
+                let january = Period {
+                    from: Some("2026-01-01T00:00:00Z".parse().unwrap()),
+                    until: Some("2026-02-01T00:00:00Z".parse().unwrap()),
+                };
+                let input = ExecutionInput::resolve(
+                    target.clone(),
+                    Some(ExecutionPeriod::resolve(Some(&january))?),
+                )?;
+                let first = context.executions(&input)?;
+                let second = context.executions(&input.clone())?;
+                assert!(Arc::ptr_eq(&first, &second));
+                assert_eq!(first.evidence.executions, 3);
+                assert_eq!(first.mean().value().unwrap().as_str(), "10");
+                let february = Period {
+                    from: january.until,
+                    until: Some("2026-03-01T00:00:00Z".parse().unwrap()),
+                };
+                let other_period = ExecutionInput::resolve(
+                    target,
+                    Some(ExecutionPeriod::resolve(Some(&february))?),
+                )?;
+                let later = context.executions(&other_period)?;
+                assert!(!Arc::ptr_eq(&first, &later));
+                assert_eq!(later.evidence.executions, 0);
+                let other_target = Arc::new(ResolvedTarget::Selection {
+                    collection_id: "gift".into(),
+                    criteria: market_gifts::GiftCriteria {
+                        models: vec!["otherm".into()],
+                        ..Default::default()
+                    },
+                });
+                let other_selection = ExecutionInput::resolve(
+                    other_target,
+                    Some(ExecutionPeriod::resolve(Some(&january))?),
+                )?;
+                let other = context.executions(&other_selection)?;
+                assert_eq!(other.evidence.executions, 0);
+                assert!(
+                    Arc::ptr_eq(&first, &context.executions(&input)?),
+                    "alternating batch inputs reuse their earlier scan"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        reads.shutdown().await;
     }
 }

@@ -37,6 +37,28 @@ type CollectionDetails = { collection: Collection; options: Options };
 type Entry = { resource: CatalogResource<CollectionDetails>; used: number };
 export type CatalogMode = "directory" | "collection";
 const COLLECTION_REFRESH_MS = 60_000;
+const MAX_PREVIEWS = 32;
+
+/** Prioritize the visible row over overscan when a grid spans many collections. */
+export function previewCollections(
+  start: number,
+  end: number,
+  anchor: number,
+  collectionAt: (index: number) => string | undefined,
+) {
+  const ids = new Set<string>();
+  const split = Math.max(start, Math.min(anchor, end));
+  for (let i = 0; i < end - start && ids.size < MAX_PREVIEWS; i++) {
+    const index = split + i;
+    const id = collectionAt(index < end ? index : start + index - end);
+    if (id) ids.add(id);
+  }
+  const next = [...ids];
+  return (previous: string[]) =>
+    previous.length === next.length && previous.every((id, i) => id === next[i])
+      ? previous
+      : next;
+}
 export type CatalogDependencies = {
   catalog: typeof catalog;
   collection: typeof collectionCatalog;
@@ -53,7 +75,7 @@ export class CatalogController {
   private previewMaps: Options[] = [];
   private watches = new Map<
     string,
-    { signature: string; stop: () => void; error: string }
+    { ids: string[]; stop: () => void; error: string }
   >();
   private sequence = 0;
   private manifest?: CatalogVersions;
@@ -98,9 +120,7 @@ export class CatalogController {
   }
   getSnapshot = () => this.state;
   peekOptions = (id: string) =>
-    id
-      ? this.collections.get(id)?.resource.value?.options
-      : this.sharedOptions;
+    id ? this.collections.get(id)?.resource.value?.options : this.sharedOptions;
   peekCollection = (id: string) =>
     this.collections.get(id)?.resource.value?.collection;
   subscribe = (listener: () => void) => {
@@ -130,7 +150,7 @@ export class CatalogController {
   /** Reconcile selected and retained collections together before evicting unused options. */
   scope(id: string, previews: readonly string[]) {
     if (this.closed) return;
-    const next = [...new Set(previews.filter(Boolean))].slice(0, 32);
+    const next = [...new Set(previews.filter(Boolean))].slice(0, MAX_PREVIEWS);
     const selectedChanged = this.selectedId !== id;
     const previewsChanged =
       next.length !== this.previewIds.length ||
@@ -150,18 +170,19 @@ export class CatalogController {
         if (entry) entry.used = ++this.sequence;
       }
     }
-    this.updateWatch();
     this.reconcile();
   }
+  private retryWatches() {
+    for (const [id, watch] of this.watches)
+      if (watch.error) this.deps.socket.retry(id);
+  }
   retryCatalog = () => {
-    if (this.liveError)
-      for (const id of this.watches.keys()) this.deps.socket.retry(id);
+    this.retryWatches();
     if (this.directory.error || this.directory.value === undefined)
       this.directory.reload();
   };
   retryOptions = () => {
-    if (this.liveError)
-      for (const id of this.watches.keys()) this.deps.socket.retry(id);
+    this.retryWatches();
     this.collections.get(this.selectedId)?.resource.reload();
     if (this.mode === "directory" && this.directory.error)
       this.directory.reload();
@@ -194,15 +215,10 @@ export class CatalogController {
       return this.selectedId ? [this.selectedId] : [];
     return [
       ...new Set([this.selectedId, ...this.previewIds].filter(Boolean)),
-    ].slice(0, 32);
-  }
-  private capacity() {
-    return Math.max(8, this.wanted().length);
+    ].slice(0, MAX_PREVIEWS);
   }
   private watchError() {
-    return (
-      [...this.watches.values()].find((watch) => watch.error)?.error || ""
-    );
+    return [...this.watches.values()].find((watch) => watch.error)?.error || "";
   }
   private useFallback() {
     if (this.mode !== "directory" || this.closed || this.fallback) return;
@@ -223,10 +239,13 @@ export class CatalogController {
       .filter(([, entry]) => entry.resource.value !== undefined)
       .sort((a, b) => b[1].used - a[1].used)
       .map(([id]) => id);
-    const ids = [...new Set([...this.wanted(), ...retained])]
-      .slice(0, this.capacity())
-      .sort();
-    const count = Math.max(1, Math.ceil(ids.length / 8));
+    const wanted = this.wanted();
+    const remaining = new Set(wanted);
+    for (const id of retained) {
+      if (remaining.size >= 8) break;
+      remaining.add(id);
+    }
+    const count = Math.max(1, Math.ceil(remaining.size / 8));
     for (const [id, watch] of this.watches) {
       const index = id === "catalog" ? 0 : Number(id.slice(8));
       if (index >= count) {
@@ -235,20 +254,35 @@ export class CatalogController {
       }
     }
     this.liveError = this.watchError();
-    for (let i = 0; i < count; i++) {
+    // Keep retained collections on their existing wire. One viewport change
+    // should fill a single vacancy, not shift every sorted batch.
+    const groups = Array.from({ length: count }, (_, i) => {
       const id = i ? `catalog.${i}` : "catalog";
-      const collection_ids = ids.slice(i * 8, i * 8 + 8);
-      const signature = JSON.stringify(collection_ids);
+      const ids =
+        this.watches.get(id)?.ids.filter((key) => remaining.delete(key)) ?? [];
+      return { id, ids };
+    });
+    const additions = remaining.values();
+    for (const { id, ids: collection_ids } of groups) {
+      while (collection_ids.length < 8) {
+        const next = additions.next();
+        if (next.done) break;
+        collection_ids.push(next.value);
+      }
+      collection_ids.sort();
       const command = { type: "catalog.watch" as const, id, collection_ids };
       const watch = this.watches.get(id);
       if (watch) {
-        if (watch.signature !== signature) {
-          watch.signature = signature;
+        if (
+          watch.ids.length !== collection_ids.length ||
+          watch.ids.some((key, i) => key !== collection_ids[i])
+        ) {
+          watch.ids = collection_ids;
           this.deps.socket.update(command);
         }
         continue;
       }
-      const entry = { signature, stop: () => {}, error: "" };
+      const entry = { ids: collection_ids, stop: () => {}, error: "" };
       this.watches.set(id, entry);
       entry.stop = this.deps.socket.subscribe(
         command,
@@ -364,10 +398,7 @@ export class CatalogController {
       (total, [, e]) => total + e.resource.value!.options.size,
       0,
     );
-    while (
-      bounded.length > capacity ||
-      size > (capacity > 8 ? 16000 : 10000)
-    ) {
+    while (bounded.length > capacity || size > (capacity > 8 ? 16000 : 10000)) {
       const index = bounded.findIndex(([id]) => !wanted.has(id));
       if (index < 0) break;
       const [id, entry] = bounded.splice(index, 1)[0];
@@ -387,8 +418,7 @@ export class CatalogController {
         this.types = directory.collections
           .map((row) => {
             const previous = old.get(row.id);
-            return previous &&
-              JSON.stringify(previous) === JSON.stringify(row)
+            return previous && JSON.stringify(previous) === JSON.stringify(row)
               ? previous
               : row;
           })
@@ -422,10 +452,7 @@ export class CatalogController {
         )
           entry.resource.activate(false);
       for (const id of wanted) {
-        if (
-          !focused &&
-          (!allowed || !this.types.some((row) => row.id === id))
-        )
+        if (!focused && (!allowed || !this.types.some((row) => row.id === id)))
           continue;
         const entry = this.entry(id);
         const known = this.manifest?.collections;

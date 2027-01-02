@@ -175,33 +175,22 @@ impl MtProtoActions {
         reply: Option<&Reply>,
     ) -> Option<tl::enums::InputRichMessage> {
         let reply = reply?;
-        let fallback = self.prepare_emojis(reply).await;
-        if fallback.is_none() {
-            return None;
-        }
-        let Some(artwork) = reply.artwork.as_ref().filter(|_| {
-            self.artwork.is_some()
-                && reply
-                    .rich_html
-                    .as_ref()
-                    .is_some_and(|html| html.len() <= 32700)
-        }) else {
-            return fallback;
+        let fallback = self.prepare_emojis(reply).await?;
+        let (Some(artwork), tl::enums::InputRichMessage::Html(html)) = (&reply.artwork, &fallback)
+        else {
+            return Some(fallback);
         };
+        if self.artwork.is_none() || html.html.len() > 32700 {
+            return Some(fallback);
+        }
         match tokio::time::timeout(Duration::from_secs(6), self.photo(artwork)).await {
-            Ok(Ok(photo)) => {
-                let Some(tl::enums::InputRichMessage::Html(html)) = &fallback else {
-                    return fallback;
-                };
-                Some(rich_with_photo(&html.html, photo))
-            }
+            Ok(Ok(photo)) => return Some(rich_with_photo(&html.html, photo)),
             Ok(Err(error)) => {
                 tracing::warn!(
                     document_id = artwork.document().map_or(0, market_media::DocumentId::get),
                     ?error,
                     "Bot artwork preparation failed; sending report without image"
                 );
-                fallback
             }
             Err(_) => {
                 tracing::warn!(
@@ -209,9 +198,9 @@ impl MtProtoActions {
                     timeout_seconds = 6,
                     "Bot artwork preparation timed out; sending report without image"
                 );
-                fallback
             }
         }
+        Some(fallback)
     }
 }
 

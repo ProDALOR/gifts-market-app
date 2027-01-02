@@ -87,9 +87,7 @@ fn startup_restore_benchmark() {
                 Some(current_manifest.as_slice())
             );
             measure("reuse_current_manifest", || {
-                let mut blocks = restored.current_blocks.unwrap();
-                blocks.extend(snapshot.execution_blocks(true, || Ok(())).unwrap());
-                black_box(blocks);
+                black_box(restored.current_blocks.unwrap());
             });
         }
         drop((snapshot, store));

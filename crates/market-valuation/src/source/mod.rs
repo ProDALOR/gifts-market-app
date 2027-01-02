@@ -88,10 +88,6 @@ impl ValuationSource {
     }
 }
 impl ValuationSnapshot {
-    pub(crate) fn history_updates_independently(&self) -> bool {
-        self.reader.history_updates_independently()
-    }
-
     fn new(
         reader: ReplicaReader,
         cancelled: CancellationToken,
@@ -197,7 +193,6 @@ impl ValuationSnapshot {
         let status = self.reader.status();
         Ok(market_gifts::SyncStatus {
             ready: status.ready,
-            active_live: status.active_live,
             state: match status.state {
                 market_replica::SyncState::Starting => market_gifts::SyncState::Starting,
                 market_replica::SyncState::Syncing => market_gifts::SyncState::Syncing,

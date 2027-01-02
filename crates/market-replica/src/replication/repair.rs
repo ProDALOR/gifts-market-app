@@ -20,7 +20,6 @@ impl RepairPlan {
     pub(super) fn new(
         local: &[w::SnapshotBlock],
         remote: w::SnapshotManifest,
-        active_only: bool,
     ) -> Result<Self, Status> {
         if remote.version != sync_blocks::VERSION {
             return Err(Status::failed_precondition(
@@ -28,9 +27,6 @@ impl RepairPlan {
             ));
         }
         let mut remote = by_id(remote.blocks)?;
-        if active_only {
-            remote.retain(|id, _| !matches!(id, BlockId::Executions(_)));
-        }
         let mut plan = Self {
             replace: BTreeSet::new(),
             incoming: BTreeMap::new(),
@@ -41,9 +37,6 @@ impl RepairPlan {
         // need the lookup map because unchanged entries are removed from it.
         for previous in local {
             let id = block_id(previous)?;
-            if active_only && matches!(id, BlockId::Executions(_)) {
-                continue;
-            }
             if remote.get(&id) == Some(previous) {
                 plan.reused = plan.reused.saturating_add(previous.rows);
                 remote.remove(&id);
@@ -59,42 +52,6 @@ impl RepairPlan {
         }
         plan.incoming = remote;
         Ok(plan)
-    }
-
-    #[cfg(test)]
-    pub(super) fn verify(
-        &self,
-        snapshot: &crate::storage::Snapshot,
-        check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<(i64, sync_blocks::DayCacheRow)>, Status> {
-        self.verify_blocks(snapshot.blocks(check)?)
-    }
-
-    pub(super) fn includes_history(&self) -> bool {
-        matches!(
-            self.incoming.keys().next_back(),
-            Some(BlockId::Executions(_))
-        ) || matches!(self.replace.last(), Some(BlockId::Executions(_)))
-    }
-
-    #[cfg(test)]
-    pub(super) fn verify_blocks(
-        &self,
-        blocks: Vec<w::SnapshotBlock>,
-    ) -> Result<Vec<(i64, sync_blocks::DayCacheRow)>, Status> {
-        if !blocks.iter().eq(self.incoming.values()) {
-            return Err(Status::data_loss(
-                "downloaded rows differ from snapshot manifest",
-            ));
-        }
-        Ok(self
-            .incoming
-            .iter()
-            .filter_map(|(id, block)| match id {
-                BlockId::Executions(day) => Some((*day, sync_blocks::day_cache_row(0, block))),
-                _ => None,
-            })
-            .collect())
     }
 }
 
@@ -113,6 +70,9 @@ fn by_id(blocks: Vec<w::SnapshotBlock>) -> Result<BTreeMap<BlockId, w::SnapshotB
             return Err(Status::data_loss("invalid snapshot block digest or size"));
         }
         let id = block_id(&block)?;
+        if matches!(id, BlockId::Executions(_)) {
+            continue;
+        }
         if result.insert(id, block).is_some() {
             return Err(Status::data_loss("duplicate snapshot block"));
         }

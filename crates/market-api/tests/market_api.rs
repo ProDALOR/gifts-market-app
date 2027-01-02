@@ -238,12 +238,28 @@ struct TestMarket {
     jobs: Vec<tokio::task::JoinHandle<Result<(), Status>>>,
     _cancel_on_drop: tokio_util::sync::DropGuard,
 }
+// Historical rows in this fixture arrive through Watch, before export.
+struct EmptyArchive;
+impl market_replica::archive::ExecutionArchive for EmptyArchive {
+    fn read(
+        &self,
+        _: market_replica::archive::ArchiveQuery<'_>,
+        _: &CancellationToken,
+    ) -> Result<Vec<w::Order>, Status> {
+        Ok(Vec::new())
+    }
+}
 impl TestMarket {
     async fn open(directory: &std::path::Path, hub: HubClient) -> Self {
-        let replica = market_replica::ReplicaRuntime::open(directory, "test-source")
-            .await
-            .unwrap();
         let stop = CancellationToken::new();
+        let replica = market_replica::ReplicaRuntime::open(
+            directory,
+            "test-source",
+            stop.clone(),
+            Arc::new(EmptyArchive),
+        )
+        .await
+        .unwrap();
         let history = history::History::start(
             replica.reader.clone(),
             market_valuation::required_snapshot_history()

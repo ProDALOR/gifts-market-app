@@ -53,43 +53,6 @@ fn choice(map: &Aliases, id: i64) -> std::result::Result<String, String> {
         .ok_or_else(|| "Gift trait is missing or ambiguous in the catalog".into())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requested_aliases_preserve_ambiguity_and_cancellation() {
-        let option = |id: &str, alias: i64| w::AttributeOption {
-            id: id.into(),
-            aliases: vec![w::ExternalId {
-                namespace: "tg".into(),
-                id: alias.to_string(),
-            }],
-            ..Default::default()
-        };
-        let token = CancellationToken::new();
-        let map = aliases(
-            [
-                option("a", 1),
-                option("a", 1),
-                option("b", 2),
-                option("c", 2),
-                option("d", 3),
-            ],
-            &[1, 2].into(),
-            &token,
-        )
-        .unwrap();
-        assert_eq!(choice(&map, 1).unwrap(), "a");
-        assert!(choice(&map, 2).is_err());
-        assert!(
-            !map.contains_key(&3),
-            "unrequested aliases are not retained"
-        );
-        token.cancel();
-        assert!(aliases([option("a", 1)], &[1].into(), &token).is_err());
-    }
-}
 impl ValuationSnapshot {
     pub(crate) fn inventory_gifts(
         &self,
@@ -239,5 +202,43 @@ impl ValuationSnapshot {
                 Ok(result)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_aliases_preserve_ambiguity_and_cancellation() {
+        let option = |id: &str, alias: i64| w::AttributeOption {
+            id: id.into(),
+            aliases: vec![w::ExternalId {
+                namespace: "tg".into(),
+                id: alias.to_string(),
+            }],
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let map = aliases(
+            [
+                option("a", 1),
+                option("a", 1),
+                option("b", 2),
+                option("c", 2),
+                option("d", 3),
+            ],
+            &[1, 2].into(),
+            &token,
+        )
+        .unwrap();
+        assert_eq!(choice(&map, 1).unwrap(), "a");
+        assert!(choice(&map, 2).is_err());
+        assert!(
+            !map.contains_key(&3),
+            "unrequested aliases are not retained"
+        );
+        token.cancel();
+        assert!(aliases([option("a", 1)], &[1].into(), &token).is_err());
     }
 }

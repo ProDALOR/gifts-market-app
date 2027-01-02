@@ -275,9 +275,11 @@ export class FloorsController {
     const inFlight = new Set([...this.running.values()].flat());
     if (this.detail) inFlight.add(this.detail.selected);
     while (this.running.size < 2) {
-      const ids = [...this.queued]
-        .filter((id) => this.collections.has(id) && !inFlight.has(id))
-        .slice(0, BATCH_SIZE);
+      const ids: string[] = [];
+      for (const id of this.queued) {
+        if (this.collections.has(id) && !inFlight.has(id)) ids.push(id);
+        if (ids.length === BATCH_SIZE) break;
+      }
       if (!ids.length) break;
       for (const id of ids) {
         this.queued.delete(id);
@@ -318,6 +320,9 @@ export class FloorsController {
         result && "error" in result
           ? result.error.message
           : "Invalid catalog floor results",
+        result && "error" in result
+          ? (result.error.retry_after_ms ?? undefined)
+          : undefined,
       );
     const rows = result.data.collections;
     if (

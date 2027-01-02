@@ -120,7 +120,7 @@ pub(super) fn start_orders(
         let mut completion = completion;
         let mut changed = reader.changes();
         let work = async {
-            let periodic = request.history() && reader.history_updates_independently();
+            let periodic = request.history();
             let mut refresh = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
                 if stop.is_cancelled() || sender.is_closed() {

@@ -232,10 +232,7 @@ try {
       [],
       "An obsolete direct link also recovers without reload",
     );
-    publishStatus({
-      status: "delayed",
-      orders: "available",
-    });
+    publishStatus({ status: "delayed" });
     await page.getByRole("button", { name: "Sales", exact: true }).click();
     await page.waitForFunction(() =>
       document
@@ -246,13 +243,19 @@ try {
     await page.waitForFunction(() =>
       document
         .querySelector('.market-views button[aria-pressed="true"]')
+        ?.title.startsWith("Updates delayed"),
+    );
+    publishStatus({ status: "available" });
+    await page.waitForFunction(() =>
+      document
+        .querySelector('.market-views button[aria-pressed="true"]')
         ?.title.startsWith("Live"),
     );
     assert.deepEqual(errors, []);
     await page.close();
   }
   console.log(
-    "Market recovery passed: mobile and desktop independent order availability, delayed catalog, carried aliases, URL cleanup, and automatic floor retries.",
+    "Market recovery passed: mobile and desktop shared market availability, delayed catalog, carried aliases, URL cleanup, and automatic floor retries.",
   );
 } finally {
   await browser?.close();

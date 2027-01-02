@@ -400,10 +400,7 @@ export function parseFrame(raw: unknown): LiveFrame {
         !Object.hasOwn(value.error, "details");
       break;
     case "market.status":
-      valid =
-        value.id === undefined &&
-        marketStatus(value.status) &&
-        (value.orders === undefined || marketStatus(value.orders));
+      valid = value.id === undefined && marketStatus(value.status);
       break;
     case "orders.snapshot":
       valid =

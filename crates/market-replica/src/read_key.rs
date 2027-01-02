@@ -3,7 +3,7 @@ use crate::{
     READ_LIMITS,
     query::Filter,
     ranking::ordered_decimal,
-    types::{EntityKind, Key, OrderMode, Position as HistoryPosition, Sort},
+    types::{EntityKind, Key, OrderMode, Sort},
 };
 use base64::{
     Engine,
@@ -237,13 +237,6 @@ impl ReadPosition {
             p.edge = Edge::After;
         }
         p
-    }
-    pub(crate) fn history_position(&self) -> Result<HistoryPosition, Status> {
-        Ok(HistoryPosition {
-            executed_at_ms: self.at.ok_or_else(invalid)?,
-            venue_id: self.key.venue_id.clone(),
-            order_id: self.key.id.clone(),
-        })
     }
     fn time_rank(&self) -> bool {
         matches!(self.sort, Sort::TimeAsc | Sort::TimeDesc)

@@ -375,12 +375,13 @@ async fn bot_and_gui_share_paginated_refresh_and_currency_changes_do_not_fetch()
     );
     assert_eq!(source.count(), 2);
     assert_eq!(quotes.0.load(Ordering::SeqCst), 2);
-    let inputs = quotes.1.lock().unwrap();
-    assert!(
-        Arc::ptr_eq(&inputs[0], &inputs[1]),
-        "currency views share one inventory allocation"
-    );
-    drop(inputs);
+    {
+        let inputs = quotes.1.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(&inputs[0], &inputs[1]),
+            "currency views share one inventory allocation"
+        );
+    }
     assert!(matches!(
         service.handle.refresh(query(7, "GRAM")).await,
         Err(PortfolioError::Cooldown(_))
@@ -609,8 +610,9 @@ async fn cached_queries_do_not_emit_duplicate_progress_or_move_the_cooldown_dead
     runtime.shutdown().await;
 }
 
+type ProgressCall = (tokio::sync::watch::Sender<usize>, oneshot::Sender<()>);
 #[derive(Clone, Default)]
-struct ProgressQuotes(Arc<Mutex<Vec<(tokio::sync::watch::Sender<usize>, oneshot::Sender<()>)>>>);
+struct ProgressQuotes(Arc<Mutex<Vec<ProgressCall>>>);
 impl ValuationProvider for ProgressQuotes {
     async fn value(
         &self,

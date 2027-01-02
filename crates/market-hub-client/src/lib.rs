@@ -1,5 +1,5 @@
 //! Authenticated Market Hub transport for selective block sync and Watch replication.
-//! Owns credentials, independent live/current/history channels, and RPC deadlines.
+//! Owns credentials, independent Watch and snapshot channels, and RPC deadlines.
 use market_hub_protocol::wire as w;
 use std::time::Duration;
 use tonic::{
@@ -13,8 +13,7 @@ pub use snapshot::{Snapshot, SnapshotSession};
 pub struct HubClient {
     auth: MetadataValue<Ascii>,
     live: Channel,
-    current: Channel,
-    history: Channel,
+    bulk: Channel,
     source: String,
 }
 impl HubClient {
@@ -61,8 +60,7 @@ impl HubClient {
                 .initial_stream_window_size(4 * 1024 * 1024)
                 .initial_connection_window_size(4 * 1024 * 1024)
                 .connect_lazy(),
-            current: endpoint.connect_lazy(),
-            history: endpoint.connect_lazy(),
+            bulk: endpoint.connect_lazy(),
             source,
         })
     }
@@ -81,12 +79,8 @@ impl HubClient {
         w::market_read_client::MarketReadClient::new(self.live.clone())
             .max_decoding_message_size(1024 * 1024)
     }
-    fn current_rpc(&self) -> w::market_read_client::MarketReadClient<Channel> {
-        w::market_read_client::MarketReadClient::new(self.current.clone())
-            .max_decoding_message_size(1024 * 1024)
-    }
-    fn history_rpc(&self) -> w::market_read_client::MarketReadClient<Channel> {
-        w::market_read_client::MarketReadClient::new(self.history.clone())
+    fn snapshot_rpc(&self) -> w::market_read_client::MarketReadClient<Channel> {
+        w::market_read_client::MarketReadClient::new(self.bulk.clone())
             .max_decoding_message_size(1024 * 1024)
     }
     /// Resume the full replication stream. The timeout covers connection setup only.

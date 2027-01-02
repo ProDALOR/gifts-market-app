@@ -19,6 +19,16 @@ export class OrderCoverage {
   }
   add(range: OrderRange) {
     if (empty(range)) return;
+    // Nearly every delta repeats a window already contained in a visited island.
+    if (
+      this.ranges.some(
+        (part) =>
+          (part.start === null ||
+            (range.start !== null && part.start <= range.start)) &&
+          (part.end === null || (range.end !== null && part.end >= range.end)),
+      )
+    )
+      return;
     const sorted = [...this.ranges, { ...range }].sort((a, b) =>
       a.start === b.start
         ? 0

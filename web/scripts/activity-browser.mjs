@@ -195,7 +195,6 @@ try {
       collectionReads = [];
     const sockets = [];
     let live,
-      historyDelayed = true,
       holdOlder = false,
       held,
       holdWatch = false,
@@ -218,7 +217,15 @@ try {
         r.fulfill({
           headers: { etag: '"directory"' },
           json: {
-            collections: [collection],
+            collections: [
+              {
+                ...collection,
+                id: "brick",
+                name: "Artisan Brick",
+                slug: "ArtisanBrick",
+              },
+              collection,
+            ],
             backdrops: backdrops.map((row) => ({
               ...row,
               aliases: [{ namespace: "name", id: row.name }],
@@ -230,6 +237,11 @@ try {
             currencies: [{ id: "GRAM", name: "GRAM", decimals: 9 }],
             venues: [{ id: "venue", name: "MRKT" }],
             books: [
+              {
+                collection_id: "brick",
+                venue_id: "venue",
+                currency_id: "GRAM",
+              },
               { collection_id: "gift", venue_id: "venue", currency_id: "GRAM" },
             ],
           },
@@ -293,16 +305,7 @@ try {
     const send = (socket, value) => socket.send(JSON.stringify(value));
     await page.routeWebSocket("**/ws", (socket) => {
       sockets.push(socket);
-      send(
-        socket,
-        historyDelayed
-          ? {
-              type: "market.status",
-              status: "delayed",
-              orders: "available",
-            }
-          : { type: "market.status", status: "available" },
-      );
+      send(socket, { type: "market.status", status: "available" });
       socket.onMessage((raw) => {
         const frame = JSON.parse(String(raw));
         if (frame.type === "cancel") {
@@ -437,11 +440,9 @@ try {
     );
     const grid = page.locator(".activity-grid");
     await page
-      .locator(".status.live")
+      .locator('.activity-filter-toolbar [role="status"]')
       .getByText("Live", { exact: true })
-      .waitFor();
-    historyDelayed = false;
-    send(live.socket, { type: "market.status", status: "available" });
+      .waitFor({ state: "attached" });
     const checkColumns = (count) =>
       page.waitForFunction(
         (expected) =>
@@ -465,6 +466,67 @@ try {
       await checkColumns(5);
     }
     const firstCard = grid.locator(".activity-card").first();
+    const listView = page.getByRole("button", {
+      name: "List view",
+      exact: true,
+    });
+    const gridView = page.getByRole("button", {
+      name: "Grid view",
+      exact: true,
+    });
+    const resetFilters = page.getByRole("button", {
+      name: "Reset feed filters",
+    });
+    assert.equal(await resetFilters.count(), 0);
+    await page.locator(".activity-tabs .active .live i").waitFor();
+    assert.equal(await page.locator(".activity-tabs .live").count(), 1);
+    if (viewport.width >= 960) {
+      const countBeforeLayout = watches.length;
+      await listView.click();
+      await checkColumns(1);
+      assert.equal(await listView.getAttribute("aria-pressed"), "true");
+      for (const width of [960, 1200, viewport.width]) {
+        await page.setViewportSize({ ...viewport, width });
+        await checkColumns(1);
+        assert.ok(
+          await firstCard.evaluate((card) => {
+            const parts = [
+              ".activity-thumbnail",
+              ".activity-name",
+              ".activity-meta",
+              ".activity-price",
+              ".venue-icon",
+              ".card-identity",
+            ].map((selector) =>
+              card.querySelector(selector).getBoundingClientRect(),
+            );
+            return (
+              card.scrollWidth <= card.clientWidth + 1 &&
+              parts.every(
+                (rect, i) =>
+                  rect.width > 0 && (!i || rect.left >= parts[i - 1].right - 1),
+              )
+            );
+          }),
+          "List columns fit at " + width,
+        );
+      }
+      await page.screenshot({
+        path: join(output, "feed-list-" + viewport.width + ".png"),
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await checkColumns(2);
+      assert.equal(await listView.isVisible(), false);
+      await page.setViewportSize(viewport);
+      await checkColumns(1);
+      await gridView.click();
+      await checkColumns(expectedColumns);
+      assert.equal(
+        watches.length,
+        countBeforeLayout,
+        "Layout preserves the live subscription",
+      );
+    } else assert.equal(await listView.isVisible(), false);
     assert.ok(
       await firstCard.evaluate((card) => {
         const title = card.querySelector(".activity-title");
@@ -473,19 +535,20 @@ try {
           "Resistance Dog with an Extraordinarily Long Collection Name";
         const titleBounds = title.getBoundingClientRect();
         const number = card.querySelector(".serial").getBoundingClientRect();
-        const art = card
-          .querySelector(".activity-card-art")
+        const preview = card
+          .querySelector(".card-preview")
           .getBoundingClientRect();
         const fits =
           title.scrollWidth > title.clientWidth &&
           titleBounds.top >= number.bottom &&
-          titleBounds.top >= art.bottom &&
-          number.top >= art.top &&
-          number.right <= art.right;
+          titleBounds.left >= preview.left &&
+          titleBounds.right <= preview.right &&
+          number.top >= preview.top &&
+          number.right <= preview.right;
         title.textContent = original;
         return fits;
       }),
-      "A long title stays below the artwork without widening the card",
+      "A long title stays within the Market preview without widening the card",
     );
     for (const field of [
       ".activity-kind",
@@ -533,7 +596,7 @@ try {
       const card = grid.locator(".activity-card").filter({
         has: page.locator(`.gift-preview[aria-label*="${backdrop} backdrop"]`),
       });
-      await card.waitFor();
+      await card.locator(".gift-model-image").waitFor();
       if (backdrop === "Ivory") {
         const model = card.locator(".activity-title");
         assert.equal(
@@ -551,18 +614,26 @@ try {
         await card.evaluate((card) => {
           const bounds = (selector) =>
             card.querySelector(selector).getBoundingClientRect();
-          const art = bounds(".activity-card-art");
-          const copy = bounds(".activity-card-copy");
+          const preview = bounds(".card-preview");
+          const copy = bounds(".card-copy");
           const badge = bounds(".activity-discount");
+          const time = bounds(".card-identity time");
+          const number = bounds(".serial");
+          const price = bounds(".activity-current");
           return (
-            copy.top >= art.bottom &&
-            copy.bottom <= card.getBoundingClientRect().bottom &&
-            badge.top >= bounds(".serial").bottom &&
-            badge.bottom <= art.bottom &&
-            badge.right <= art.right
+            time.top >= number.bottom &&
+            time.left === number.left &&
+            time.bottom <= copy.top &&
+            copy.top >= bounds(".gift-model-image").bottom &&
+            copy.bottom <= preview.bottom &&
+            badge.left >= bounds(".activity-kind").right &&
+            badge.bottom <= bounds(".activity-title").top &&
+            badge.right <= preview.right &&
+            Math.abs(price.left + price.right - preview.left - preview.right) <
+              2
           );
         }),
-        "The copy and discount have separate space on pale and dark artwork",
+        "Market-style timestamps and centered prices keep event labels clear of the gift",
       );
     }
     await page.waitForFunction(() => {
@@ -583,7 +654,7 @@ try {
       await firstCard.evaluate((card) =>
         Math.round(card.getBoundingClientRect().height),
       ),
-      viewport.width < 960 ? 170 : 190,
+      viewport.width < 960 ? 170 : 184,
       "Cards keep a fixed row height for virtual scrolling",
     );
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
@@ -604,6 +675,35 @@ try {
     const apply = page.getByRole("button", { name: "Apply", exact: true });
     const cancel = page.getByRole("button", { name: "Cancel", exact: true });
     assert.equal(await allCollections.getAttribute("aria-pressed"), "true");
+    if (viewport.width < 960) {
+      assert.ok(
+        await page.evaluate(() => {
+          const bounds = (selector) =>
+            document.querySelector(selector).getBoundingClientRect();
+          const all = bounds(".collection-all");
+          const rail = bounds(".collection-rail");
+          const grid = bounds(".activity-grid");
+          return (
+            all.top === rail.top &&
+            all.right < rail.left &&
+            grid.top - bounds(".sidebar-heading").bottom <= 220
+          );
+        }),
+        "The collection reset shares the rail and Feed uses only four filter rows",
+      );
+      const search = page.getByRole("button", { name: "Search collections" });
+      await search.click();
+      const query = page.getByRole("searchbox", { name: "Filter collections" });
+      await query.fill("Resistance");
+      assert.ok(await allCollections.isHidden());
+      assert.ok(
+        await page
+          .getByRole("button", { name: collection.name, exact: true })
+          .isVisible(),
+      );
+      await query.press("Escape");
+      assert.ok(await allCollections.isVisible());
+    }
     assert.ok(await modelPicker.isDisabled());
     for (const name of ["Backdrop", "Symbol"])
       assert.ok(
@@ -862,6 +962,18 @@ try {
     assert.ok(cancelled.includes(previousWatch));
     assert.deepEqual(watches.at(-1).params.filters.collections, ["gift"]);
     assert.equal(await allCollections.getAttribute("aria-pressed"), "false");
+    if (viewport.width < 960) {
+      await page.waitForFunction(() => {
+        const tile = document.querySelector(
+          '.collection-tile[aria-pressed="true"]',
+        );
+        const list = tile.closest(".collection-list").getBoundingClientRect();
+        const selected = tile.getBoundingClientRect();
+        return (
+          selected.left >= list.left - 1 && selected.right <= list.right + 1
+        );
+      });
+    }
     const collectionWatch = live.id;
     await collectionTile.click();
     await modelPicker.click();
@@ -982,10 +1094,7 @@ try {
       name: "Highlights",
       exact: true,
     });
-    const allActivity = page.getByRole("button", {
-      name: "All activity",
-      exact: true,
-    });
+
     const activityTypes = page.getByRole("group", { name: "Activity type" });
     const tab = (name) =>
       activityTypes.getByRole("button", { name, exact: true });
@@ -1030,22 +1139,24 @@ try {
     const listingMark = mark("30% below the estimate");
     await listingMark.waitFor();
     const listing = grid.locator(".activity-card").filter({ has: listingMark });
-    await listing.getByText("Price cut", { exact: true }).waitFor();
+    assert.match(
+      await listing.locator(".activity-kind").textContent(),
+      /Price cut.*↓ 29.5%/,
+    );
     assert.ok(
       await listing.evaluate((card) => {
         const bounds = (part) =>
           card.querySelector(part).getBoundingClientRect();
         return (
           bounds(".activity-title").top >= bounds(".serial").bottom &&
-          bounds(".activity-discount").bottom <=
-            bounds(".activity-card-art").bottom
+          bounds(".activity-discount").bottom <= bounds(".activity-title").top
         );
       }),
-      "Percentage stays on the preview and title stays below the gift number",
+      "The discount stays above the title on repriced listings",
     );
     assert.equal(
       await listingMark.locator('[aria-hidden="true"]').textContent(),
-      "−30%",
+      "−30% est.",
     );
     assert.match(
       await listing.locator(".activity-previous").textContent(),
@@ -1087,7 +1198,7 @@ try {
       await page.locator(".activity-card-trigger").first().textContent(),
       /Sold/,
     );
-    await interesting.click();
+    assert.equal(await interesting.getAttribute("aria-pressed"), "true");
     assert.equal(watches.length, beforeInteresting + 4);
     assert.equal(
       requests.length,
@@ -1095,22 +1206,25 @@ try {
       "Each Highlights view uses one watch without page requests",
     );
     assert.ok(
-      await page.locator(".activity-tab-bar .segments").evaluateAll((groups) =>
-        groups.every((group) => {
-          const bounds = group.getBoundingClientRect();
-          const buttons = [...group.querySelectorAll("button")];
-          const firstWidth = buttons[0].getBoundingClientRect().width;
-          return buttons.every((button) => {
-            const rect = button.getBoundingClientRect();
-            return (
-              rect.left >= bounds.left - 1 &&
-              rect.right <= bounds.right + 1 &&
-              Math.abs(rect.width - firstWidth) <= 1 &&
-              button.scrollWidth <= button.clientWidth + 1
-            );
-          });
-        }),
-      ),
+      await page
+        .locator(".activity-tab-bar .segments:visible")
+        .evaluateAll((groups) =>
+          groups.every((group) => {
+            const bounds = group.getBoundingClientRect();
+            const buttons = [...group.querySelectorAll("button")];
+            const firstWidth = buttons[0].getBoundingClientRect().width;
+            return buttons.every((button) => {
+              const rect = button.getBoundingClientRect();
+              return (
+                rect.left >= bounds.left - 1 &&
+                rect.right <= bounds.right + 1 &&
+                rect.height <= 36 &&
+                Math.abs(rect.width - firstWidth) <= 1 &&
+                button.scrollWidth <= button.clientWidth + 1
+              );
+            });
+          }),
+        ),
       "Feed tabs divide each row evenly without overflowing",
     );
     assert.ok(
@@ -1122,14 +1236,11 @@ try {
         return (
           Math.abs(types.left - results.left) <= 1 &&
           Math.abs(mode.right - results.right) <= 1 &&
-          (results.width >= 512
-            ? types.right < mode.left && types.top === mode.top
-            : types.bottom < mode.top &&
-              Math.abs(mode.left - results.left) <= 1 &&
-              Math.abs(types.right - results.right) <= 1)
+          types.right < mode.left &&
+          types.top === mode.top
         );
       }),
-      "Feed controls align with results and share one row on desktop",
+      "Activity types and mode share a row on mobile and desktop",
     );
     await page.screenshot({
       path: join(output, "feed-interesting-" + viewport.width + ".png"),
@@ -1146,7 +1257,16 @@ try {
       data: pageData([], 205),
     });
     await page.getByText("No highlights yet").waitFor();
-    await allActivity.click();
+    await page.getByRole("button", { name: "Show all activity" }).waitFor();
+    await interesting.click();
+    await page.locator(".activity-card").first().waitFor();
+    assert.equal(await interesting.getAttribute("aria-pressed"), "false");
+    await resetFilters.click();
+    await resetFilters.waitFor({ state: "hidden" });
+    await page.locator(".activity-card").first().waitFor();
+    assert.deepEqual(watches.at(-1).params.filters.venues, []);
+    assert.deepEqual(watches.at(-1).params.filters.kinds, []);
+    assert.equal(watches.at(-1).params.filters.interesting_only, false);
     await tab("Asks").click();
     await page.locator(".activity-card").first().waitFor();
     const instance = await page.evaluate(() => window.instance);
@@ -1256,8 +1376,7 @@ try {
       .click();
     await page.locator(".activity-card").first().waitFor();
     assert.equal(watches.length, beforeInvalidLink + 1);
-    await allActivity.click();
-    await page.locator(".activity-card").first().waitFor();
+    assert.equal(await interesting.getAttribute("aria-pressed"), "false");
     const observed = new Date().toISOString();
     send(live.socket, {
       type: "feed.events",
@@ -1272,6 +1391,8 @@ try {
     });
     const burst = page.getByRole("button", { name: /3 prices cut/ });
     await burst.waitFor();
+    assert.equal(await burst.locator(".serial").count(), 0);
+    assert.ok(await burst.locator(".card-identity time").isVisible());
     assert.equal(await burst.getAttribute("aria-expanded"), "false");
     assert.equal(
       await burst.locator(".activity-show").textContent(),

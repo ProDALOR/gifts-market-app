@@ -399,11 +399,7 @@
   font-weight: 650;
   text-wrap: balance;
 }
-.detail-caption :is(h1, h2) span {
-  margin-left: 0.16em;
-  color: #ffffffb8;
-  white-space: nowrap;
-}
+
 .detail-caption p {
   margin-top: 8px;
   font-size: clamp(16px, 3vw, 20px);
@@ -1362,60 +1358,75 @@ a.condition-chip:active {
   }
 }
 
-.detail-sales {
-  margin-top: var(--detail-section-gap, 12px);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--surface);
+.detail .detail-tabs {
+  margin-bottom: 8px;
+  flex: none;
 }
-.detail-sales > summary {
+.detail .detail-tabs button {
+  min-height: 34px;
+  transition:
+    background-color 160ms,
+    color 160ms;
+}
+.detail-sales {
+  animation: preview-enter 160ms ease-out;
+}
+.detail-sales-scopes {
   display: flex;
   gap: 8px;
-  align-items: center;
-  min-height: 44px;
-  padding: 8px 12px;
-  font-weight: 650;
-  cursor: pointer;
-  list-style: none;
 }
-.detail-sales > summary::-webkit-details-marker {
-  display: none;
+.detail-sales-scopes button,
+.sales-more,
+.detail-sales-empty button {
+  color: var(--muted);
+  background: var(--surface);
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 6px 12px;
+  min-height: 36px;
+  font-size: 12px;
+  transition:
+    background-color 160ms,
+    color 160ms;
 }
-.detail-sales > summary::after {
-  content: "";
-  margin: 0 3px 3px auto;
-  width: 7px;
-  height: 7px;
-  border: solid currentColor;
-  border-width: 0 1.5px 1.5px 0;
-  transform: rotate(45deg);
+.detail-sales-scopes button[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--tint);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
-.detail-sales[open] > summary::after {
-  margin-bottom: -3px;
-  transform: rotate(225deg);
+.detail-sales-caption {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 8px 0;
 }
-.detail-sales-content {
-  padding: 0 12px 8px;
+.detail-sales-empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  color: var(--muted);
+  padding: 28px 8px;
 }
-.segments.detail-sales-scopes {
-  background: var(--paper);
-  margin-bottom: 4px;
+.sales-more,
+.detail-sales-empty button {
+  color: var(--accent);
+  min-height: 40px;
 }
-.segments.detail-sales-scopes button {
-  flex: 1 1 auto;
-  min-height: 44px;
-  line-height: 1.2;
-  text-wrap: balance;
-  overflow-wrap: anywhere;
+.sales-more {
+  width: 100%;
+  margin-top: 8px;
 }
-.detail-sales-scopes small {
+.sale-skeleton i {
   display: block;
-  margin-top: 2px;
-  font-size: 11px;
-  font-weight: 500;
-}
-.detail-sales-scopes .active small {
-  opacity: 0.86;
+  height: 42px;
+  margin: 12px 0;
+  background:
+    linear-gradient(var(--surface), var(--surface)) left center/40px 40px
+      no-repeat,
+    linear-gradient(var(--raised), var(--raised)) 52px 6px/28% 12px no-repeat,
+    linear-gradient(var(--surface), var(--surface)) 52px 26px/38% 10px no-repeat,
+    linear-gradient(var(--raised), var(--raised)) right 6px/20% 12px no-repeat;
+  border-radius: 10px;
 }
 .detail-sale time,
 .detail-sale-price small,
@@ -1450,8 +1461,8 @@ a.condition-chip:active {
 }
 .detail-sale-icon {
   position: relative;
-  width: 36px;
-  height: 36px;
+  width: 40px;
+  height: 40px;
   margin-right: 2px;
   border-radius: 10px;
   background: var(--raised);
@@ -1469,8 +1480,8 @@ a.condition-chip:active {
   position: absolute;
   right: -4px;
   bottom: -3px;
-  width: 18px;
-  height: 18px;
+  width: 21px;
+  height: 21px;
   padding: 3px;
   border-radius: 50%;
   background: var(--surface);
@@ -1490,6 +1501,18 @@ a.condition-chip:active {
 }
 .detail-sale-facts {
   flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+.detail-sale-facts time {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.sale-market {
+  font-size: 11px;
+  color: var(--muted);
 }
 .detail-sale::after {
   content: "";
@@ -1512,7 +1535,8 @@ a.condition-chip:active {
   max-width: 46%;
 }
 .detail-sale-quote {
-  color: var(--accent);
+  font-size: 14px;
+  color: var(--ink);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1537,9 +1561,4 @@ a.condition-chip:active {
   font-size: 0.95rem;
   font-weight: 650;
   color: var(--accent);
-}
-@media (max-width: 365px) {
-  .segments.detail-sales-scopes button {
-    font-size: 12px;
-  }
 }

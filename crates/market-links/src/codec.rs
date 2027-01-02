@@ -46,60 +46,72 @@ fn number(text: &str) -> Result<GiftNumber> {
         .and_then(|n| GiftNumber::new(n).ok())
         .ok_or(LinkError::Invalid("Invalid gift number"))
 }
+pub(crate) const MARKET_KEYS: &[&str] = &[
+    "f",
+    "collection",
+    "currency",
+    "venue",
+    "mode",
+    "bid_match",
+    "sort",
+    "filters",
+    "min",
+    "max",
+    "from",
+    "until",
+];
+
+pub(crate) type Params = BTreeMap<String, String>;
+
+pub(crate) fn parse_params(query: &str, keep: impl Fn(&str) -> bool) -> Result<Params> {
+    if query.len() > MAX_SELECTION_BYTES {
+        return Err(LinkError::TooLarge);
+    }
+    let mut params = Params::new();
+    for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
+        if keep(&key)
+            && params
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(LinkError::Invalid("Repeated selection parameter"));
+        }
+    }
+    Ok(params)
+}
+
 impl MarketSelection {
     pub fn filter_line(&self) -> String {
         let mut parts = Vec::new();
         if let Some(c) = &self.filters.collection_id {
             parts.push(format!("c={}", encode(&c.to_string())));
         }
-        for (key, values) in [
-            (
-                "m",
-                self.filters
-                    .models
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            ),
-            (
-                "b",
-                self.filters
-                    .backdrops
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            ),
-            (
-                "s",
-                self.filters
-                    .patterns
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-            ),
-        ] {
-            if !values.is_empty() {
-                parts.push(format!(
-                    "{key}={}",
-                    values
-                        .iter()
-                        .map(|v| encode(v))
-                        .collect::<Vec<_>>()
-                        .join(",")
+        fn group(parts: &mut Vec<String>, key: &str, values: &[impl ToString]) {
+            if values.is_empty() {
+                return;
+            }
+            let mut part = format!("{key}=");
+            for (i, value) in values.iter().enumerate() {
+                if i > 0 {
+                    part.push(',');
+                }
+                part.extend(percent_encoding::utf8_percent_encode(
+                    &value.to_string(),
+                    ATOM,
                 ));
             }
+            parts.push(part);
         }
+        group(&mut parts, "m", &self.filters.models);
+        group(&mut parts, "b", &self.filters.backdrops);
+        group(&mut parts, "s", &self.filters.patterns);
         if let Some(n) = &self.filters.number {
-            if n.min.is_some() || n.max.is_some() {
-                parts.push(if n.min == n.max {
-                    format!("n={}", n.min.unwrap())
-                } else {
-                    format!(
-                        "n={}..{}",
-                        n.min.map(|v| v.to_string()).unwrap_or_default(),
-                        n.max.map(|v| v.to_string()).unwrap_or_default()
-                    )
-                });
+            match (n.min, n.max) {
+                (Some(a), Some(b)) if a == b => parts.push(format!("n={a}")),
+                (Some(a), Some(b)) => parts.push(format!("n={a}..{b}")),
+                (Some(a), None) => parts.push(format!("n={a}..")),
+                (None, Some(b)) => parts.push(format!("n=..{b}")),
+                (None, None) => {}
             }
         }
         parts.join("|")
@@ -150,95 +162,52 @@ impl MarketSelection {
         Ok(())
     }
     pub fn from_query(query: &str) -> Result<Self> {
-        if query.len() > MAX_SELECTION_BYTES {
-            return Err(LinkError::TooLarge);
-        }
-        let mut p = BTreeMap::new();
-        const KEYS: &[&str] = &[
-            "f",
-            "collection",
-            "currency",
-            "venue",
-            "mode",
-            "bid_match",
-            "sort",
-            "filters",
-            "min",
-            "max",
-            "from",
-            "until",
-        ];
-        for (key, value) in url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes()) {
-            if KEYS.contains(&key.as_ref())
-                && p.insert(key.into_owned(), value.into_owned()).is_some()
-            {
-                return Err(LinkError::Invalid("Repeated selection parameter"));
-            }
-        }
+        let params = parse_params(query, |k| MARKET_KEYS.contains(&k))?;
+        Self::from_params(&params)
+    }
+    pub(crate) fn from_params(p: &Params) -> Result<Self> {
         let get = |key: &str| p.get(key).map(String::as_str).filter(|v| !v.is_empty());
         let currency = get("currency")
             .unwrap_or("GRAM")
             .to_owned()
             .try_into()
             .map_err(|_| LinkError::Invalid("Invalid currency"))?;
-        let mut filters = GiftFilters::new("unused".into(), currency);
-        filters.collection_id = get("collection")
-            .filter(|_| !p.contains_key("f"))
-            .map(|v| CollectionRef::new(v))
-            .transpose()
-            .map_err(|_| LinkError::Invalid("Invalid collection"))?;
+        let mut filters = GiftFilters::all_collections(currency);
         filters.venue_id = get("venue")
-            .map(|v| VenueId::new(v))
+            .map(VenueId::new)
             .transpose()
             .map_err(|_| LinkError::Invalid("Invalid venue"))?;
         let price = PriceRange {
             min: get("min")
-                .map(|v| Amount::new(v))
+                .map(Amount::new)
                 .transpose()
                 .map_err(|_| LinkError::Invalid("Invalid price"))?,
             max: get("max")
-                .map(|v| Amount::new(v))
+                .map(Amount::new)
                 .transpose()
                 .map_err(|_| LinkError::Invalid("Invalid price"))?,
         };
         if price.min.is_some() || price.max.is_some() {
             filters.price = Some(price);
         }
-        if let Some(legacy) = get("filters").filter(|_| !p.contains_key("f")) {
-            #[derive(serde::Deserialize)]
-            #[serde(default, deny_unknown_fields)]
-            struct Legacy {
-                models: Vec<ModelRef>,
-                backdrops: Vec<BackdropRef>,
-                patterns: Vec<PatternRef>,
-                number: Option<GiftNumberRange>,
-            }
-            impl Default for Legacy {
-                fn default() -> Self {
-                    Self {
-                        models: vec![],
-                        backdrops: vec![],
-                        patterns: vec![],
-                        number: None,
-                    }
-                }
-            }
-            let old: Legacy = serde_json::from_str(legacy)
-                .map_err(|_| LinkError::Invalid("Invalid legacy filters"))?;
-            filters.models = old.models;
-            filters.backdrops = old.backdrops;
-            filters.patterns = old.patterns;
-            filters.number = old.number;
-        }
         let mut selection = Self::new(filters);
+        // An explicit f (including f=) replaces all older attribute parameters.
         if let Some(line) = p.get("f") {
-            // A readable line replaces the complete attribute selection, never only some groups.
-            selection.filters.collection_id = None;
-            selection.filters.models.clear();
-            selection.filters.backdrops.clear();
-            selection.filters.patterns.clear();
-            selection.filters.number = None;
             selection.apply_line(line)?;
+        } else {
+            let filters = &mut selection.filters;
+            filters.collection_id = get("collection")
+                .map(CollectionRef::new)
+                .transpose()
+                .map_err(|_| LinkError::Invalid("Invalid collection"))?;
+            if let Some(raw) = get("filters") {
+                let old: GiftCriteriaInput = serde_json::from_str(raw)
+                    .map_err(|_| LinkError::Invalid("Invalid legacy filters"))?;
+                filters.models = old.models;
+                filters.backdrops = old.backdrops;
+                filters.patterns = old.patterns;
+                filters.number = old.number;
+            }
         }
         selection.source = match get("mode").unwrap_or("ask") {
             "ask" => OrderSource::Asks,
@@ -276,6 +245,17 @@ impl MarketSelection {
     pub fn to_query(&self) -> Result<String> {
         self.validate()?;
         let mut p = url::form_urlencoded::Serializer::new(String::new());
+        self.append_query(&mut p)?;
+        let query = p.finish();
+        if query.len() > MAX_SELECTION_BYTES {
+            return Err(LinkError::TooLarge);
+        }
+        Ok(query)
+    }
+    pub(crate) fn append_query(
+        &self,
+        p: &mut url::form_urlencoded::Serializer<'_, String>,
+    ) -> Result<()> {
         let f = self.filter_line();
         // Keep an explicit empty scope so old launch attributes cannot leak back in.
         p.append_pair("f", &f);
@@ -321,11 +301,7 @@ impl MarketSelection {
                 p.append_pair("until", &until.to_string());
             }
         }
-        let query = p.finish();
-        if query.len() > MAX_SELECTION_BYTES {
-            return Err(LinkError::TooLarge);
-        }
-        Ok(query)
+        Ok(())
     }
 }
 

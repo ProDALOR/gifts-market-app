@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     query::Filter,
-    types::{EntityKind, Key, Position, RankKey, Sort},
+    types::{EntityKind, Key, RankKey, Sort},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use prost::Message;
@@ -9,10 +9,8 @@ use std::ops::Bound::{Excluded, Unbounded};
 #[derive(Serialize, Deserialize, Clone)]
 enum Boundary {
     Current(Option<Key>),
-    History(Option<Position>),
     Ranked(Option<(String, Key)>),
-    SortedHistory(Option<(String, Position)>),
-    Archive(ReadPosition),
+    Archive(Option<ReadPosition>),
 }
 #[derive(Serialize, Deserialize)]
 struct Continuation {
@@ -159,24 +157,20 @@ impl ReplicaReader {
             .map(|t| t.position.clone())
             .unwrap_or_else(|| {
                 if filter.history() {
-                    if filter.sort == Sort::Identity {
-                        Boundary::History(None)
-                    } else {
-                        Boundary::SortedHistory(None)
-                    }
+                    Boundary::Archive(None)
                 } else if filter.sort != Sort::Identity {
                     Boundary::Ranked(None)
                 } else {
                     Boundary::Current(None)
                 }
             });
-        let (entities, next) = if filter.history() && self.archive().is_some() {
+        let (entities, next) = if filter.history() {
             let start = match position {
-                Boundary::Archive(point) => {
+                Boundary::Archive(Some(point)) => {
                     point.validate(&filter)?;
                     Some(point)
                 }
-                Boundary::SortedHistory(None) | Boundary::History(None) => None,
+                Boundary::Archive(None) => None,
                 _ => return Err(Status::invalid_argument("invalid archive boundary")),
             };
             let page = reader.archive_page(
@@ -197,7 +191,7 @@ impl ReplicaReader {
                             "execution exceeds read byte budget",
                         ));
                     }
-                    next = Some(Boundary::Archive(point));
+                    next = Some(Boundary::Archive(Some(point)));
                     break;
                 }
                 data.push(entity);
@@ -296,21 +290,6 @@ fn scan(
     include: &dyn Fn(&w::Entity) -> Result<bool, Status>,
     check: &dyn Fn() -> Result<(), Status>,
 ) -> Result<(Vec<w::Entity>, Option<Boundary>), Status> {
-    if filter.history() {
-        let history = view.execution_snapshot()?;
-        if filter.sort != Sort::Identity {
-            let Boundary::SortedHistory(after) = boundary else {
-                return Err(Status::invalid_argument("invalid sorted history boundary"));
-            };
-            let (data, next) = history.ranked_history(filter, after, limit, include)?;
-            return Ok((data, next.map(|p| Boundary::SortedHistory(Some(p)))));
-        }
-        let Boundary::History(after) = boundary else {
-            return Err(Status::invalid_argument("invalid history boundary"));
-        };
-        let (data, next) = history.history(filter, after.as_ref(), limit, include)?;
-        return Ok((data, next.map(|p| Boundary::History(Some(p)))));
-    }
     let mut data = Vec::new();
     let mut bytes = 0;
     let rows: Box<dyn Iterator<Item = ScanRow<'_>> + '_> = match &boundary {

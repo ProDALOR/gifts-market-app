@@ -147,7 +147,7 @@ impl MarketApi {
     }
     pub async fn ready(&self) -> Result<()> {
         let status = self.data.status().await?;
-        if status.ready || status.active_live {
+        if status.ready {
             Ok(())
         } else {
             Err(market_actors::error::DataError::unavailable("Market data is loading").into())

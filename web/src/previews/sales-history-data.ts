@@ -1,3 +1,4 @@
+import { orderKey } from "../orderbook/order-activity.ts";
 import { formatGiftNumber } from "../amount.ts";
 import { queryOrders } from "../feed/range-source.ts";
 import type { Order, OrderQuery } from "../market.ts";
@@ -54,15 +55,14 @@ export function previewSaleScopes(subject: ValuationSubject): SaleScope[] {
   return scopes;
 }
 
-// Positions retain only opaque boundaries. The cached first page supplies the
-// start of the 30-day window for every subsequent read in the same walk.
-export type SalePosition = {
-  page: number;
-  start: string | null;
+// Keep the first page's 30-day boundary stable while appending older results.
+export type SalePosition = { start: string | null; from: string | null };
+export const firstSalePage: SalePosition = { start: null, from: null };
+export type SalePage = {
+  rows: PreviewSale[];
+  end: string | null;
   from: string | null;
-  newer?: SalePosition;
 };
-export const firstSalePage: SalePosition = { page: 1, start: null, from: null };
 
 export function salePageKey(
   filters: SaleScope["filters"],
@@ -119,11 +119,7 @@ function matchesPreviewSale(
 }
 
 /** Fetch one bounded page on intent. Reopened previews share the same short cache. */
-export const previewSales = new ResourceCache<{
-  rows: PreviewSale[];
-  end: string | null;
-  from: string | null;
-}>(
+export const previewSales = new ResourceCache<SalePage>(
   async (key, signal) => {
     const query = salesQuery(JSON.parse(key));
     const response = await queryOrders(
@@ -144,3 +140,21 @@ export const previewSales = new ResourceCache<{
   2,
   60_000,
 );
+
+/** Pages can overlap when a sale arrives between two reads. Preserve the
+ * visible order and only append previously unseen executions. */
+export function appendSales(
+  current: SalePage | undefined,
+  page: SalePage,
+): SalePage {
+  const rows = new Map<string, PreviewSale>();
+  for (const sale of [...(current?.rows ?? []), ...page.rows]) {
+    const id = orderKey(sale);
+    if (!rows.has(id)) rows.set(id, sale);
+  }
+  return {
+    ...page,
+    rows: [...rows.values()],
+    end: current?.end === page.end ? null : page.end,
+  };
+}

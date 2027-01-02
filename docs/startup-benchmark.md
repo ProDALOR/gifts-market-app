@@ -4,11 +4,11 @@ Startup reads `CURRENT` once and decodes each row once. The persisted identity m
 
 For large restores, the coordinator builds global identity locations while up to six short-lived workers build the price, time, number and attribute indexes. Each order-book partition belongs to one worker. The worker count scales with the row count and available CPUs. Each queue holds two batches, and a batch flushes at 256 rows or 256 KiB of encoded payload. Queued records borrow their original database bytes, and workers join before startup can publish the view or release the database lock.
 
-Startup hashes stored current rows during restore. The hashes use the same per-block row order and bytes as the ordinary manifest scan. If recovery needs a manifest before the replica changes, it can reuse those hashes and fetch local execution-day digests. Without restored hashes, the current scan joins stored rows directly to the order-location index.
+Startup hashes stored current rows during restore. The hashes use the same per-block row order and bytes as the ordinary manifest scan. If recovery needs a manifest before the replica changes, it can reuse those hashes. Without restored hashes, the current scan joins stored rows directly to the order-location index.
 
 Order locations, all three ranked indexes and attribute memberships share one `Arc<Key>` per order. Comparisons and pagination still use identity values. Attribute updates compare borrowed facts, without temporary sets or cloned attribute/value keys on membership lookups. New orders reuse existing partition keys before checking the book directory. Payloads and pinned snapshots keep their existing copy-on-write behavior.
 
-Clean database opens validate source identity, schema types and the execution-rank marker in a read transaction. They perform no application write transaction and do not rescan execution history. redb still opens the database and performs its own recovery when necessary. Only an empty database uses transactional initialization. Saved databases with missing service identity or required data tables fail without altering their checkpoint. Missing execution-rank tables are rebuilt even if the marker remains; missing staging journals are recreated without rescanning history. Rank rebuilds atomically replace the whole derived table, remove stale ranks and verify each execution payload against its stored identity. Invalid history rolls the entire repair back. Checkpoints, journal replay, snapshot replacement and crash recovery retain their existing formats and lifecycle. No storage reset is required.
+Clean opens validate the source identity and current table in a read transaction. Only an empty replica needs initialization. An interrupted repair rolls back to its saved checkpoint before restore. A missing required table or mismatched source fails startup without advancing the cursor.
 
 ## Reproduce
 
@@ -35,9 +35,9 @@ Local release medians from three runs with 200,000 active orders on an Apple M1 
 | Previous separate current-manifest scan | 191.0 ms |
 | Current-manifest scan using order locations | 128.2 ms |
 | Six-worker restore including current hashes | 331.7 ms |
-| Reuse restored hashes with an empty archive | 12.5 µs |
+| Reuse restored hashes | 12.5 µs |
 
-Combined restore and current-manifest work fell from 797.1 ms to 331.7 ms, a 58% reduction. Restored hash reuse avoids current-row reads. A nonempty archive still needs its execution-day digests, and hub transfer and repair time are outside these measurements.
+Combined restore and current-manifest work fell from 797.1 ms to 331.7 ms, a 58% reduction. Restored hash reuse avoids current-row reads. The measurements exclude Hub transfer and repair.
 
 ## Initial optimization measurements
 
@@ -112,14 +112,6 @@ Local release medians from three trials with redb 4.6.0 on a disposable 285 MB d
 | Quick repair with one final regular commit, process exit | 9.76 ms | 114.00 ms | Yes |
 | Regular commits, clean close | 4.91 ms | 4.00 ms | No |
 
-A clean close persists allocator metadata. Compose allows 90 seconds for shutdown, and the app logs storage drain, persistence and recovery cleanup separately. Quick-repair commits persist allocator state and use two-phase commits. A following normal durable commit would replace the saved state, so the replica uses quick repair for every durable write to the main database, including cursor-only and execution-hash updates. Temporary snapshot and Watch journal batches continue using non-durable writes until finalization. [redb repair callback](https://docs.rs/redb/4.6.0/redb/struct.Builder.html#method.set_repair_callback) · [redb quick repair](https://docs.rs/redb/4.6.0/redb/struct.WriteTransaction.html#method.set_quick_repair)
+A clean close persists allocator metadata. Compose allows 90 seconds for shutdown, and the app logs storage drain, persistence and recovery cleanup separately. Quick-repair commits persist allocator state and use two-phase commits. A following normal durable commit would replace the saved state, so the replica uses quick repair for every durable write to the main database, including cursor-only updates. Temporary snapshot and Watch journal batches continue using non-durable writes until finalization. [redb repair callback](https://docs.rs/redb/4.6.0/redb/struct.Builder.html#method.set_repair_callback) · [redb quick repair](https://docs.rs/redb/4.6.0/redb/struct.WriteTransaction.html#method.set_quick_repair)
 
-The current execution schema keeps price and gift-number ranks and uses the chronological book index for time ordering. Unsupported on-disk formats fail startup with an instruction to move the database aside and resync. Current-format databases retain their saved payloads and checkpoint. Initial block sync builds its indexes in the staging file and promotes it after a durable commit.
-
-Run the replica workload with `cargo test --release --locked -p market-replica replica_recovery_benchmark -- --ignored --nocapture --test-threads=1`. It can generate a fixture or copy an offline replica from `MARKET_RECOVERY_BENCH_DB`. The workload applies batches of 128 sales, times the durable commit, exits with another transaction open and verifies the recovered checkpoint, sale payloads and book indexes.
-
-A local release run on the generated 285 MB replica with 204,800 existing executions reopened in **1.61 s** after normal commits and **8.4 ms** after quick-repair commits. Median commit time was **12.9 ms** and **17.0 ms**, respectively. This run measures database open and durable commits on the local filesystem. It excludes the host's orderbook restore time and live network latency.
-
-Separate tests on copies of the same 4.5 GiB local archive with 955,487 executions measured **196 s** for a full reopen and **25.6 ms** with quick repair. Median durable commit times were **13.7 ms** and **36.4 ms**. These runs used different benchmark builds during the index migration work. Each recovered the committed cursor and checked execution and index entries after reopening.
-
-The 120,000-sale indexing benchmark now writes 240,000 rank entries and 840,000 filter entries. The previous schema wrote 360,000 rank entries for the same workload. The time sort reuses a book filter entry that the replica already writes for each sale.
+Run `cargo test --release --locked -p market-replica replica_recovery_benchmark -- --ignored --nocapture --test-threads=1` to compare unclean restarts. It generates an active order fixture or copies an offline replica from `MARKET_RECOVERY_BENCH_DB`. It applies 128 active orders per batch, times durable commits, exits with a transaction open and checks the checkpoint and saved rows after reopening.

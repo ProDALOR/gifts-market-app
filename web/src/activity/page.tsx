@@ -13,6 +13,7 @@ import { LoadingScreen } from "../app/loading-screen";
 import { selectionAt, selectionHref } from "../market-selection";
 import { aliasFilters, resolveFilterSelectors } from "../catalog/aliases";
 import { useCatalog } from "../catalog/use-catalog";
+import { previewCollections } from "../catalog/controller";
 import {
   AllCollectionsButton,
   CollectionRail,
@@ -21,6 +22,8 @@ import { TraitPickers } from "../collections/trait-pickers";
 import { TraitPreview } from "../previews/trait-preview";
 import { FloorsProvider } from "../valuation/floors";
 import { VirtualGiftGrid } from "../orderbook/virtual-gift-grid";
+import { ActivityToolbar, EmptyActivity } from "./activity-toolbar";
+import { useActivityMotion } from "./use-activity-motion";
 import { ActivityCard } from "./activity-card";
 import { OrderDetails } from "../orderbook/order-details";
 import { ScrollLoader } from "../orderbook/scroll-loader";
@@ -28,7 +31,7 @@ import { RelativeAge, useRelativeClock } from "../ui/relative-age";
 import { Quote, VenuePicker } from "../ui/market-controls";
 import { BackToTop } from "../ui/back-to-top";
 import { ShareStatus, useSharing } from "../use-sharing";
-import { useOrderAvailability } from "../use-market-status";
+import { useMarketStatus } from "../use-market-status";
 import { MAX_ACTIVITY_EVENTS } from "./controller";
 import { useActivity } from "./use-activity";
 import {
@@ -40,10 +43,11 @@ import {
   activityTime,
   discount,
   activityPriceReference,
+  priceChangePercent,
   interestingRows,
   isRecentActivity,
 } from "./model";
-import type { ActivityEvent, ActivityRow, ActivityTab } from "./model";
+import type { ActivityEvent, ActivityRow } from "./model";
 import "./activity.css";
 import {
   activityFilters,
@@ -53,7 +57,7 @@ import {
   ACTIVITY_TRAIT_LIMIT_MESSAGE,
 } from "./selection";
 import type { ActivityChoice } from "./selection";
-const feedTabs = Object.keys(activityTabs) as ActivityTab[];
+
 const keyOf = (row: ActivityRow) => row.key;
 
 function checkSelection(
@@ -81,6 +85,18 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     () => readActivityChoice(selectionAt(location)),
   );
   const [currency, setCurrency] = useSharedCurrency();
+  const [listView, setListView] = useHistoryState("activity.list", () => false);
+  const [desktop, setDesktop] = useState(
+    () => matchMedia("(min-width: 960px)").matches,
+  );
+  useEffect(() => {
+    const media = matchMedia("(min-width: 960px)");
+    const update = () => setDesktop(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  const list = desktop && listView;
   const [open, setOpen] = useState<TraitKey>();
   const [traitLimitReached, setTraitLimitReached] = useState(false);
   const setPicker = useCallback((next?: TraitKey) => {
@@ -143,23 +159,26 @@ export function FeedPage({ context }: { context: TelegramContext }) {
       ? interestingRows(recent)
       : activityRows(recent, expanded);
   }, [feed.events, expanded, now, choice.interesting]);
+  useActivityMotion(feedHead, rows, feed.ready);
   const followHead = useCallback(
     (atHead: boolean) => feed.setPaused(!atHead || !!selected || !!open),
     [feed.setPaused, selected, open],
   );
   const hasPending = feed.pendingCount > 0 || feed.pendingOverflow;
-  const orderAvailability = useOrderAvailability();
+  const { status: orderAvailability } = useMarketStatus();
   const status =
     choice.interesting && feed.status === "Connecting"
       ? "Loading highlights"
       : feed.status === "Live" && orderAvailability !== "available"
         ? "Waiting for updates"
         : feed.status;
-  const liveStatus = (
-    <span role="status" className={`status${status === "Live" ? " live" : ""}`}>
-      <i />
-      {status}
-    </span>
+  const compactStatus = status === "Live" && tab !== "Custom";
+  const filtered = !!(
+    choice.collection ||
+    choice.venue ||
+    choice.kinds.length ||
+    choice.interesting ||
+    Object.values(choice.traits).some((ids) => ids?.length)
   );
   useNavigationBack(!!open, () => setPicker());
   useEffect(() => {
@@ -176,6 +195,16 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     setSelected(undefined);
     if (scrollToTop) window.scrollTo({ top: 0, behavior: "instant" });
   };
+  function resetFilters() {
+    setPicker();
+    change({
+      collection: "",
+      venue: "",
+      traits: {},
+      kinds: [],
+      interesting: false,
+    });
+  }
   const changeTrait = (key: TraitKey, ids?: string[]) => {
     if (
       ids &&
@@ -215,24 +244,19 @@ export function FeedPage({ context }: { context: TelegramContext }) {
       venue: keepVenue ? choice.venue : "",
     });
   };
-  const visible = useMemo(() => {
-    let previousStart = -1;
-    let previousEnd = -1;
-    return (start: number, end: number) => {
-      if (start === previousStart && end === previousEnd) return;
-      previousStart = start;
-      previousEnd = end;
-      const collections = new Set<string>();
-      for (let index = start; index < end; index++)
-        collections.add(rows[index].event.order.book.collection_id);
-      const ids = [...collections];
-      setVisibleCollections((old) =>
-        old.length === ids.length && old.every((id, index) => id === ids[index])
-          ? old
-          : ids,
+  const visible = useCallback(
+    (start: number, end: number, anchor = start) => {
+      setVisibleCollections(
+        previewCollections(
+          start,
+          end,
+          anchor,
+          (i) => rows[i].event.order.book.collection_id,
+        ),
       );
-    };
-  }, [rows]);
+    },
+    [rows],
+  );
   const collections = useMemo(
     () => catalog.types.map((row) => row.id),
     [catalog.types],
@@ -260,6 +284,8 @@ export function FeedPage({ context }: { context: TelegramContext }) {
     ],
     [catalog.directory, collection, currency],
   );
+  const selectedChange =
+    selected?.kind === "repriced" ? priceChangePercent(selected) : undefined;
   const selectedDiscount = selected ? discount(selected) : undefined;
   const collectionTypes = useMemo(
     () => new Map(catalog.types.map((row) => [row.id, row])),
@@ -323,16 +349,18 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               }}
             />
             <AppNavigation page="feed" />
-            <AllCollectionsButton
-              label="All collections"
-              active={!collection}
-              select={() => chooseCollection("")}
-            />
-            <CollectionRail
-              collections={catalog.types}
-              selected={collection}
-              select={chooseCollection}
-            />
+            <div className="activity-collections">
+              <AllCollectionsButton
+                label="All collections"
+                active={!collection}
+                select={() => chooseCollection("")}
+              />
+              <CollectionRail
+                collections={catalog.types}
+                selected={collection}
+                select={chooseCollection}
+              />
+            </div>
             <TraitPickers
               key={collection}
               collection={pickerCollection}
@@ -362,7 +390,43 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                   if (venue !== choice.venue) change({ ...choice, venue });
                 }}
               />
-              {liveStatus}
+              <span
+                role="status"
+                className={
+                  compactStatus
+                    ? "sr"
+                    : status === "Live"
+                      ? "status live"
+                      : "status"
+                }
+              >
+                {!compactStatus && <i />}
+                <span>{status}</span>
+              </span>
+              {filtered && !selection.error && (
+                <button
+                  className="activity-reset"
+                  type="button"
+                  aria-label="Reset feed filters"
+                  title="Reset feed filters"
+                  onClick={resetFilters}
+                >
+                  <svg
+                    viewBox="0 0 20 20"
+                    width="17"
+                    height="17"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M3 3v5h5M3 8a7 7 0 1 1 .8 6" />
+                  </svg>
+                  <span>Reset</span>
+                </button>
+              )}
             </div>
             {traitLimitReached && (
               <div className="notice" role="alert">
@@ -388,74 +452,22 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               !catalog.catalogLoading && (
                 <div className="notice" role="alert">
                   {selection.error}
-                  <button
-                    onClick={() => {
-                      setOpen(undefined);
-                      change({
-                        ...choice,
-                        collection: "",
-                        venue: "",
-                        traits: {},
-                      });
-                    }}
-                  >
-                    Clear filters
-                  </button>
+                  <button onClick={resetFilters}>Clear filters</button>
                 </div>
               )}
           </aside>
           <div className="market-results">
-            <div className="activity-tab-bar">
-              <div
-                className="segments activity-tabs"
-                role="group"
-                aria-label="Activity type"
-              >
-                {feedTabs.map((name) => (
-                  <button
-                    key={name}
-                    className={name === tab ? "active" : ""}
-                    aria-pressed={name === tab}
-                    aria-controls={name === tab ? "activity-mode" : undefined}
-                    onClick={() => {
-                      if (name === tab) return;
-                      change({ ...choice, kinds: activityTabs[name] });
-                    }}
-                  >
-                    {name}
-                  </button>
-                ))}
-              </div>
-              <div
-                id="activity-mode"
-                className="segments"
-                role="group"
-                aria-label="Activity selection"
-              >
-                <button
-                  type="button"
-                  className={choice.interesting ? "active" : ""}
-                  aria-pressed={choice.interesting}
-                  onClick={() => {
-                    if (!choice.interesting)
-                      change({ ...choice, interesting: true });
-                  }}
-                >
-                  Highlights
-                </button>
-                <button
-                  type="button"
-                  className={choice.interesting ? "" : "active"}
-                  aria-pressed={!choice.interesting}
-                  onClick={() => {
-                    if (choice.interesting)
-                      change({ ...choice, interesting: false });
-                  }}
-                >
-                  All activity
-                </button>
-              </div>
-            </div>
+            <ActivityToolbar
+              tab={tab}
+              highlights={choice.interesting}
+              status={status}
+              list={list}
+              onTab={(name) => change({ ...choice, kinds: activityTabs[name] })}
+              onHighlights={() =>
+                change({ ...choice, interesting: !choice.interesting })
+              }
+              onList={setListView}
+            />
             {tab === "Custom" && (
               <p className="activity-custom-events">
                 Events ·{" "}
@@ -499,7 +511,9 @@ export function FeedPage({ context }: { context: TelegramContext }) {
               <VirtualGiftGrid
                 orders={rows}
                 keyOf={keyOf}
-                className="activity-grid"
+                className={
+                  list ? "activity-grid activity-list" : "activity-grid"
+                }
                 label="Feed events"
                 busy={!!filters && !feed.ready && !feed.error && !rows.length}
                 visible={visible}
@@ -508,6 +522,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                   const book = row.event.order.book;
                   return (
                     <ActivityCard
+                      list={list}
                       row={row}
                       options={catalog.previewOptions}
                       collection={
@@ -526,14 +541,12 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                 }}
               />
               {feed.ready && !rows.length && (
-                <div className="empty" role="status">
-                  <strong>
-                    {choice.interesting
-                      ? "No highlights yet"
-                      : "No matching activity yet"}
-                  </strong>
-                  {!hasPending && <p>New events will appear here.</p>}
-                </div>
+                <EmptyActivity
+                  highlights={choice.interesting}
+                  filtered={filtered}
+                  pending={hasPending}
+                  reset={resetFilters}
+                />
               )}
               {feed.pageError && (
                 <div className="notice" role="alert">
@@ -584,7 +597,8 @@ export function FeedPage({ context }: { context: TelegramContext }) {
             notice={
               <div className="activity-detail-event">
                 <span>
-                  {activityLabel(selected)}{" "}
+                  {activityLabel(selected)}
+                  {selectedChange && " " + selectedChange}{" "}
                   <RelativeAge
                     at={activityTime(selected)}
                     label={activityLabel(selected)}

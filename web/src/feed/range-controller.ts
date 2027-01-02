@@ -25,7 +25,7 @@ type PageWait = {
 };
 type WatchState =
   | { kind: "connecting" | "reconnecting" }
-  | { kind: "live"; view: OrderData }
+  | { kind: "live"; range: OrderRange }
   | { kind: "failed"; error: string }
   | { kind: "closed" };
 /** Cached rows survive navigation; coverage, not the last row, determines unread work. */
@@ -60,7 +60,7 @@ export class RangeController {
         if (this.closed) return;
         if (requested) {
           const previous =
-            this.watch.kind === "live" ? this.watch.view.range : undefined;
+            this.watch.kind === "live" ? this.watch.range : undefined;
           // A moving end preserves cached rows and activity. A new subscription
           // or a dataset reset starts a fresh baseline.
           if (
@@ -73,8 +73,11 @@ export class RangeController {
             this.cancelPage();
           }
         }
-        this.watch = { kind: "live", view: data };
+        const resumed = this.watch.kind !== "live";
+        this.watch = { kind: "live", range: data.range };
         this.accept(data, requested);
+        // The viewport may have moved while waiting for the first frame.
+        if (resumed) this.queueViewport();
         if (requested && !this.cache.rows.length && this.cache.unread) {
           this.wantPage = true;
           this.retryPage(80);
@@ -109,13 +112,10 @@ export class RangeController {
     return { anchor: this.anchor, cache: this.cache };
   }
   start() {
-    this.unwatchStatus = liveSocket.watchStatus(
-      (status) => {
-        this.availability = status;
-        this.emit();
-      },
-      this.selection.source === "history" ? undefined : "orders",
-    );
+    this.unwatchStatus = liveSocket.watchStatus((status) => {
+      this.availability = status;
+      this.emit();
+    });
     this.source.watch(this.watchQuery());
   }
   close() {
@@ -208,14 +208,14 @@ export class RangeController {
     if (!this.viewport || this.closed) return;
     this.movement = setTimeout(() => {
       this.movement = undefined;
-      if (this.watch.kind !== "live" || this.pending || !this.viewport) return;
+      if (this.watch.kind !== "live" || !this.viewport) return;
       const gap = this.cache.unreadWithin(this.viewport);
       if (gap && !this.pageError) {
         this.wantPage = true;
         this.resumePage();
         return;
       }
-      const range = this.watch.view.range;
+      const range = this.watch.range;
       if (
         (range.start !== null &&
           this.viewport.start !== null &&
@@ -223,8 +223,19 @@ export class RangeController {
         (range.end !== null &&
           this.viewport.end !== null &&
           this.viewport.end >= range.end)
-      )
-        this.source.watch(this.watchQuery());
+      ) {
+        const query = this.watchQuery();
+        if (query.range?.start === range.start) return;
+        // Don't wait for a slow page at the tail when revisiting cached rows.
+        // Drop obsolete demand before the new watch emits its connecting status.
+        if (this.pending) {
+          if (this.viewport.end === this.cache.rows.at(-1)?.key) return;
+          this.pending.stop.abort();
+          this.pending = undefined;
+          this.wantPage = false;
+        }
+        this.source.watch(query);
+      }
     }, 80);
   }
   private async load(range: OrderRange) {
@@ -239,7 +250,7 @@ export class RangeController {
       this.failures = 0;
       this.wantPage = false;
       this.activity.rebase();
-      this.accept(page);
+      this.accept(page, undefined, this.watch.range);
       if (!page.data.length && this.cache.unread) {
         this.wantPage = true;
         this.retryPage(80);
@@ -261,11 +272,9 @@ export class RangeController {
       }
     }
   }
-  private accept(data: OrderData, requested?: OrderRange) {
-    const changes = this.cache.merge(data, requested);
-    // A finite read must not overwrite a newer observation from the active watch.
-    if (this.watch.kind === "live" && data !== this.watch.view)
-      this.cache.merge(this.watch.view);
+  private accept(data: OrderData, requested?: OrderRange, live?: OrderRange) {
+    // Pages only read uncovered gaps. A growing baseline cancels overlapping reads.
+    const changes = this.cache.merge(data, requested, live);
     if (!this.cache.unread) {
       this.pageError = "";
       this.wantPage = false;

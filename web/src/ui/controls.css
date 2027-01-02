@@ -529,6 +529,13 @@ body:has(.detail[open]) {
   font-size: 10px;
 }
 .attribute-rarity {
+  border-radius: 5px;
+  background: color-mix(
+    in srgb,
+    var(--rarity-color, var(--muted)) 12%,
+    transparent
+  );
+  padding: 1px 4px;
   color: var(--rarity-color, var(--muted));
   font-size: 10px;
   font-weight: 500;
@@ -648,11 +655,27 @@ body:has(.detail[open]) {
 .floor-loading > span:last-child {
   width: 65%;
 }
-.floor-load-error {
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border: 1px solid var(--line);
-  border-radius: 50%;
+
+.detail-attributes {
+  font-variant-numeric: tabular-nums;
+}
+.detail-attributes .floor-value {
+  padding-right: 6px;
+}
+.detail-attributes .market-quote-link .floor-value {
+  padding-right: 0;
+}
+.detail .listing-price .detail-price {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+@media (min-width: 366px) {
+  .detail .attribute-visual :is(.shared-icon, .option-art) {
+    width: 30px;
+    height: 30px;
+  }
+  .detail .attribute-name {
+    font-size: 12px;
+    line-height: 15px;
+  }
 }

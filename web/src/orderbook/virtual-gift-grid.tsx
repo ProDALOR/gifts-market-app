@@ -37,9 +37,8 @@ function locateAnchor<T>(
   if (old < orders.length && keyOf(orders[old], old) === key) return old;
   const index = orders.findIndex((order, i) => keyOf(order, i) === key);
   if (index >= 0 || !orders.length) return index;
-  const keys = new Map(
-    orders.map((order, index) => [keyOf(order, index), index]),
-  );
+  const keys = new Map<string, number>();
+  for (let i = 0; i < orders.length; i++) keys.set(keyOf(orders[i], i), i);
 
   for (let i = Math.max(0, old); i < previous.length; i++) {
     const next = keys.get(keyOf(previous[i], i));
@@ -86,10 +85,13 @@ export function VirtualGiftGrid<T>({
   const geometry = useRef({ columns: 3, stride: 118, gap: 6 });
   const [range, setRange] = useState({ start: 0, end: 30, top: 0, bottom: 0 });
   const previous = useRef(orders);
+  const reported = useRef({ start: -1, end: -1, anchor: -1 });
   const saved = anchor.current;
   const nextAnchor =
     previous.current !== orders && saved
-      ? locateAnchor(orders, previous.current, saved, anchorKey)
+      ? anchorByPosition
+        ? Math.min(saved.index, orders.length - 1)
+        : locateAnchor(orders, previous.current, saved, anchorKey)
       : -1;
   let rendered = orders.length
     ? range
@@ -188,16 +190,28 @@ export function VirtualGiftGrid<T>({
           : next,
       );
       const rowStart = first * columns;
-      const savedOffset = saved
-        ? orders
-            .slice(rowStart, rowStart + columns)
-            .findIndex(
-              (order, i) => anchorKey(order, rowStart + i) === saved.key,
-            )
-        : -1;
       // Keep the same gift when a wider row starts with an earlier sibling.
-      const index = rowStart + Math.max(0, savedOffset);
-      visible(next.start, next.end, Math.min(orders.length - 1, index));
+      let index = rowStart;
+      if (saved) {
+        const end = Math.min(rowStart + columns, orders.length);
+        for (let i = rowStart; i < end; i++) {
+          if (anchorKey(orders[i], i) === saved.key) {
+            index = i;
+            break;
+          }
+        }
+      }
+      const point = Math.min(orders.length - 1, index);
+      const last = reported.current;
+      if (
+        layoutChanged ||
+        last.start !== next.start ||
+        last.end !== next.end ||
+        last.anchor !== point
+      ) {
+        reported.current = { start: next.start, end: next.end, anchor: point };
+        visible(next.start, next.end, point);
+      }
       // Other grids retain their first visible row when scrolled below the header.
       anchor.current =
         (!atHead || (!followHead && window.scrollY > 0)) &&

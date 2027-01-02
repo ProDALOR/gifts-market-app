@@ -1,4 +1,4 @@
-//! Shared ranking semantics for active indexes and durable execution indexes.
+//! Shared ranking semantics for active indexes and ClickHouse sales.
 use crate::{state::decimal, types::Sort};
 use market_hub_protocol::wire as w;
 use rust_decimal::Decimal;
@@ -9,9 +9,6 @@ impl Sort {
     }
     pub fn descending(self) -> bool {
         matches!(self, Self::PriceDesc | Self::TimeDesc | Self::NumberDesc)
-    }
-    pub(crate) fn is_time(self) -> bool {
-        matches!(self, Self::TimeAsc | Self::TimeDesc)
     }
     pub fn criterion(self) -> u8 {
         match self {
@@ -43,33 +40,6 @@ impl Sort {
             }
             _ => decimal(&order.price)?,
         })
-    }
-}
-/// Price and number use exact decimal order. Time uses the execution position
-/// directly in both the book index and the uncommitted tail.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct ExecutionRank([u8; 58]);
-impl ExecutionRank {
-    pub(crate) const MIN: Self = Self([0; 58]);
-    pub(crate) const MAX: Self = Self([255; 58]);
-
-    pub(crate) fn new(sort: Sort, value: Decimal) -> Self {
-        if sort.is_time() {
-            Self::MIN
-        } else {
-            Self(ordered_decimal(value))
-        }
-    }
-
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, Status> {
-        bytes
-            .try_into()
-            .map(Self)
-            .map_err(|_| Status::data_loss("invalid execution rank key"))
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.0
     }
 }
 // Fixed-width signed decimal ordering without conversion to floating point.

@@ -6,29 +6,21 @@ use std::sync::Arc;
 fn bid(
     id: &str,
     price: &str,
-    model: Option<&str>,
-    backdrop: Option<&str>,
-    pattern: Option<&str>,
+    traits: &[(&str, &str)],
     number: Option<i64>,
     expiry: Option<i64>,
     quantity: &str,
 ) -> w::Change {
     let mut attributes = std::collections::BTreeMap::new();
-    for (key, value) in [
-        ("tg.model", model),
-        ("tg.backdrop", backdrop),
-        ("tg.pattern", pattern),
-    ] {
-        if let Some(value) = value {
-            attributes.insert(
-                key.into(),
-                w::AttributePredicate {
-                    predicate: Some(w::attribute_predicate::Predicate::Eq(w::AttributeValue {
-                        value: Some(w::attribute_value::Value::OptionId(value.into())),
-                    })),
-                },
-            );
-        }
+    for &(key, value) in traits {
+        attributes.insert(
+            key.into(),
+            w::AttributePredicate {
+                predicate: Some(w::attribute_predicate::Predicate::Eq(w::AttributeValue {
+                    value: Some(w::attribute_value::Value::OptionId(value.into())),
+                })),
+            },
+        );
     }
     if let Some(number) = number {
         attributes.insert(
@@ -62,43 +54,41 @@ async fn quotes_match_all_gift_conditions_and_keep_trait_references_conservative
         .apply(w::Batch {
             cursor: "bids".into(),
             changes: vec![
-                bid("collection", "5", None, None, None, None, None, "10"),
-                bid("model", "8", Some("m"), None, None, None, None, "4"),
-                bid("backdrop", "7", None, Some("b"), None, None, None, "3"),
-                bid("pair", "12", Some("m"), Some("b"), None, None, None, "2"),
-                bid("symbol", "6", None, None, Some("symbol"), None, None, "1"),
+                bid("collection", "5", &[], None, None, "10"),
+                bid("model", "8", &[("tg.model", "m")], None, None, "4"),
+                bid("backdrop", "7", &[("tg.backdrop", "b")], None, None, "3"),
+                bid(
+                    "pair",
+                    "12",
+                    &[("tg.model", "m"), ("tg.backdrop", "b")],
+                    None,
+                    None,
+                    "2",
+                ),
+                bid("symbol", "6", &[("tg.pattern", "symbol")], None, None, "1"),
                 bid(
                     "number",
                     "20",
-                    Some("m"),
-                    Some("b"),
-                    Some("symbol"),
+                    &[
+                        ("tg.model", "m"),
+                        ("tg.backdrop", "b"),
+                        ("tg.pattern", "symbol"),
+                    ],
                     Some(123),
                     None,
                     "1",
                 ),
-                bid(
-                    "wrong-number",
-                    "900",
-                    None,
-                    None,
-                    None,
-                    Some(124),
-                    None,
-                    "1",
-                ),
+                bid("wrong-number", "900", &[], Some(124), None, "1"),
                 bid(
                     "wrong-model",
                     "800",
-                    Some("otherm"),
-                    None,
-                    None,
+                    &[("tg.model", "otherm")],
                     None,
                     None,
                     "1",
                 ),
-                bid("expired", "700", None, None, None, None, Some(1), "1"),
-                bid("empty", "600", None, None, None, None, None, "0"),
+                bid("expired", "700", &[], None, Some(1), "1"),
+                bid("empty", "600", &[], None, None, "0"),
             ],
         })
         .unwrap();
@@ -239,7 +229,7 @@ async fn bid_dependencies_and_expiry_invalidate_at_the_shared_refresh_boundary()
     writer
         .apply(w::Batch {
             cursor: "bid-base".into(),
-            changes: vec![bid("base", "5", None, None, None, None, None, "1")],
+            changes: vec![bid("base", "5", &[], None, None, "1")],
         })
         .unwrap();
     let reads =
@@ -269,16 +259,7 @@ async fn bid_dependencies_and_expiry_invalidate_at_the_shared_refresh_boundary()
     writer
         .apply(w::Batch {
             cursor: "bid-change".into(),
-            changes: vec![bid(
-                "higher",
-                "9",
-                None,
-                None,
-                None,
-                None,
-                Some(expiry),
-                "1",
-            )],
+            changes: vec![bid("higher", "9", &[], None, Some(expiry), "1")],
         })
         .unwrap();
     assert!(

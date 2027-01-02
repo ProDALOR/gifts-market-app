@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import { GiftLookup } from "./gift-lookup";
 import {
+  AppNavigation,
   AppLink,
   MarketLink,
   useNavigation,
   useSharedCurrency,
 } from "../app/navigation";
-import { BrandMark } from "../brand/brand-mark";
+import { AppHeader } from "../app/header";
+
 import { useCollectionCatalog } from "../catalog/use-catalog";
 import type { ValuationResponse } from "../market";
 import { marketScopeSelection } from "../orderbook/attribute-market";
@@ -15,10 +17,9 @@ import type { TelegramContext } from "../telegram";
 import { CurrencyPicker } from "../ui/pickers";
 import { ShareStatus, useSharing } from "../use-sharing";
 import { FloorsProvider } from "../valuation/floors";
-import { giftPagePath, giftSlugFromInput } from "../valuation/slug";
+
 import { useOrderValuation } from "../valuation/use-order-valuation";
 import { GiftDetailsView } from "./gift-details";
-import "./gift-page.css";
 
 const currencies = ["GRAM", "XTR"];
 
@@ -31,84 +32,43 @@ export function GiftPage({
   slug?: string;
   invalid?: boolean;
 }) {
-  return (
-    <main className="gift-page">
-      {slug ? (
-        <GiftBySlug key={slug} context={context} slug={slug} />
-      ) : (
-        <>
-          <header className="gift-page-header">
-            <BrandMark />
-            <AppLink className="detail-link detail-telegram" page="market">
-              Market
-            </AppLink>
-          </header>
-          <GiftLinkForm invalid={invalid} />
-        </>
-      )}
-    </main>
-  );
-}
-function GiftLinkForm({ invalid }: { invalid?: boolean }) {
   const navigation = useNavigation();
-  const [currency] = useSharedCurrency();
-  const [error, setError] = useState(
-    invalid ? "That gift link is invalid." : "",
-  );
-  const open = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const input = String(new FormData(event.currentTarget).get("gift") ?? "");
-    const slug = giftSlugFromInput(input);
-    if (!slug) {
-      setError(
-        "Enter a Telegram gift link or a slug such as MythMask-52692.",
-      );
-      return;
-    }
-    if (navigation) navigation.openGift(slug);
-    else
-      location.assign(
-        `${giftPagePath(slug)}?${new URLSearchParams({ currency })}`,
-      );
+  const [currency, setCurrency] = useSharedCurrency();
+  const close = () => {
+    if (navigation?.route.index) history.back();
+    else if (navigation) navigation.go("market", undefined, true);
+    else location.assign("/");
   };
   return (
-    <form className="gift-link-form" onSubmit={open}>
-      <h1>Open a gift</h1>
-      <label htmlFor="gift-link-input">Telegram gift link</label>
-      <div className="gift-link-controls">
-        <input
-          id="gift-link-input"
-          name="gift"
-          inputMode="url"
-          autoCapitalize="off"
-          autoComplete="off"
-          spellCheck={false}
-          maxLength={512}
-          placeholder="https://t.me/nft/MythMask-52692"
-          aria-invalid={!!error}
-          aria-describedby={error ? "gift-link-error" : undefined}
-          onChange={() => setError("")}
-          required
-        />
-        <button className="detail-link" type="submit">
-          Open gift
-        </button>
-      </div>
-      {error && (
-        <p id="gift-link-error" role="alert">
-          {error}
-        </p>
-      )}
-    </form>
+    <div className="workspace">
+      <main className="market-shell orderbook gift-shell">
+        <aside className="market-sidebar">
+          <AppHeader
+            context={context}
+            currencies={currencies}
+            currency={currency}
+            changeCurrency={setCurrency}
+          />
+          <AppNavigation page="gift" />
+        </aside>
+        {slug ? (
+          <GiftBySlug key={slug} context={context} slug={slug} close={close} />
+        ) : (
+          <GiftLookup invalid={invalid} close={close} />
+        )}
+      </main>
+    </div>
   );
 }
 
 function GiftBySlug({
+  close,
   context,
   slug,
 }: {
   context: TelegramContext;
   slug: string;
+  close: () => void;
 }) {
   const navigation = useNavigation();
   const [currency, setCurrency] = useSharedCurrency();
@@ -127,13 +87,13 @@ function GiftBySlug({
     optionsError,
     retryOptions,
   } = useCollectionCatalog(collectionId);
-  const fallbackName = slug.slice(0, slug.lastIndexOf("-"));
+  const fallbackName = slug
+    .slice(0, slug.lastIndexOf("-"))
+    .replace(/([a-z])([A-Z])/g, "$1 $2");
   const names = useMemo(
     () =>
       new Map(
-        collectionId
-          ? [[collectionId, collection?.name ?? fallbackName]]
-          : [],
+        collectionId ? [[collectionId, collection?.name ?? fallbackName]] : [],
       ),
     [collectionId, collection?.name, fallbackName],
   );
@@ -146,63 +106,60 @@ function GiftBySlug({
     navigation?.rememberLocation();
   };
   return (
-    <>
-      <header className="gift-page-header">
-        <AppLink page="gift" className="detail-link detail-telegram">
-          Another gift
-        </AppLink>
-        <div className="gift-page-actions">
-          <CurrencyPicker
-            currencies={currencies}
-            value={currency}
-            change={changeCurrency}
-          />
-          {subject ? (
+    <FloorsProvider
+      currency={currency}
+      collection={collectionId}
+      order={subject}
+    >
+      <GiftDetailsView
+        close={close}
+        tools={
+          <div className="gift-page-actions">
+            <AppLink page="gift">Another gift</AppLink>
+            <CurrencyPicker
+              currencies={currencies}
+              value={currency}
+              change={changeCurrency}
+            />
+          </div>
+        }
+        marketAction={
+          subject && (
             <MarketLink
-              className="detail-link detail-telegram"
+              className="detail-link detail-market"
               selection={marketScopeSelection(subject.book, {}, "asks")}
             >
               Open Market
             </MarketLink>
-          ) : (
-            <AppLink className="detail-link detail-telegram" page="market">
-              Open Market
-            </AppLink>
-          )}
-        </div>
-      </header>
-      <ShareStatus sharing={sharing} />
-      <FloorsProvider
+          )
+        }
+        subject={subject}
+        valuation={state}
+        collectionId={collectionId}
         currency={currency}
-        collection={collectionId}
-        order={subject}
-      >
-        <GiftDetailsView
-          subject={subject}
-          valuation={state}
-          collectionId={collectionId}
-          currency={currency}
-          collectionName={fallbackName}
-          options={options}
-          names={names}
-          collectionPreview={collection?.preview ?? undefined}
-          slug={slug}
-          notice={
-            optionsError && (
+        collectionName={fallbackName}
+        options={options}
+        names={names}
+        collectionPreview={collection?.preview ?? undefined}
+        slug={slug}
+        notice={
+          <>
+            <ShareStatus sharing={sharing} />
+            {optionsError && (
               <div className="notice" role="status">
                 Gift artwork and traits are unavailable.
                 <button onClick={retryOptions}>Retry</button>
               </div>
-            )
-          }
-          share={
-            sharing.available
-              ? (slug, currency_id) =>
-                  void sharing.share({ type: "gift", slug, currency_id })
-              : undefined
-          }
-        />
-      </FloorsProvider>
-    </>
+            )}
+          </>
+        }
+        share={
+          sharing.available
+            ? (slug, currency_id) =>
+                void sharing.share({ type: "gift", slug, currency_id })
+            : undefined
+        }
+      />
+    </FloorsProvider>
   );
 }

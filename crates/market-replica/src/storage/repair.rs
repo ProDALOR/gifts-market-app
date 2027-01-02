@@ -1,42 +1,9 @@
 //! Repair the canonical store from verified blocks under a durable rollback savepoint.
 use super::*;
 use crate::book_index::BookPartition;
-use market_hub_protocol::sync_blocks::{
-    BlockDigest, BlockId, DAY_MS, DayCacheRow, ManifestBuilder, cached_day, day, day_cache_row,
-};
-use std::{
-    collections::{BTreeMap, HashSet},
-    ops::Bound::{Excluded, Included, Unbounded},
-};
-
+use market_hub_protocol::sync_blocks::{BlockDigest, BlockId, ManifestBuilder};
+use std::collections::{BTreeMap, HashSet};
 impl Snapshot {
-    #[cfg(test)]
-    pub(crate) fn blocks(
-        &self,
-        check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        self.read_blocks(None, false, check)
-    }
-
-    pub(crate) fn blocks_with_state(
-        &self,
-        state: Option<&State>,
-        check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        self.read_blocks(state, true, check)
-    }
-
-    fn read_blocks(
-        &self,
-        state: Option<&State>,
-        cache: bool,
-        check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        let mut blocks = self.current_manifest(state, &check)?;
-        blocks.extend(self.execution_blocks(cache, check)?);
-        Ok(blocks)
-    }
-
     pub(crate) fn current_manifest(
         &self,
         state: Option<&State>,
@@ -91,69 +58,12 @@ impl Snapshot {
             .map(|(id, digest)| digest.finish(id))
             .collect())
     }
-
-    pub(crate) fn execution_blocks(
-        &self,
-        cache: bool,
-        check: impl Fn() -> Result<(), Status>,
-    ) -> Result<Vec<w::SnapshotBlock>, Status> {
-        let mut blocks = Vec::new();
-        let versions = if cache {
-            day_hashes::read(&self.read)?
-        } else {
-            None
-        };
-        let executions = self.read.open_table(EXECUTIONS).map_err(failure)?;
-        let mut start = Unbounded;
-        let mut computed = Vec::new();
-        while let Some(entry) = executions
-            .range((start, Unbounded))
-            .map_err(failure)?
-            .next()
-        {
-            check()?;
-            let (key, _) = entry.map_err(failure)?;
-            let day = day(key.value().0);
-            let from = day.checked_mul(DAY_MS).ok_or_else(invalid_day)?;
-            let until = from.checked_add(DAY_MS).ok_or_else(invalid_day)?;
-            start = Included((until, "", ""));
-            let version = day_hashes::get(versions.as_ref(), day)?;
-            if let Some(block) = version.and_then(|row| cached_day(day, row, row.0)) {
-                blocks.push(block);
-                continue;
-            }
-            let mut digest = BlockDigest::default();
-            for (i, entry) in executions
-                .range((Included((from, "", "")), Excluded((until, "", ""))))
-                .map_err(failure)?
-                .enumerate()
-            {
-                if i.is_multiple_of(512) {
-                    check()?;
-                }
-                let (_, payload) = entry.map_err(failure)?;
-                digest.push(payload.value());
-            }
-            let block = digest.finish(BlockId::Executions(day));
-            if cache {
-                computed.push((day, day_cache_row(version.map_or(0, |row| row.0), &block)));
-            }
-            blocks.push(block);
-        }
-        day_hashes::save(&self._store, computed);
-        Ok(blocks)
-    }
 }
-
+// Retain the existing key so interrupted repairs can roll back after an upgrade.
+// Keep this on-disk key so an interrupted repair from a previous version rolls back.
 const REPAIR_MARKER: &str = "history_repair_savepoint";
 const REPAIR_BATCH_ROWS: usize = 4_000;
 const REPAIR_BATCH_BYTES: usize = 4 * 1024 * 1024;
-
-pub(crate) struct SnapshotRepair {
-    pub previous: Snapshot,
-    pub state: State,
-    savepoint: u64,
-}
 
 impl Store {
     pub(crate) fn recover_repair(&self) -> Result<(), Status> {
@@ -172,62 +82,26 @@ impl Store {
         staged: &Snapshot,
         replace: &BTreeSet<BlockId>,
         cursor: &str,
-        state: State,
-        verified_days: &[(i64, DayCacheRow)],
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<State, Status> {
-        let repair = self.begin_snapshot_repair(staged, replace, state, check)?;
-        self.finish_snapshot_repair(repair, staged, replace, cursor, verified_days, check)
-    }
-
-    pub(crate) fn begin_snapshot_repair(
-        &self,
-        staged: &Snapshot,
-        replace: &BTreeSet<BlockId>,
         mut state: State,
         check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<SnapshotRepair, Status> {
+    ) -> Result<State, Status> {
         check()?;
         let previous = self.snapshot()?;
         let savepoint = self.begin_repair()?;
-        if let Err(error) = self.repair_current(&previous, staged, replace, &mut state, check) {
-            self.recover_repair()?;
-            return Err(error);
-        }
-        Ok(SnapshotRepair {
-            previous,
-            state,
-            savepoint,
-        })
-    }
-
-    pub(crate) fn finish_snapshot_repair(
-        &self,
-        repair: SnapshotRepair,
-        staged: &Snapshot,
-        replace: &BTreeSet<BlockId>,
-        cursor: &str,
-        verified_days: &[(i64, DayCacheRow)],
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<State, Status> {
         let result = (|| {
-            self.repair_executions(&repair.previous, staged, replace, check)?;
+            self.repair_current(&previous, staged, replace, &mut state, check)?;
             check()?;
             let tx = self.begin_write()?;
             checkpoint(&tx, cursor)?;
-            day_hashes::install_verified(&tx, verified_days)?;
             tx.open_table(META)
                 .map_err(failure)?
                 .remove(REPAIR_MARKER)
                 .map_err(failure)?;
-            if !tx
-                .delete_persistent_savepoint(repair.savepoint)
-                .map_err(failure)?
-            {
+            if !tx.delete_persistent_savepoint(savepoint).map_err(failure)? {
                 return Err(Status::data_loss("repair savepoint missing"));
             }
             tx.commit().map_err(failure)?;
-            Ok(repair.state)
+            Ok(state)
         })();
         if result.is_err() {
             // A failed final commit may already have taken effect. The marker
@@ -264,13 +138,6 @@ impl Store {
     ) -> Result<(), Status> {
         let before = previous.read.open_table(CURRENT).map_err(failure)?;
         let after = staged.read.open_table(CURRENT).map_err(failure)?;
-        if after.is_empty().map_err(failure)?
-            && replace
-                .iter()
-                .all(|id| matches!(id, BlockId::Executions(_)))
-        {
-            return Ok(());
-        }
         if before.len().map_err(failure)? != state.current_count() as u64 {
             return Err(Status::data_loss(
                 "replica repair state differs from storage",
@@ -379,54 +246,6 @@ impl Store {
         })
     }
 
-    fn repair_executions(
-        &self,
-        previous: &Snapshot,
-        staged: &Snapshot,
-        replace: &BTreeSet<BlockId>,
-        check: &impl Fn() -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        let previous = previous.read.open_table(EXECUTIONS).map_err(failure)?;
-        let staged = staged.read.open_table(EXECUTIONS).map_err(failure)?;
-        let mut ranges = Vec::new();
-        for block in replace {
-            let BlockId::Executions(day) = block else {
-                continue;
-            };
-            let from = day.checked_mul(DAY_MS).ok_or_else(invalid_day)?;
-            let until = from.checked_add(DAY_MS).ok_or_else(invalid_day)?;
-            ranges.push(
-                previous
-                    .range((from, "", "")..(until, "", ""))
-                    .map_err(failure)?,
-            );
-        }
-        // Remove every changed identity before inserting new rows. Moves
-        // across days may otherwise collide with their old identity.
-        let removals = differing_executions(ranges.into_iter().flatten(), &staged, check);
-        self.write_repair_batches("history.remove", removals, check, |tx, batch| {
-            let mut tables = ExecutionTables::open(tx)?;
-            let mut changed_days = BTreeSet::new();
-            for (key, payload) in batch {
-                let key = key.value();
-                tables.remove(key, payload.value())?;
-                changed_days.insert(day(key.0));
-            }
-            day_hashes::invalidate(tx, changed_days)
-        })?;
-        let updates = differing_executions(staged.iter().map_err(failure)?, &previous, check);
-        self.write_repair_batches("history.upsert", updates, check, |tx, batch| {
-            let mut tables = ExecutionTables::open(tx)?;
-            let mut changed_days = BTreeSet::new();
-            for (key, payload) in batch {
-                let key = key.value();
-                tables.insert(key, payload.value())?;
-                changed_days.insert(day(key.0));
-            }
-            day_hashes::invalidate(tx, changed_days)
-        })
-    }
-
     fn write_repair_batches<T>(
         &self,
         stage: &'static str,
@@ -503,110 +322,6 @@ impl Store {
     }
 }
 
-type ExecutionRow<'a> = (
-    redb::AccessGuard<'a, TimeKey<'static>>,
-    redb::AccessGuard<'a, &'static [u8]>,
-);
-
-fn differing_executions<'a>(
-    rows: impl Iterator<Item = Result<ExecutionRow<'a>, redb::StorageError>> + 'a,
-    other: &'a redb::ReadOnlyTable<TimeKey<'static>, &'static [u8]>,
-    check: &'a impl Fn() -> Result<(), Status>,
-) -> impl Iterator<Item = Result<(usize, ExecutionRow<'a>), Status>> + 'a {
-    rows.enumerate().filter_map(move |(n, row)| {
-        let compare = || {
-            if n.is_multiple_of(REPAIR_BATCH_ROWS) {
-                check()?;
-            }
-            let (key, value) = row.map_err(failure)?;
-            let same = other
-                .get(key.value())
-                .map_err(failure)?
-                .is_some_and(|old| old.value() == value.value());
-            Ok((!same).then(|| (value.value().len(), (key, value))))
-        };
-        compare().transpose()
-    })
-}
-
-struct ExecutionTables<'tx> {
-    executions: redb::Table<'tx, TimeKey<'static>, &'static [u8]>,
-    identities: redb::Table<'tx, (&'static str, &'static str), i64>,
-    index: redb::Table<'tx, IndexKey<'static>, ()>,
-    ranked: redb::Table<'tx, RankedExecution<'static>, ()>,
-}
-impl<'tx> ExecutionTables<'tx> {
-    fn open(tx: &'tx WriteTransaction) -> Result<Self, Status> {
-        Ok(Self {
-            executions: tx.open_table(EXECUTIONS).map_err(failure)?,
-            identities: tx.open_table(IDENTITIES).map_err(failure)?,
-            index: tx.open_table(INDEX).map_err(failure)?,
-            ranked: tx.open_table(SORTED).map_err(failure)?,
-        })
-    }
-    fn insert(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
-        if self
-            .identities
-            .get((key.1, key.2))
-            .map_err(failure)?
-            .is_some()
-        {
-            return Err(Status::data_loss(
-                "snapshot execution conflicts with a retained identity",
-            ));
-        }
-        let order = w::Order::decode(payload).map_err(failure)?;
-        insert_ranks(&mut self.ranked, &order)?;
-        for IndexTerm { kind, path, value } in execution_indexes(&order)? {
-            self.index
-                .insert((kind as u8, path.as_slice(), value.as_slice(), key), ())
-                .map_err(failure)?;
-        }
-        self.identities
-            .insert((key.1, key.2), key.0)
-            .map_err(failure)?;
-        self.executions.insert(key, payload).map_err(failure)?;
-        Ok(())
-    }
-    fn remove(&mut self, key: TimeKey<'_>, payload: &[u8]) -> Result<(), Status> {
-        let order = w::Order::decode(payload).map_err(failure)?;
-        remove_execution_indexes(&order, key, &mut self.ranked, &mut self.index)?;
-        self.executions.remove(key).map_err(failure)?;
-        self.identities.remove((key.1, key.2)).map_err(failure)?;
-        Ok(())
-    }
-}
-
-pub(super) fn remove_execution_indexes(
-    order: &w::Order,
-    key: TimeKey<'_>,
-    ranked: &mut redb::Table<'_, RankedExecution<'static>, ()>,
-    index: &mut redb::Table<'_, IndexKey<'static>, ()>,
-) -> Result<(), Status> {
-    let book = order
-        .book
-        .as_ref()
-        .ok_or_else(|| Status::data_loss("execution book missing"))?;
-    for sort in DURABLE_HISTORY_RANKS {
-        let value = ExecutionRank::new(sort, sort.rank(order, true)?);
-        ranked
-            .remove((
-                sort.criterion(),
-                book.item_type_id.as_str(),
-                book.currency_id.as_str(),
-                value.as_bytes(),
-                key,
-            ))
-            .map_err(failure)?;
-    }
-    for IndexTerm { kind, path, value } in execution_indexes(order)? {
-        index
-            .remove((kind as u8, path.as_slice(), value.as_slice(), key))
-            .map_err(failure)?;
-    }
-    Ok(())
-}
-
 pub(super) fn pending_savepoint(
     meta: &impl ReadableTable<&'static str, &'static [u8]>,
 ) -> Result<Option<u64>, Status> {
@@ -617,7 +332,7 @@ pub(super) fn pending_savepoint(
                 .value()
                 .try_into()
                 .map(u64::from_be_bytes)
-                .map_err(|_| Status::data_loss("invalid history repair marker"))
+                .map_err(|_| Status::data_loss("invalid replica repair marker"))
         })
         .transpose()
 }
@@ -637,135 +352,14 @@ pub(super) fn restore_savepoint(
         ));
     }
     tx.commit().map_err(failure)?;
-    tracing::info!("rolled back incomplete replica history repair");
+    tracing::info!("rolled back incomplete replica repair");
     Ok(())
-}
-
-fn invalid_day() -> Status {
-    Status::data_loss("invalid execution day")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{catalog, entity, order, upsert};
-
-    #[test]
-    fn day_hashes_survive_reopen_and_an_old_scan_cannot_restore_an_invalidated_hash() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("replica.redb");
-        let store = Store::open(&path, "cached").unwrap();
-        let execution = |id: &str, day| {
-            upsert(entity(w::entity::Entity::Order(order(
-                id,
-                "1",
-                Some(day * DAY_MS),
-            ))))
-        };
-        let mut rows: Vec<_> = (0..520)
-            .map(|n| execution(&format!("sale-{n:04}"), 1))
-            .collect();
-        rows.push(execution("second-day", 2));
-        store.apply(&rows, Some("seed")).unwrap();
-        let checks = std::cell::Cell::new(0);
-        let check = || {
-            checks.set(checks.get() + 1);
-            Ok(())
-        };
-        let original = store
-            .snapshot()
-            .unwrap()
-            .blocks_with_state(None, check)
-            .unwrap();
-        assert!(checks.get() > 2);
-        drop(store);
-        let store = Store::open(&path, "cached").unwrap();
-        checks.set(0);
-        assert_eq!(
-            store
-                .snapshot()
-                .unwrap()
-                .blocks_with_state(None, check)
-                .unwrap(),
-            original
-        );
-        assert_eq!(checks.get(), 2, "one cache lookup per day and no row scan");
-
-        store
-            .apply(&[execution("late-1", 1)], Some("late-1"))
-            .unwrap();
-        let older = store.snapshot().unwrap();
-        store
-            .apply(&[execution("late-2", 1)], Some("late-2"))
-            .unwrap();
-        let older_blocks = older.blocks_with_state(None, || Ok(())).unwrap();
-        assert_eq!(older_blocks[0].rows, original[0].rows + 1);
-        let current = store.snapshot().unwrap();
-        let cache = day_hashes::read(&current.read).unwrap().unwrap();
-        assert_eq!(day_hashes::get(Some(&cache), 1).unwrap().unwrap().1, 0);
-        assert_eq!(
-            day_hashes::get(Some(&cache), 2).unwrap().map(|row| row.1),
-            Some(1)
-        );
-        let updated = current.blocks_with_state(None, || Ok(())).unwrap();
-        assert_eq!(updated[0].rows, original[0].rows + 2);
-        assert_eq!(updated[1], original[1]);
-        assert_eq!(current.checkpoint().unwrap().cursor, "late-2");
-    }
-
-    #[test]
-    fn verified_repair_installs_day_hashes_with_the_checkpoint() {
-        let directory = tempfile::tempdir().unwrap();
-        let canonical = Store::open(&directory.path().join("canonical.redb"), "cached").unwrap();
-        let staging = Store::open(&directory.path().join("staging.redb"), "cached").unwrap();
-        let rows: Vec<_> = (0..520)
-            .map(|n| {
-                entity(w::entity::Entity::Order(order(
-                    &format!("sale-{n:04}"),
-                    "1",
-                    Some(DAY_MS),
-                )))
-            })
-            .collect();
-        staging
-            .write_sync_rows(|tables| {
-                for row in &rows {
-                    tables.insert(row)?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let staged = staging.snapshot().unwrap();
-        let blocks = staged.blocks(|| Ok(())).unwrap();
-        let verified = [(1, day_cache_row(0, &blocks[0]))];
-        canonical
-            .repair_snapshot(
-                &staged,
-                &BTreeSet::new(),
-                "pinned",
-                State::default(),
-                &verified,
-                &|| Ok(()),
-            )
-            .unwrap();
-        let pinned = canonical.snapshot().unwrap();
-        let checks = std::cell::Cell::new(0);
-        assert_eq!(
-            pinned
-                .blocks_with_state(None, || {
-                    checks.set(checks.get() + 1);
-                    Ok(())
-                })
-                .unwrap(),
-            blocks
-        );
-        assert_eq!(
-            checks.get(),
-            1,
-            "already verified when installing the repair"
-        );
-        assert_eq!(pinned.checkpoint().unwrap().cursor, "pinned");
-    }
 
     #[test]
     fn startup_rejects_an_invalid_repair_marker_without_changing_the_checkpoint() {
@@ -783,7 +377,7 @@ mod tests {
 
         let error = Store::open(&path, "recovery").err().unwrap();
         assert_eq!(error.code(), tonic::Code::DataLoss);
-        assert_eq!(error.message(), "invalid history repair marker");
+        assert_eq!(error.message(), "invalid replica repair marker");
         let db = Database::open(&path).unwrap();
         let read = db.begin_read().unwrap();
         let meta = read.open_table(META).unwrap();
@@ -857,7 +451,6 @@ mod tests {
             &BTreeSet::new(),
             "after",
             saved.state().unwrap(),
-            &[],
             &|| {
                 let count = store
                     .snapshot()?

@@ -174,33 +174,6 @@ impl From<Sort> for i32 {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(from = "(i64, String, String)", into = "(i64, String, String)")]
-pub struct Position {
-    pub executed_at_ms: i64,
-    pub venue_id: String,
-    pub order_id: String,
-}
-impl Position {
-    pub fn stored(&self) -> (i64, &str, &str) {
-        (self.executed_at_ms, &self.venue_id, &self.order_id)
-    }
-}
-impl From<(i64, String, String)> for Position {
-    fn from((executed_at_ms, venue_id, order_id): (i64, String, String)) -> Self {
-        Self {
-            executed_at_ms,
-            venue_id,
-            order_id,
-        }
-    }
-}
-impl From<Position> for (i64, String, String) {
-    fn from(value: Position) -> Self {
-        (value.executed_at_ms, value.venue_id, value.order_id)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RankIdentity {
     First,
@@ -240,24 +213,4 @@ impl RankKey {
             _ => unreachable!("range boundary cannot be inserted into a rank index"),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum IndexKind {
-    Venue = 0,
-    ItemType = 1,
-    Book = 2,
-    Attribute = 3,
-}
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct IndexTerm {
-    pub kind: IndexKind,
-    pub path: Vec<u8>,
-    pub value: Vec<u8>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Leaf {
-    pub path: Vec<u8>,
-    pub value: Vec<u8>,
 }

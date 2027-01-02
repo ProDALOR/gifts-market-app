@@ -1,5 +1,6 @@
 import type { TelegramContext } from "../telegram";
-import { useMemo } from "react";
+import { GiftLookup } from "../previews/gift-lookup";
+import { useMemo, useState } from "react";
 import { selectionTarget } from "../telegram";
 import { targetWebsiteUrl } from "../targets";
 import type { Target } from "../targets";
@@ -32,6 +33,7 @@ export function AppHeader({
     label: string;
   };
 }) {
+  const [lookup, setLookup] = useState(false);
   const telegram = useSession();
   const navigation = useNavigation();
   const returnTo = navigation?.route.returnTo;
@@ -87,10 +89,23 @@ export function AppHeader({
       ) : (
         <BrandMark animated />
       )}
+      {lookup && <GiftLookup close={() => setLookup(false)} />}
       <div className="header-actions">
         {route.page === "market" && !returnTo && (
           <AppLink
             page="gift"
+            onClick={(event) => {
+              if (
+                !event.metaKey &&
+                !event.ctrlKey &&
+                !event.altKey &&
+                !event.shiftKey &&
+                event.button === 0
+              ) {
+                event.preventDefault();
+                setLookup(true);
+              }
+            }}
             className="header-action"
             aria-label="Open a Telegram gift link"
             title="Open a Telegram gift link"

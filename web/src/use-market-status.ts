@@ -9,10 +9,3 @@ export const useMarketStatus = (enabled = true) =>
     liveSocket.statusSnapshot,
     liveSocket.statusSnapshot,
   );
-
-export const useOrderAvailability = () =>
-  useSyncExternalStore(
-    liveSocket.watchAvailability,
-    liveSocket.orderStatusSnapshot,
-    () => "unavailable",
-  );

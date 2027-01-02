@@ -16,9 +16,6 @@ struct Peer {
     mode: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     addresses: Arc<Mutex<Vec<std::net::SocketAddr>>>,
-    history_reads: Arc<AtomicUsize>,
-    history_started: Arc<tokio::sync::Notify>,
-    release_history: Arc<tokio::sync::Notify>,
     requested_blocks: Arc<Mutex<Vec<Vec<BlockId>>>>,
 }
 
@@ -162,16 +159,6 @@ impl w::market_read_server::MarketRead for Peer {
             return Ok(Response::new(tokio_stream::iter(frames)));
         }
         assert_eq!(request.blocks.len(), 1);
-        if self.mode.load(Ordering::Relaxed) == 0 {
-            match BlockId::try_from(&request.blocks[0]).unwrap() {
-                BlockId::Executions(_) => {
-                    self.history_reads.fetch_add(1, Ordering::Relaxed);
-                    self.history_started.notify_one();
-                    self.release_history.notified().await;
-                }
-                _ => self.history_started.notified().await,
-            }
-        }
         let terminal = w::SnapshotRows {
             entities: vec![w::Entity {
                 entity: Some(w::entity::Entity::Currency(w::Currency::default())),
@@ -225,16 +212,12 @@ async fn sync_authenticates_the_session_and_watch_and_releases_it_on_drop() {
     let mut watch = hub.watch(session.cursor().into()).await.unwrap();
     assert_eq!(watch.message().await.unwrap().unwrap().cursor, "checkpoint");
     drop(watch);
-    let mut rows = session.read(vec![BlockId::Catalog, BlockId::Executions(0)]);
-    assert!(rows.next().await.unwrap().is_some());
-    assert_eq!(peer.history_reads.load(Ordering::Relaxed), 1);
-    peer.release_history.notify_one();
+    let mut rows = session.read(vec![BlockId::Catalog]);
     assert!(rows.next().await.unwrap().is_some());
     assert!(rows.next().await.unwrap().is_none());
-    assert_eq!(peer.history_reads.load(Ordering::Relaxed), 1);
     let addresses: std::collections::BTreeSet<_> =
         peer.addresses.lock().unwrap().iter().copied().collect();
-    assert_eq!(addresses.len(), 3);
+    assert_eq!(addresses.len(), 2);
     drop(rows);
     tokio::time::timeout(Duration::from_secs(2), async {
         while peer.closed.load(Ordering::Relaxed) == 0 {

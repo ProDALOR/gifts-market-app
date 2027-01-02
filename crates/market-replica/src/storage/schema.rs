@@ -1,9 +1,6 @@
 //! Validate the current local format and initialize empty replicas.
 use super::*;
 
-pub(super) const RANKS_READY: &str = "execution_ranks_v2";
-const OLD_RANKS_TABLE: &str = "execution_ranks_v1";
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Schema {
     Empty,
@@ -47,44 +44,16 @@ pub(super) fn inspect(database: &Database, source: &str) -> Result<Schema, Statu
         ));
     }
 
-    let current = meta
-        .get(RANKS_READY)
-        .map_err(failure)?
-        .is_some_and(|row| row.value() == b"1");
-    // An older binary may have added its own index and resumed writes while
-    // leaving the current marker behind. Its current-format index can be stale.
-    if !current
-        || read
-            .list_tables()
-            .map_err(failure)?
-            .any(|table| table.name() == OLD_RANKS_TABLE)
-    {
-        return Err(Status::failed_precondition(
-            "unsupported replica storage format; move replica.redb aside and resync from the hub",
-        ));
-    }
-    require_table(&read, CURRENT)?;
-    require_table(&read, EXECUTIONS)?;
-    require_table(&read, IDENTITIES)?;
-    require_table(&read, INDEX)?;
-    require_table(&read, SORTED)?;
+    read.open_table(CURRENT).map_err(|error| match error {
+        TableError::TableDoesNotExist(name) => {
+            Status::data_loss(format!("replica database is missing required table {name}"))
+        }
+        error => failure(error),
+    })?;
     Ok(match repair::pending_savepoint(&meta)? {
         Some(id) => Schema::InterruptedRepair(id),
         None => Schema::Current,
     })
-}
-
-fn require_table<K: redb::Key + 'static, V: redb::Value + 'static>(
-    read: &ReadTransaction,
-    table: TableDefinition<K, V>,
-) -> Result<(), Status> {
-    match read.open_table(table) {
-        Ok(_) => Ok(()),
-        Err(TableError::TableDoesNotExist(name)) => Err(Status::data_loss(format!(
-            "replica database is missing required table {name}",
-        ))),
-        Err(error) => Err(failure(error)),
-    }
 }
 
 pub(super) fn initialize(
@@ -99,13 +68,8 @@ pub(super) fn initialize(
     {
         let mut meta = tx.open_table(META).map_err(failure)?;
         meta.insert("source", source.as_bytes()).map_err(failure)?;
-        meta.insert(RANKS_READY, b"1".as_slice()).map_err(failure)?;
     }
     tx.open_table(CURRENT).map_err(failure)?;
-    tx.open_table(EXECUTIONS).map_err(failure)?;
-    tx.open_table(IDENTITIES).map_err(failure)?;
-    tx.open_table(INDEX).map_err(failure)?;
-    tx.open_table(SORTED).map_err(failure)?;
     check()?;
     tx.commit().map_err(failure)?;
     tracing::info!(

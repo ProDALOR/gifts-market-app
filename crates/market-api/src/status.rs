@@ -23,18 +23,11 @@ impl From<&market_gifts::SyncStatus> for MarketStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct MarketAvailability {
     pub status: MarketStatus,
-    /// Present when asks and bids have different availability from history.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = MarketStatus, required = false)]
-    pub orders: Option<MarketStatus>,
 }
 impl From<&market_gifts::SyncStatus> for MarketAvailability {
     fn from(status: &market_gifts::SyncStatus) -> Self {
-        let market = MarketStatus::from(status);
         Self {
-            status: market,
-            orders: (status.active_live && market != MarketStatus::Available)
-                .then_some(MarketStatus::Available),
+            status: MarketStatus::from(status),
         }
     }
 }
@@ -55,7 +48,6 @@ mod tests {
                     ready,
                     state,
                     updated_at: Some("2026-11-19T00:00:00Z".parse().unwrap()),
-                    active_live: false,
                 };
                 let expected = if !ready {
                     "unavailable"
@@ -70,19 +62,6 @@ mod tests {
                 );
                 let market = serde_json::to_value(MarketAvailability::from(&source)).unwrap();
                 assert_eq!(market, serde_json::json!({"status":expected}));
-                let live_orders = SyncStatus {
-                    active_live: true,
-                    ..source
-                };
-                let market = serde_json::to_value(MarketAvailability::from(&live_orders)).unwrap();
-                if expected == "available" {
-                    assert_eq!(market, serde_json::json!({"status":"available"}));
-                } else {
-                    assert_eq!(
-                        market,
-                        serde_json::json!({"status":expected,"orders":"available"})
-                    );
-                }
             }
         }
     }
