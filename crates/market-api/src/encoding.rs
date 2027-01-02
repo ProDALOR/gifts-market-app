@@ -144,7 +144,8 @@ pub(crate) fn write_order_update(
     sequence: u64,
     rates: &market_rates::RateSeries,
 ) -> serde_json::Result<()> {
-    let Some(previous) = previous else {
+    // Only snapshots carry coverage. Deltas cannot move the exclusive end.
+    let Some(previous) = previous.filter(|old| old.range == current.range) else {
         return serde_json::to_writer(
             writer,
             &ServerFrame::OrdersSnapshot {
@@ -426,6 +427,27 @@ mod tests {
         .unwrap();
         market_actors::OrderedEntry { order, key }
     }
+    #[test]
+    fn changed_coverage_sends_a_sequenced_replacement_even_for_identical_rows() {
+        let previous = empty();
+        let mut current = empty();
+        current.range.end = Some(row("v1", "boundary", "1").key);
+        let mut bytes = Vec::new();
+        write_order_update(
+            &mut bytes,
+            &"orders.1".into(),
+            Some(&previous),
+            &current,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["type"], "orders.snapshot");
+        assert_eq!(frame["sequence"], 7);
+        assert!(frame["range"]["end"].is_string());
+    }
+
     #[test]
     fn deltas_keep_venue_identity_and_deterministic_upsert_and_removal_order() {
         let previous = OrderResult {

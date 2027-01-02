@@ -39,7 +39,7 @@ pub(crate) struct MarketSubscriptionsActor {
     slots: Arc<Semaphore>,
     seeds: Arc<Semaphore>,
     feeds: HashMap<QueryKey, Weak<QueryFeed>>,
-    pending_seeds: HashMap<(QueryKey, u32), Weak<Seed>>,
+    pending_seeds: HashMap<QueryKey, Weak<Seed>>,
 }
 impl MarketSubscriptionsActor {
     pub fn new(
@@ -78,8 +78,8 @@ impl Handler<WatchOrders> for MarketSubscriptionsActor {
         if message.cancel.is_cancelled() || self.environment.stop.is_cancelled() {
             return Box::pin(async { Err(Status::cancelled("Watch cancelled")) });
         }
-        // An up-to-date feed covering the exact requested bounds already is a valid seed.
-        let key = range_key(&message.request, &message.read.range, message.read.options);
+        // Key by the request. Returned coverage moves as orders enter and leave the page.
+        let key = range_key(&message.request, &message.read);
         if let Some(feed) = self
             .feeds
             .get(&key)
@@ -87,10 +87,7 @@ impl Handler<WatchOrders> for MarketSubscriptionsActor {
             .filter(|feed| feed.reusable())
         {
             let initial = feed.sender.borrow().clone();
-            if let DataUpdate::Orders {
-                result, version, ..
-            } = &initial
-                && result.data.len() <= message.read.limit as usize
+            if let DataUpdate::Orders { version, .. } = &initial
                 && self
                     .orders
                     .revision(&self.reader, &message.request)
@@ -100,12 +97,11 @@ impl Handler<WatchOrders> for MarketSubscriptionsActor {
                 return Box::pin(async move { Ok(watch) });
             }
         }
-        let seed_key = (key, message.read.limit);
         let address = ctx.address();
         let stop = self.environment.stop.clone();
         let seed = if let Some(seed) = self
             .pending_seeds
-            .get(&seed_key)
+            .get(&key)
             .and_then(Weak::upgrade)
             .filter(|seed| seed.updates.borrow().is_none() && !seed.stop.is_cancelled())
         {
@@ -122,18 +118,17 @@ impl Handler<WatchOrders> for MarketSubscriptionsActor {
                 permit: Mutex::new(Some(permit)),
             });
             let pending = Arc::downgrade(&seed);
-            self.pending_seeds.insert(seed_key, pending.clone());
+            self.pending_seeds.insert(key, pending.clone());
             let orders = self.orders.clone();
             let seed_stop = seed.stop.clone();
-            let options = message.read.options;
             let request = message.request;
             let read = message.read;
             self.environment.jobs.spawn_on(async move {
                 let result = tokio::select! { biased;
                     _ = seed_stop.cancelled() => return,
-                    result = orders.range_wait(request.clone(), read, false) => result.map(|initial| OrdersFeed {
+                    result = orders.range_wait(request.clone(), read.clone()) => result.map(|initial| OrdersFeed {
                         request,
-                        options,
+                        read,
                         initial: Arc::new(initial.read.result),
                         version: initial.version,
                         observed: initial.observed,
@@ -194,11 +189,7 @@ impl MarketSubscriptionsActor {
         }
         let key = match &spec {
             FeedSpec::Catalog(ids) => QueryKey::Catalog(ids.clone()),
-            FeedSpec::Orders(selection) => range_key(
-                &selection.request,
-                &selection.initial.range,
-                selection.options,
-            ),
+            FeedSpec::Orders(selection) => range_key(&selection.request, &selection.read),
         };
         let initial = match &spec {
             FeedSpec::Orders(seed) => DataUpdate::Orders {
@@ -243,7 +234,7 @@ impl MarketSubscriptionsActor {
                 &feed,
                 self.orders.clone(),
                 selection.request,
-                selection.options,
+                selection.read,
                 self.reader.clone(),
                 permit,
             ),
@@ -261,15 +252,10 @@ impl MarketSubscriptionsActor {
     }
 }
 
-fn range_key(
-    request: &crate::query::OrderQuery,
-    range: &market_replica::KeyRange,
-    options: market_replica::ReadOptions,
-) -> QueryKey {
+fn range_key(request: &crate::query::OrderQuery, read: &market_replica::RangeRequest) -> QueryKey {
     QueryKey::Range {
-        options,
         selection: request.selection_key(),
-        range: Box::new(range.clone()),
+        read: Box::new(read.clone()),
     }
 }
 

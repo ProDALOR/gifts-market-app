@@ -292,13 +292,11 @@ async fn equivalent_catalog_watches_share_a_feed_and_keep_independent_leases() {
 
 fn seed(writer: &market_replica::ReplicaWriter, params: GiftOrderQuery) -> types::OrdersFeed {
     let (request, read) = crate::query::compile(params).unwrap();
-    let options = read.options;
     let batch = writer
         .reader()
         .query_range_checked(
             request.pin_request(),
-            read,
-            false,
+            read.clone(),
             crate::query::validate_order_collection,
             crate::protocol::include_order,
         )
@@ -306,7 +304,7 @@ fn seed(writer: &market_replica::ReplicaWriter, params: GiftOrderQuery) -> types
     let snapshot = crate::protocol::projected_read(batch).unwrap();
     types::OrdersFeed {
         request,
-        options,
+        read,
         initial: Arc::new(snapshot.read.result),
         version: snapshot.version,
         observed: snapshot.observed,
@@ -337,11 +335,9 @@ async fn exact_current_coverage_joins_without_read_admission_or_a_second_live_sl
     let h = Harness::new(writer.reader(), 1).await;
     let first = h.service.handle.watch_orders(query("gift")).await.unwrap();
     let busy = h.reads.handle().budget().try_query().unwrap();
-    let mut smaller = query("gift");
-    smaller.limit = 1;
     let joined = tokio::time::timeout(
         Duration::from_millis(100),
-        h.service.handle.watch_orders(smaller),
+        h.service.handle.watch_orders(query("gift")),
     )
     .await
     .expect("An exact current feed does not need another read")
@@ -585,8 +581,8 @@ async fn the_initial_snapshot_is_preserved_when_shared_updates_grow_before_consu
         2,
         "A slow consumer still receives its caller-sized first snapshot"
     );
-    assert_eq!(current.data.len(), 3);
-    assert_eq!(initial.range, current.range);
+    assert_eq!(current.data.len(), 2);
+    assert_ne!(initial.range, current.range);
     drop(watch);
     h.shutdown().await;
 }
@@ -694,6 +690,87 @@ async fn live_history_publishes_new_executions_and_late_backfills_within_its_per
     .unwrap();
     drop(watch);
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn bursts_move_open_and_anchored_pages_for_asks_bids_and_sales() {
+    use market_gifts::OrderSource;
+    use market_hub_protocol::wire as w;
+    for (source, mode) in [
+        (OrderSource::Asks, w::OrderMode::Ask),
+        (OrderSource::Bids, w::OrderMode::Bid),
+        (OrderSource::History, w::OrderMode::Executed),
+    ] {
+        let (_directory, mut writer) = fixture();
+        let make = |n: i64| {
+            let mut change = order(&n.to_string());
+            if let Some(w::change::Change::Upsert(w::Entity {
+                entity: Some(w::entity::Entity::Order(row)),
+            })) = &mut change.change
+            {
+                row.mode = mode as i32;
+                row.id = format!("row-{n}");
+                row.observed_at_ms = n;
+                row.executed_at_ms = (mode == w::OrderMode::Executed).then_some(n);
+            }
+            change
+        };
+        writer
+            .apply(w::Batch {
+                cursor: "seed".into(),
+                changes: vec![make(500), make(1)],
+            })
+            .unwrap();
+        let h = Harness::new(writer.reader(), 2).await;
+        let mut q = query("gift");
+        q.source = source;
+        q.sort = Some(market_gifts::GiftSort::TimeDesc);
+        q.limit = 80;
+        let seed = h.service.handle.query_orders(q.clone()).await.unwrap();
+        let start = seed.result.data[0].key.clone();
+        for (index, first) in [2, 122].into_iter().enumerate() {
+            if index == 1 {
+                q.range.start = Some(start.encode().try_into().unwrap());
+            }
+            let mut live = h.service.handle.watch_orders(q.clone()).await.unwrap();
+            writer
+                .apply(w::Batch {
+                    cursor: format!("burst-{first}"),
+                    changes: (first..first + 120).map(make).collect(),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), live.updates.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let DataUpdate::Orders { result, .. } = live.updates.borrow().clone() else {
+                panic!("watch failed for {source:?}")
+            };
+            assert_eq!(result.data.len(), 80);
+            assert_eq!(result.range.start.as_ref(), (index == 1).then_some(&start));
+            assert_eq!(
+                result.data[1].order.id.as_str(),
+                format!("row-{}", first + 119)
+            );
+            let mut next = q.clone();
+            next.range.start = Some(
+                result
+                    .range
+                    .end
+                    .as_ref()
+                    .unwrap()
+                    .encode()
+                    .try_into()
+                    .unwrap(),
+            );
+            let rest = h.service.handle.query_orders(next).await.unwrap();
+            assert_eq!(
+                rest.result.data[0].order.id.as_str(),
+                format!("row-{}", first + 40)
+            );
+        }
+        h.shutdown().await;
+    }
 }
 
 #[tokio::test]

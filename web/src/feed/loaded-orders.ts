@@ -18,6 +18,9 @@ export class LoadedOrders {
   rows: Entry[] = [];
   private identities = new Map<string, Entry>();
   private coverage = new OrderCoverage();
+  keyFor(identity: string) {
+    return this.identities.get(identity)?.key;
+  }
   get hasBefore() {
     return this.coverage.hasBefore;
   }

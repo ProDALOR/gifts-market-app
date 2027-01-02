@@ -63,7 +63,6 @@ impl Handler<messages::ReadRange> for OrderbooksActor {
                 .query_range_for_delivery(
                     request,
                     message.read,
-                    message.complete,
                     |reader, request| {
                         let request = if let Some(query) = selectors {
                             let mut native = aliases.resolve(reader, &query)?;

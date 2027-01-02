@@ -37,13 +37,7 @@ fn ordered_query_benchmark() {
         options: ReadOptions::default(),
     };
     let first = reader
-        .query_range_checked(
-            query.clone(),
-            seed.clone(),
-            false,
-            |_, _| Ok(()),
-            |_| Ok(true),
-        )
+        .query_range_checked(query.clone(), seed.clone(), |_, _| Ok(()), |_| Ok(true))
         .unwrap();
     assert_eq!(first.entries.len(), 200);
     println!(
@@ -70,18 +64,11 @@ fn ordered_query_benchmark() {
                         range: range.clone(),
                         ..seed.clone()
                     },
-                    true,
                     |_, _| Ok(()),
                     |_| Ok(true),
                 )
             } else {
-                reader.query_range_checked(
-                    query.clone(),
-                    seed.clone(),
-                    false,
-                    |_, _| Ok(()),
-                    |_| Ok(true),
-                )
+                reader.query_range_checked(query.clone(), seed.clone(), |_, _| Ok(()), |_| Ok(true))
             };
             let result = black_box(result.unwrap());
             assert_eq!(result.entries.len(), 200);

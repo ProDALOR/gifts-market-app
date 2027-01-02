@@ -21,7 +21,7 @@ pub struct KeyRange {
     pub start: Option<ReadPosition>,
     pub end: Option<ReadPosition>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RangeRequest {
     pub range: KeyRange,
     pub limit: u32,
@@ -81,37 +81,24 @@ fn entity_rank(entity: &w::Entity, sort: Sort, history: bool) -> Result<Decimal,
     }
 }
 impl ReplicaReader {
-    /// Read a bounded page or reconcile a complete half-open range.
+    /// Read up to the requested limit and report the exact half-open coverage.
     /// Continue a page at its returned range end, retaining its snapshot lease.
     pub fn query_range_checked(
         &self,
         request: w::ReadRequest,
         read: RangeRequest,
-        complete: bool,
         validate: impl FnOnce(&Self, &w::ReadRequest) -> Result<(), Status>,
         include: impl Fn(&w::Entity) -> Result<bool, Status>,
     ) -> Result<ReadBatch, Status> {
-        self.query_range_prepared(
+        let mut batch = self.query_range_for_delivery(
             request,
             read,
-            complete,
             |reader, request| {
                 validate(reader, &request)?;
                 Ok(request)
             },
             include,
-        )
-    }
-    /// Resolve selectors inside the retained view and return a caller-owned snapshot.
-    pub fn query_range_prepared(
-        &self,
-        request: w::ReadRequest,
-        read: RangeRequest,
-        complete: bool,
-        prepare: impl FnOnce(&Self, w::ReadRequest) -> Result<w::ReadRequest, Status>,
-        include: impl Fn(&w::Entity) -> Result<bool, Status>,
-    ) -> Result<ReadBatch, Status> {
-        let mut batch = self.query_range_for_delivery(request, read, complete, prepare, include)?;
+        )?;
         if let Some(lease) = batch.take_pending_snapshot() {
             lease.commit();
         }
@@ -122,7 +109,6 @@ impl ReplicaReader {
         &self,
         request: w::ReadRequest,
         read: RangeRequest,
-        complete: bool,
         prepare: impl FnOnce(&Self, w::ReadRequest) -> Result<w::ReadRequest, Status>,
         include: impl Fn(&w::Entity) -> Result<bool, Status>,
     ) -> Result<ReadBatch, Status> {
@@ -247,7 +233,6 @@ impl ReplicaReader {
         } else {
             None
         };
-        let directional = !complete;
         let mut resume = None;
         let mut scan = || -> Result<Vec<(Key, Decimal, Arc<w::Entity>)>, Status> {
             let boundary = position.as_ref();
@@ -278,17 +263,11 @@ impl ReplicaReader {
                     &eligible,
                 )?;
                 if let Some((rank, at)) = next.filter(|_| rows.len() < size + 1) {
-                    if directional {
-                        resume = Some(make_position(
-                            Key::order(at.venue_id.clone(), at.order_id.clone()),
-                            rank.parse().map_err(storage::failure)?,
-                            Some(at.executed_at_ms),
-                        ));
-                    } else {
-                        return Err(Status::resource_exhausted(
-                            "history range exceeds scan or byte budget",
-                        ));
-                    }
+                    resume = Some(make_position(
+                        Key::order(at.venue_id.clone(), at.order_id.clone()),
+                        rank.parse().map_err(storage::failure)?,
+                        Some(at.executed_at_ms),
+                    ));
                 }
                 return rows
                     .into_iter()
@@ -336,15 +315,10 @@ impl ReplicaReader {
                     break;
                 }
                 if scanned >= READ_LIMITS.max_scan_candidates {
-                    if directional {
-                        resume = scanned_key;
-                        break;
-                    }
-                    return Err(Status::resource_exhausted(
-                        "query scan budget exceeded; narrow the filters",
-                    ));
+                    resume = scanned_key;
+                    break;
                 }
-                if directional && scanned + 1 == READ_LIMITS.max_scan_candidates {
+                if scanned + 1 == READ_LIMITS.max_scan_candidates {
                     scanned_key = Some(make_position(key.clone(), rank, None));
                 }
                 if eligible(e)? {
@@ -356,19 +330,26 @@ impl ReplicaReader {
             }
             Ok(result)
         };
-        let mut rows = scan()?;
-        let count = (size - usize::from(pivot.is_some())).min(rows.len());
-        let has_after = rows.len() > count || resume.is_some();
-        let selected = pivot.into_iter().chain(rows.drain(..count));
+        let rows = scan()?;
+        let mut coverage = read.range;
+        if let Some(point) = resume {
+            coverage.end = Some(point.after());
+        }
         let mut bytes = 0;
         let mut entries = Vec::with_capacity(size.min(128));
-        for (key, rank, entity) in selected {
+        for (key, rank, entity) in pivot.into_iter().chain(rows) {
             let at = if filter.history() {
                 state::order(&entity).and_then(|o| o.executed_at_ms)
             } else {
                 None
             };
             let key = make_position(key, rank, at);
+            // The first omitted key joins directly to a cached tail. This also
+            // takes precedence over a scan stop if the inclusive pivot filled a slot.
+            if entries.len() == size {
+                coverage.end = Some(key);
+                break;
+            }
             bytes += entity.encoded_len() + key.encoded_len() + 16;
             if bytes > READ_LIMITS.max_read_bytes {
                 return Err(Status::resource_exhausted(
@@ -376,11 +357,6 @@ impl ReplicaReader {
                 ));
             }
             entries.push(ReadEntry { entity, key });
-        }
-        if complete && has_after {
-            return Err(Status::resource_exhausted(
-                "watched range exceeds row budget; narrow its bounds",
-            ));
         }
         let revision = reader.read_revision(&request)?;
         let mut pending_snapshot = None;
@@ -413,16 +389,6 @@ impl ReplicaReader {
                 });
             }
         }
-        let coverage = if !complete && has_after {
-            KeyRange {
-                start: read.range.start,
-                end: resume
-                    .or_else(|| entries.last().map(|entry| entry.key.clone()))
-                    .map(|point| point.after()),
-            }
-        } else {
-            read.range
-        };
         Ok(ReadBatch {
             entries,
             range: coverage,

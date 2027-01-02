@@ -30,23 +30,21 @@ impl OrderbooksHandle {
         request: crate::query::OrderQuery,
         read: market_replica::RangeRequest,
     ) -> Result<crate::OrderSnapshot, Status> {
-        self.read_admitted(request, read, false, self.budget.try_query()?)
+        self.read_admitted(request, read, self.budget.try_query()?)
             .await
     }
     pub async fn range_wait(
         &self,
         request: crate::query::OrderQuery,
         read: market_replica::RangeRequest,
-        complete: bool,
     ) -> Result<crate::OrderSnapshot, Status> {
-        self.read_admitted(request, read, complete, self.budget.wait().await?)
+        self.read_admitted(request, read, self.budget.wait().await?)
             .await
     }
     pub(crate) async fn read_admitted(
         &self,
         request: crate::query::OrderQuery,
         read: market_replica::RangeRequest,
-        complete: bool,
         permit: market_replica::ReadPermit,
     ) -> Result<crate::OrderSnapshot, Status> {
         let _cancel = permit.cancel_on_drop();
@@ -54,7 +52,6 @@ impl OrderbooksHandle {
             .send(super::messages::ReadRange {
                 request,
                 read,
-                complete,
                 permit,
             })
             .await

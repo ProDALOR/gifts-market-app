@@ -1,6 +1,6 @@
 import { liveSocket } from "../live-socket.ts";
 import { retryDelay } from "../retry.ts";
-import { LoadedOrders } from "./loaded-orders.ts";
+import { LoadedOrders, lowerBound } from "./loaded-orders.ts";
 import {
   ApiFailure,
   type FeedQuery,
@@ -19,6 +19,12 @@ import { LiveRanges, type OrderData } from "./range-source.ts";
 import type { OrderRange } from "./coverage.ts";
 const PAGE_SIZE = 100;
 const WATCH_SIZE = 80;
+function overlaps(a: OrderRange, b: OrderRange) {
+  return (
+    (a.end === null || b.start === null || a.end > b.start) &&
+    (b.end === null || a.start === null || b.end > a.start)
+  );
+}
 const RESTART_PAGE = Symbol("Watch baseline replaced");
 type PageWait = {
   kind: "continuation" | "backoff";
@@ -44,7 +50,7 @@ export class RangeController implements FeedController {
   private viewport?: OrderRange;
   private pageError = "";
   private wantPage = false;
-  private pending?: AbortController;
+  private pending?: { stop: AbortController; range: OrderRange };
   private expiry?: ReturnType<typeof setTimeout>;
   private movement?: ReturnType<typeof setTimeout>;
   private retry?: PageWait;
@@ -61,8 +67,19 @@ export class RangeController implements FeedController {
       result: (data, requested) => {
         if (this.closed) return;
         if (requested) {
-          this.cancelPage();
-          this.activity.rebase();
+          const previous =
+            this.watch.kind === "live" ? this.watch.view.range : undefined;
+          // A moving end preserves cached rows and activity. A new subscription
+          // or a dataset reset starts a fresh baseline.
+          if (
+            previous?.start !== data.range.start ||
+            previous.end === data.range.end
+          ) {
+            this.cancelPage();
+            this.activity.rebase();
+          } else if (this.pending && overlaps(this.pending.range, data.range)) {
+            this.cancelPage();
+          }
         }
         this.watch = { kind: "live", view: data };
         this.accept(data, requested);
@@ -73,7 +90,6 @@ export class RangeController implements FeedController {
           this.retry = undefined;
           this.emit();
         }
-        if (data.data.length >= 90) this.watchKnown();
         if (requested && !this.cache.rows.length && this.cache.unread) {
           this.wantPage = true;
           this.retryPage(80);
@@ -96,7 +112,7 @@ export class RangeController implements FeedController {
         this.cancelPage();
         clearTimeout(this.movement);
         // Socket-owned backoff retries the latest anchor, never a retired collection.
-        this.source.remember(this.query(this.initialRange(), WATCH_SIZE));
+        this.source.remember(this.watchQuery());
         this.emit();
       },
     });
@@ -115,11 +131,11 @@ export class RangeController implements FeedController {
       },
       this.selection.source === "history" ? undefined : "orders",
     );
-    this.source.watch(this.query(this.initialRange(), WATCH_SIZE));
+    this.source.watch(this.watchQuery());
   }
   close() {
     this.watch = { kind: "closed" };
-    this.pending?.abort();
+    this.pending?.stop.abort();
     this.source.close();
     this.unwatchStatus?.();
     clearTimeout(this.expiry);
@@ -148,7 +164,7 @@ export class RangeController implements FeedController {
       this.cache.rows[Math.min(visible.end - 1, this.cache.rows.length - 1)];
     this.viewport =
       first && last ? { start: first.key, end: last.key } : undefined;
-    this.source.remember(this.query(this.initialRange(), WATCH_SIZE));
+    this.source.remember(this.watchQuery());
     this.queueViewport();
   }
   private query(range: OrderRange, limit = PAGE_SIZE): OrderQuery {
@@ -157,7 +173,7 @@ export class RangeController implements FeedController {
   private cancelPage() {
     if (!this.pending) return;
     this.wantPage = true;
-    this.pending.abort(RESTART_PAGE);
+    this.pending.stop.abort(RESTART_PAGE);
   }
   private pageRange() {
     return (
@@ -190,46 +206,17 @@ export class RangeController implements FeedController {
       }, delay),
     };
   }
-  private initialRange(): OrderRange {
+  // The same open-ended request seeds, moves and resumes the live page.
+  private watchQuery() {
     const rows = this.cache.rows;
-    const index = Math.max(
-      0,
-      rows.findIndex((row) => row.key === this.anchor),
-    );
+    const index = this.anchor ? lowerBound(rows, this.anchor) : 0;
     const start = Math.max(0, index - 20);
     let bound =
       start === 0 && !this.cache.hasBefore ? null : (rows[start]?.key ?? null);
     const island = rows[index] && this.cache.coveredRange(rows[index].key);
     if (island?.start != null && (bound === null || bound < island.start))
       bound = island.start;
-    return { start: bound, end: null };
-  }
-  private knownRange(): OrderRange {
-    const rows = this.cache.rows;
-    const index = Math.max(
-      0,
-      rows.findIndex((row) =>
-        this.visibleKey
-          ? orderKey(row) === this.visibleKey
-          : row.key === this.anchor,
-      ),
-    );
-    const island = this.cache.coveredRange(rows[index].key)!;
-    const start = Math.max(0, index - 20),
-      end = Math.min(rows.length, start + WATCH_SIZE);
-    let left = start === 0 && !this.cache.hasBefore ? null : rows[start].key;
-    let right = end === rows.length ? island.end : rows[end].key;
-    if (island.start !== null && (left === null || left < island.start))
-      left = island.start;
-    if (island.end !== null && (right === null || right > island.end))
-      right = island.end;
-    return { start: left, end: right };
-  }
-  private watchKnown() {
-    if (this.watch.kind !== "live" || !this.cache.rows.length) return;
-    const range = this.knownRange();
-    if (JSON.stringify(range) === JSON.stringify(this.watch.view.range)) return;
-    this.source.watch(this.query(range, WATCH_SIZE));
+    return this.query({ start: bound, end: null }, WATCH_SIZE);
   }
   private queueViewport() {
     clearTimeout(this.movement);
@@ -252,21 +239,21 @@ export class RangeController implements FeedController {
           this.viewport.end !== null &&
           this.viewport.end >= range.end)
       )
-        this.watchKnown();
+        this.source.watch(this.watchQuery());
     }, 80);
   }
   private async load(range: OrderRange) {
     if (this.watch.kind !== "live" || this.pending) return;
     const stop = new AbortController();
-    this.pending = stop;
+    this.pending = { stop, range };
     this.pageError = "";
-    this.activity.rebase();
     this.emit();
     try {
       const page = await this.source.query(this.query(range), stop.signal);
       if (this.closed || stop.signal.aborted) return;
       this.failures = 0;
       this.wantPage = false;
+      this.activity.rebase();
       this.accept(page);
       if (!page.data.length && this.cache.unread) {
         this.wantPage = true;
@@ -281,7 +268,7 @@ export class RangeController implements FeedController {
       this.wantPage = transient;
       if (transient) this.retryPage(retryDelay(this.failures++), "backoff");
     } finally {
-      if (this.pending === stop) {
+      if (this.pending?.stop === stop) {
         this.pending = undefined;
         this.emit();
         if (!this.closed) {
@@ -298,7 +285,7 @@ export class RangeController implements FeedController {
       this.cache.merge(this.watch.view);
     this.ready = true;
     this.anchor =
-      this.cache.rows.find((row) => orderKey(row) === this.visibleKey)?.key ??
+      (this.visibleKey && this.cache.keyFor(this.visibleKey)) ??
       this.anchor ??
       data.data[0]?.key;
     const orders = this.cache.rows.map((entry) => {

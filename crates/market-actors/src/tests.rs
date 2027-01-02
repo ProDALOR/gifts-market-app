@@ -378,7 +378,6 @@ async fn catalog_and_orderbooks_serve_distinct_typed_projections() {
         .orderbooks
         .address
         .send(crate::orderbooks::messages::ReadRange {
-            complete: false,
             read: market_replica::RangeRequest {
                 options: Default::default(),
                 range: market_replica::KeyRange {
@@ -912,16 +911,9 @@ impl TestTask {
 async fn range_watches_keep_open_edges_freshness_and_independent_leases() {
     let (_dir, mut writer) = fixture();
     let service = TestData::start(writer.reader(), 4, 2).await.unwrap();
-    let query = Seed {
-        filters: market_gifts_hub::input::GiftFilters::new("gift".into(), "GRAM".into()),
-        side: Default::default(),
-        sort: Default::default(),
-        anchor: None,
-        before: 1,
-        after: 1,
-    };
-    let (a, mut updates) = service.handle.test_seed_watch(query.clone()).await.unwrap();
-    let (b, other) = service.handle.test_seed_watch(query.clone()).await.unwrap();
+    let query = gift_query();
+    let (a, mut updates) = service.handle.test_window(query.clone()).await.unwrap();
+    let (b, other) = service.handle.test_window(query.clone()).await.unwrap();
     assert!(updates.same_channel(&other));
     async fn next(
         updates: &mut watch::Receiver<DataUpdate>,
@@ -1007,10 +999,10 @@ async fn range_watches_keep_open_edges_freshness_and_independent_leases() {
     drop(other);
     drop(updates);
     let mut different = query;
-    different.before = 2;
+    different.limit = 2;
     let (lease, _) = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(result) = service.handle.test_seed_watch(different.clone()).await {
+            if let Ok(result) = service.handle.test_window(different.clone()).await {
                 break result;
             }
             tokio::task::yield_now().await;
@@ -1024,61 +1016,7 @@ async fn range_watches_keep_open_edges_freshness_and_independent_leases() {
     service.task.run(stop).await.unwrap();
 }
 
-#[derive(Clone)]
-struct Seed {
-    filters: market_gifts_hub::input::GiftFilters,
-    side: market_gifts::GiftSide,
-    sort: market_gifts::GiftSort,
-    anchor: Option<String>,
-    before: u32,
-    after: u32,
-}
-impl Seed {
-    fn query(self) -> market_gifts_hub::input::GiftOrderQuery {
-        market_gifts_hub::input::GiftOrderQuery {
-            filters: self.filters,
-            source: if self.side == market_gifts::GiftSide::Bid {
-                market_gifts::OrderSource::Bids
-            } else {
-                market_gifts::OrderSource::Asks
-            },
-            sort: Some(self.sort),
-            range: market_gifts::OrderRange {
-                start: self.anchor.map(|key| key.try_into().unwrap()),
-                end: None,
-            },
-            view: market_gifts::ReadView::Latest {},
-            limit: self.before + self.after + 1,
-            period: None,
-            bid_match: Default::default(),
-        }
-    }
-}
 impl MarketDataHandle {
-    async fn test_seed_watch(
-        &self,
-        seed: Seed,
-    ) -> crate::error::Result<(Arc<DataSubscription>, watch::Receiver<DataUpdate>)> {
-        let has_anchor = seed.anchor.is_some();
-        let mut query = seed.query();
-        if has_anchor {
-            let initial = self.query_orders(query.clone()).await?;
-            query.range = market_gifts::OrderRange {
-                start: initial
-                    .result
-                    .range
-                    .start
-                    .map(|key| key.encode().try_into().unwrap()),
-                end: initial
-                    .result
-                    .range
-                    .end
-                    .map(|key| key.encode().try_into().unwrap()),
-            };
-        }
-        query.limit = 100;
-        self.watch_orders(query).await.map(DataWatch::test_parts)
-    }
     async fn test_window(
         &self,
         mut query: market_gifts_hub::input::GiftOrderQuery,
@@ -1089,7 +1027,7 @@ impl MarketDataHandle {
 }
 
 #[tokio::test]
-async fn fixed_ranges_remove_exiting_rows_and_new_watches_seed_independently() {
+async fn anchored_watches_refill_after_deletion_and_repricing() {
     let (_dir, mut writer) = fixture();
     let changes = [("a", "10"), ("b", "11"), ("c", "12")]
         .into_iter()
@@ -1112,27 +1050,22 @@ async fn fixed_ranges_remove_exiting_rows_and_new_watches_seed_independently() {
         })
         .unwrap();
     let service = TestData::start(writer.reader(), 4, 5).await.unwrap();
-    let mut query = Seed {
-        filters: market_gifts_hub::input::GiftFilters::new("gift".into(), "GRAM".into()),
-        side: Default::default(),
-        sort: Default::default(),
-        anchor: None,
-        before: 0,
-        after: 3,
-    };
-    let (head, mut head_updates) = service.handle.test_seed_watch(query.clone()).await.unwrap();
+    let mut query = gift_query();
+    let (head, mut head_updates) = service.handle.test_window(query.clone()).await.unwrap();
     let initial = next_window(&mut head_updates, &writer.reader()).await;
-    query.anchor = Some(
+    query.range.start = Some(
         initial
             .data
             .iter()
             .find(|e| e.order.id.as_str() == "a")
             .unwrap()
             .key
-            .encode(),
+            .encode()
+            .try_into()
+            .unwrap(),
     );
-    query.after = 0;
-    let (first, mut first_updates) = service.handle.test_seed_watch(query.clone()).await.unwrap();
+    query.limit = 1;
+    let (first, mut first_updates) = service.handle.test_window(query.clone()).await.unwrap();
     next_window(&mut first_updates, &writer.reader()).await;
     writer
         .apply(w::Batch {
@@ -1149,11 +1082,8 @@ async fn fixed_ranges_remove_exiting_rows_and_new_watches_seed_independently() {
             }],
         })
         .unwrap();
-    let empty = next_window(&mut first_updates, &writer.reader()).await;
-    assert!(
-        empty.data.is_empty(),
-        "a fixed single-row range does not refill after deletion"
-    );
+    let filled = next_window(&mut first_updates, &writer.reader()).await;
+    assert_eq!(filled.data[0].order.id.as_str(), "b");
     let mut moved = order("100");
     let Some(w::change::Change::Upsert(ref mut value)) = moved.change else {
         unreachable!()
@@ -1168,14 +1098,10 @@ async fn fixed_ranges_remove_exiting_rows_and_new_watches_seed_independently() {
             changes: vec![moved],
         })
         .unwrap();
-    assert!(
-        next_window(&mut first_updates, &writer.reader())
-            .await
-            .data
-            .is_empty()
-    );
-    let (late, mut late_updates) = service.handle.test_seed_watch(query).await.unwrap();
-    assert!(!late_updates.same_channel(&first_updates));
+    let moved = next_window(&mut first_updates, &writer.reader()).await;
+    assert_eq!(moved.data[0].order.id.as_str(), "c");
+    let (late, mut late_updates) = service.handle.test_window(query).await.unwrap();
+    assert!(late_updates.same_channel(&first_updates));
     assert_eq!(
         next_window(&mut late_updates, &writer.reader()).await.data[0]
             .order
@@ -1193,17 +1119,10 @@ async fn fixed_ranges_remove_exiting_rows_and_new_watches_seed_independently() {
 async fn frozen_windows_reject_overload_while_live_producers_wait_and_cleanup_stays_available() {
     let (_directory, writer) = fixture();
     let service = TestData::start(writer.reader(), 1, 1).await.unwrap();
-    let query = Seed {
-        filters: gift_query().filters,
-        side: Default::default(),
-        sort: Default::default(),
-        anchor: None,
-        before: 0,
-        after: 49,
-    };
+    let query = gift_query();
     let frozen = market_gifts_hub::input::GiftOrderQuery {
         view: market_gifts::ReadView::Snapshot { id: None },
-        ..query.clone().query()
+        ..query.clone()
     };
     let first = service.handle.query_orders(frozen.clone()).await.unwrap();
     let permit = service.handle.orderbooks.budget.try_query().unwrap();
@@ -1224,7 +1143,7 @@ async fn frozen_windows_reject_overload_while_live_producers_wait_and_cleanup_st
         .unwrap();
     assert!(service.handle.status().await.unwrap().ready);
     let handle = service.handle.clone();
-    let mut seed = tokio::spawn(async move { handle.test_seed_watch(query).await });
+    let mut seed = tokio::spawn(async move { handle.test_window(query).await });
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut seed)
             .await
@@ -1313,7 +1232,6 @@ fn query_projection_rejects_duplicate_identities_instead_of_silently_collapsing_
                 limit: 2,
                 snapshot: None,
             },
-            false,
             crate::query::validate_order_collection,
             crate::protocol::include_order,
         )
@@ -1460,7 +1378,7 @@ async fn queries_and_watches_enforce_the_same_hundred_order_limit() {
 }
 
 #[tokio::test]
-async fn watches_seed_per_caller_then_share_fixed_half_open_coverage() {
+async fn watches_share_by_requested_bounds_and_limit_and_page_after_a_burst() {
     let (_dir, mut writer) = fixture();
     let named = |id: &str, price: &str| {
         let mut change = order(price);
@@ -1479,7 +1397,7 @@ async fn watches_seed_per_caller_then_share_fixed_half_open_coverage() {
                 .collect(),
         })
         .unwrap();
-    let service = TestData::start(writer.reader(), 2, 2).await.unwrap();
+    let service = TestData::start(writer.reader(), 3, 3).await.unwrap();
     let mut query = gift_query();
     query.sort = Some(market_gifts::GiftSort::PriceAsc);
     query.limit = 2;
@@ -1494,62 +1412,34 @@ async fn watches_seed_per_caller_then_share_fixed_half_open_coverage() {
     assert_eq!(*seed, page.result);
     assert!(seed.range.start.is_none());
     assert!(seed.range.end.as_ref().unwrap() > &seed.data.last().unwrap().key);
-    let end = page.result.range.end.clone();
-    assert!(end.is_some());
-    // Seed size is not the live capacity: arrivals can grow coverage above two rows.
+    // Even with the same initial coverage, an explicit end and a different
+    // limit describe different live subscriptions.
+    let mut limited = query.clone();
+    limited.limit = 1;
+    let other = service.handle.watch_orders(limited).await.unwrap();
+    assert!(!updates.same_channel(&other.updates));
+    let mut bounded = query.clone();
+    bounded.range.end = seed
+        .range
+        .end
+        .as_ref()
+        .map(|p| p.encode().try_into().unwrap());
+    let fixed = service.handle.watch_orders(bounded).await.unwrap();
+    assert!(!updates.same_channel(&fixed.updates));
     writer
         .apply(w::Batch {
             cursor: "arrival".into(),
             changes: vec![named("new", "0.5")],
         })
         .unwrap();
-    let grown = next_window(&mut updates, &writer.reader()).await;
-    assert_eq!(grown.data.len(), 3);
-    assert_eq!(grown.range, seed.range);
-    let (limited, mut late) = service
-        .handle
-        .watch_orders(query.clone())
-        .await
-        .unwrap()
-        .test_parts();
-    assert!(!updates.same_channel(&late));
-    let capped = next_window(&mut late, &writer.reader()).await;
-    assert_eq!(
-        capped.data.len(),
-        2,
-        "A grown shared feed cannot bypass a new caller's seed limit"
-    );
-    drop(limited);
-    terminal(&mut late).await;
-    // A departing boundary must not change coverage or skip the next unseen order.
-    writer
-        .apply(w::Batch {
-            cursor: "departure".into(),
-            changes: vec![named("o2", "1000")],
-        })
-        .unwrap();
     let changed = next_window(&mut updates, &writer.reader()).await;
     assert_eq!(changed.data.len(), 2);
-    assert_eq!(changed.range, seed.range);
-    let (other, late) = service
-        .handle
-        .watch_orders(query.clone())
-        .await
-        .unwrap()
-        .test_parts();
-    assert!(!updates.same_channel(&late));
-    let DataUpdate::Orders { result, .. } = late.borrow().clone() else {
-        unreachable!()
-    };
-    assert_eq!(result.data, changed.data);
-    let mut continuation = query.clone();
-    continuation.range.start = end.clone().map(|p| p.encode().try_into().unwrap());
-    let remaining = service.handle.query_orders(continuation).await.unwrap();
-    assert_eq!(
-        remaining.result.data.first().unwrap().order.price.as_str(),
-        "3"
-    );
-    // Later updates are complete or fail; they must never silently clip coverage.
+    assert!(changed.range.end < seed.range.end);
+    let late = service.handle.watch_orders(query.clone()).await.unwrap();
+    assert!(updates.same_channel(&late.updates));
+    assert!(matches!(&late.initial, DataUpdate::Orders { result, .. } if result == &changed));
+    drop((late, fixed));
+    // Overflow must expose its new boundary and leave the next row reachable.
     writer
         .apply(w::Batch {
             cursor: "overflow".into(),
@@ -1558,11 +1448,19 @@ async fn watches_seed_per_caller_then_share_fixed_half_open_coverage() {
                 .collect(),
         })
         .unwrap();
-    terminal(&mut updates).await;
-    let DataUpdate::Error(error) = updates.borrow().clone() else {
-        unreachable!()
-    };
-    assert_eq!(error.code(), crate::error::DataErrorCode::CapacityExceeded);
+    let rolled = next_window(&mut updates, &writer.reader()).await;
+    assert_eq!(rolled.data.len(), 2);
+    assert!(rolled.range.end.is_some() && rolled.range.end < seed.range.end);
+    let mut continuation = query.clone();
+    continuation.range.start = rolled
+        .range
+        .end
+        .clone()
+        .map(|p| p.encode().try_into().unwrap());
+    let remaining = service.handle.query_orders(continuation).await.unwrap();
+    assert_eq!(remaining.result.data[0].order.price.as_str(), "0.25");
+    assert!(remaining.result.data[0].key > rolled.data[1].key);
+    assert_eq!(remaining.result.data[1].order.price.as_str(), "0.25");
     drop((lease, other));
     let (retry, mut updates) = service
         .handle

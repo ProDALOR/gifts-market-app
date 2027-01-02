@@ -48,7 +48,7 @@ function page(q: OrderQuery, rows: ReturnType<typeof row>[]): OrderQueryResult {
     data,
     range: {
       start: range.start,
-      end: more ? key(Number(data.at(-1)!.key.slice(1)) + 1) : range.end,
+      end: more ? all[data.length].key : range.end,
     },
   };
 }
@@ -79,30 +79,19 @@ function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
   let emptySeed = false;
   const snapshot = () => {
     if (!active) return;
-    const seed = previous ? undefined : page(active.params, rows);
-    if (seed && emptySeed) {
+    const next = page(active.params, rows);
+    if (!previous && emptySeed) {
       emptySeed = false;
-      seed.data = [];
+      next.data = [];
     }
-    const range = previous?.range ?? seed!.range;
-    const data =
-      seed?.data ??
-      rows.filter(
-        (r) =>
-          (range.start == null || r.key >= range.start) &&
-          (range.end == null || r.key < range.end),
-      );
-    if (data.length > 100) {
+    const { data, range } = next;
+    if (!previous || previous.range.end !== range.end)
       receive({
-        type: "error",
+        type: "orders.snapshot",
         id: "offers",
-        error: { code: "capacity_exceeded", message: "Narrow the range" },
+        sequence: previous ? ++sequence : 0,
+        ...next,
       });
-      return;
-    }
-    const next = { data, range };
-    if (!previous)
-      receive({ type: "orders.snapshot", id: "offers", sequence: 0, ...next });
     else
       receive({
         type: "orders.changed",
@@ -278,14 +267,14 @@ test("empty filtered seed coverage continues without declaring the market empty"
   assert.equal(f.state.hasMore, true);
   t.mock.timers.tick(80);
   await until(() => f.state.orders.length === 100 && !f.state.loadingMore);
-  assert.equal(f.queries[0].range!.start, key(1159));
+  assert.equal(f.queries[0].range!.start, key(1160));
 });
 test("pagination preserves every loaded row and uses the exclusive continuation", async (t) => {
   const f = fixture(t);
   await f.start();
   f.feed.loadMore();
   await until(() => f.state.orders.length === 180);
-  assert.equal(f.queries[0].range!.start, key(1159));
+  assert.equal(f.queries[0].range!.start, key(1160));
   assert.equal(
     f.commands.length,
     1,
@@ -316,7 +305,7 @@ test("scrolling cached rows changes watch bounds without querying or dropping pa
   assert.equal(f.commands.at(-1).params.range.start, null);
   assert.equal(f.state.orders.length, 180);
 });
-test("a bounded tail watch does not discard the global exclusive continuation", async (t) => {
+test("a moving tail watch loads forward and advances the global continuation", async (t) => {
   const f = fixture(t);
   await f.start();
   f.feed.loadMore();
@@ -324,10 +313,144 @@ test("a bounded tail watch does not discard the global exclusive continuation", 
   f.feed.setVisibleRange(170, 179, 170);
   t.mock.timers.tick(80);
   await tick();
-  assert.equal(f.commands.at(-1).params.range.end, key(1359));
+  assert.equal(f.commands.at(-1).params.range.end, null);
+  assert.equal(f.state.orders.length, 230);
   f.feed.loadMore();
   await until(() => f.state.orders.length === 250);
-  assert.equal(f.queries[1].range!.start, key(1359));
+  assert.equal(f.queries[1].range!.start, key(1460));
+});
+test("busy head replacements stay live and bounded while retaining paged rows", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.feed.loadMore();
+  await until(() => f.state.orders.length === 180);
+  for (let i = 0; i < 3; i++) {
+    const fresh = Array.from({ length: 110 }, (_, j) => ({
+      ...row(1000 + 110 * i + j),
+      key: key(700 - 200 * i + j),
+    }));
+    f.setRows([...fresh, ...f.rows]);
+    f.deliver();
+    await tick();
+    assert.equal(f.state.status, "Live");
+    assert.equal(f.state.orders[0].id, fresh[0].id);
+    assert.equal(f.state.orders.length, 180 + 80 * (i + 1));
+    assert.ok(f.state.orders.some((row) => row.id === "0"));
+    assert.equal(f.state.orders.at(-1)?.id, "179");
+    assert.equal(f.commands.length, 1);
+  }
+  f.feed.loadMore();
+  await until(() => f.queries.length === 2 && !f.state.loadingMore);
+  assert.equal(f.queries[1].range?.start, key(380));
+  assert.equal(f.queries[1].range?.end, key(500));
+});
+test("a shrinking head lets an outstanding tail page finish and reopens the gap", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  let release!: () => void;
+  f.hold(new Promise<void>((resolve) => (release = resolve)));
+  f.feed.loadMore();
+  const fresh = Array.from({ length: 120 }, (_, i) => ({
+    ...row(1000 + i),
+    key: key(i + 1),
+  }));
+  f.setRows([...fresh, ...f.rows]);
+  f.deliver();
+  assert.equal(f.signals[0].aborted, false);
+  release();
+  await until(() => !f.state.loadingMore);
+  assert.equal(f.state.orders.at(-1)?.id, "179");
+  assert.equal(f.queries.length, 1);
+  assert.equal(f.feed.bookmark.cache?.unread?.start, key(81));
+});
+for (const source of ["asks", "bids", "history"] as const) {
+  test(`${source} moves the anchored page without losing rows or creating false gaps`, async (t) => {
+    const f = fixture(t, false, { ...query, source });
+    await f.start();
+    f.feed.loadMore();
+    await until(() => f.state.orders.length === 180);
+    f.feed.loadMore();
+    await until(() => f.state.orders.length === 250);
+    f.feed.setVisibleRange(105, 140, 120);
+    t.mock.timers.tick(80);
+    await tick();
+    assert.deepEqual(f.commands.at(-1).params.range, {
+      start: row(100).key,
+      end: null,
+    });
+    const before = f.rows;
+    const fresh = Array.from({ length: 120 }, (_, i) => ({
+      ...before[100],
+      id: "new-" + i,
+      key: before[100].key + key(i),
+    }));
+    f.setRows([...before.slice(0, 101), ...fresh, ...before.slice(101)]);
+    f.deliver();
+    assert.equal(f.state.error, "");
+    assert.equal(f.state.orders.length, 329);
+    assert.equal(f.feed.bookmark.anchor, row(120).key);
+    assert.ok(f.state.orders.some((o) => o.id === "179"));
+    assert.ok(!f.state.activity.has(JSON.stringify(["v", "179"])));
+    assert.equal(f.commands.length, 2);
+    assert.deepEqual(f.feed.bookmark.cache?.unread, {
+      start: fresh[79].key,
+      end: before[101].key,
+    });
+    f.feed.setVisibleRange(184, 219, 199);
+    t.mock.timers.tick(80);
+    await tick();
+    assert.equal(f.commands.at(-1).params.range.start, before[101].key);
+    assert.equal(f.queries.length, 2);
+    f.feed.loadMore();
+    await until(() => !f.state.loadingMore);
+    assert.deepEqual(
+      f.state.orders.map((o) => o.id),
+      f.rows.map((o) => o.id),
+    );
+    assert.equal(f.state.hasMore, false);
+    assert.equal(f.queries.length, 3);
+  });
+}
+test("single arrivals keep the displaced tail contiguous across moving snapshots", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.feed.loadMore();
+  await until(() => f.state.orders.length === 180);
+  for (let n = 1; n <= 25; n++) {
+    f.setRows([{ ...row(1000 + n), key: key(1000 - n) }, ...f.rows]);
+    f.deliver();
+  }
+  assert.equal(f.state.orders.length, 205);
+  assert.equal(f.commands.length, 1);
+  f.feed.loadMore();
+  await until(() => !f.state.loadingMore);
+  assert.equal(f.queries[1].range?.start, row(180).key);
+  assert.equal(f.state.orders.length, 275);
+  assert.equal(f.state.hasMore, false);
+});
+test("a refill supersedes only the overlapping page and retries from its new end", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  let release!: () => void;
+  f.hold(new Promise<void>((resolve) => (release = resolve)));
+  f.feed.loadMore();
+  const old = f.rows;
+  f.setRows(old.slice(1));
+  f.deliver();
+  assert.ok(f.signals[0].aborted);
+  assert.equal(f.state.orders.length, 80);
+  assert.equal(f.state.orders.at(-1)?.id, "80");
+  release();
+  await until(() => !f.state.loadingMore);
+  t.mock.timers.tick(80);
+  await until(() => f.state.orders.length === 180);
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.queries[1].range?.start, old[81].key);
+  assert.deepEqual(
+    f.state.orders.map((o) => o.id),
+    f.rows.slice(0, 180).map((o) => o.id),
+  );
+  assert.equal(f.commands.length, 1);
 });
 test("live additions and removals reconcile only the covered range", async (t) => {
   const f = fixture(t);
@@ -493,7 +616,7 @@ test("explicitly paused history rebuilds frozen pages after lease expiry", async
   assert.equal(state!.orders.length, 100);
   feed.loadMore();
   await until(() => state!.orders.length === 200 && !state!.loadingMore);
-  assert.equal(bodies[1].range.start, key(1199));
+  assert.equal(bodies[1].range.start, key(1200));
   assert.equal(
     state!.orders.every((r) => Number(r.price) >= 10001),
     true,
@@ -577,7 +700,7 @@ test("delayed pages never publish an older version of a watched listing", async 
       ...query,
       source: "asks",
       limit: 100,
-      range: { start: key(1159), end: null },
+      range: { start: key(1160), end: null },
     } as OrderQuery,
     f.rows,
   );
@@ -719,7 +842,7 @@ test("a pending page cannot clear a terminal watch error or bypass its retry bac
       ...query,
       source: "asks",
       limit: 100,
-      range: { start: key(1159), end: null },
+      range: { start: key(1160), end: null },
     } as OrderQuery,
     f.rows,
   );
@@ -814,7 +937,7 @@ test("reconnect rechecks a formerly empty region instead of skipping backfilled 
   assert.equal(f.feed.bookmark.cache?.unread?.start, key(2000));
   f.reconnect();
   await tick();
-  assert.equal(f.feed.bookmark.cache?.unread?.start, key(1159));
+  assert.equal(f.feed.bookmark.cache?.unread?.start, key(1160));
   f.feed.loadMore();
   await until(() => f.state.orders.length === 180 && !f.state.loadingMore);
   assert.equal(
@@ -891,7 +1014,7 @@ test("replacement baselines cancel pending pages before stale tail coverage can 
   await tick();
   assert.equal(signal.aborted, true);
   const freshEnd = f.feed.bookmark.cache?.unread?.start;
-  assert.ok(freshEnd > key(1159));
+  assert.ok(freshEnd > key(1160));
   resolve({ data: [], range: { start: reads[0].range!.start, end: null } });
   await until(() => !f.state.loadingMore);
   assert.equal(f.feed.bookmark.cache?.unread?.start, freshEnd);
@@ -1021,7 +1144,7 @@ test("empty history stays subscribed and displays its first execution without po
   assert.equal(f.commands.length, 1);
 });
 
-for (const interruption of ["reconnect", "capacity"] as const)
+for (const interruption of ["reconnect", "live"] as const)
   test(`${interruption} recovers a large execution burst without losing cached history or skipping unread rows`, async (t) => {
     const f = fixture(t, false, {
       ...query,
@@ -1040,11 +1163,9 @@ for (const interruption of ["reconnect", "capacity"] as const)
       key: key(i + 1),
     }));
     f.setRows([...fresh, ...previous]);
-    if (interruption === "capacity") {
-      f.deliver();
-      assert.ok(f.state.error);
-    }
-    f.reconnect();
+    if (interruption === "live") f.deliver();
+    else f.reconnect();
+    assert.equal(f.state.error, "");
     await tick();
     assert.equal(f.state.orders.length, 330);
     assert.equal(

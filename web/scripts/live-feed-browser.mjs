@@ -34,7 +34,7 @@ const datasets = Object.fromEntries(
   ["a", "b", "c"].map((collection) => [
     collection,
     Array.from({ length: 250 }, (_, i) =>
-      row("old-" + i, 1000 + i * 2, collection),
+      row("old-" + i, 1000 + i * (collection === "c" ? 200 : 2), collection),
     ),
   ]),
 );
@@ -54,10 +54,7 @@ function read(q) {
     data,
     range: {
       start: range.start,
-      end:
-        all.length > data.length
-          ? key(Number(data.at(-1).key.slice(1)) + 1)
-          : range.end,
+      end: all.length > data.length ? all[data.length].key : range.end,
     },
   };
 }
@@ -112,6 +109,12 @@ try {
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/media/**", (route) =>
+    route.fulfill({
+      contentType: "image/svg+xml",
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>',
+    }),
+  );
   await page.route("**/orders/query", () =>
     assert.fail("Live views must not create REST snapshot leases"),
   );
@@ -262,9 +265,57 @@ try {
   sendBaseline(watches.at(-1));
   holdBaseline = false;
   await page.waitForFunction(() => window.view().status === "Live");
+  // An insertion burst just before the visible row moves the entire viewport
+  // out of its subscription. The same card must keep its pixel offset.
+  await page.evaluate(() => window.more());
+  await count(180);
+  await page.evaluate(() => window.more());
+  await count(250);
+  const oldWatchCount = watches.length;
+  await page.evaluate(() => {
+    const grid = document.querySelector(".gift-grid");
+    const style = getComputedStyle(grid);
+    const stride = parseFloat(style.gridAutoRows) + parseFloat(style.rowGap);
+    window.scrollTo(0, grid.getBoundingClientRect().top + stride * 40 + 12);
+  });
+  await until(() => watches.length > oldWatchCount && watches.at(-1).sent);
+  const anchored = watches.at(-1);
+  assert.ok(anchored.query.range.start);
+  assert.equal(anchored.query.range.end, null);
+  const anchor = page.locator('[data-order-id="old-120"]');
+  const position = await anchor.boundingBox();
+  assert.ok(position && position.y < 0 && position.y > -25);
+  const rank = Number(anchored.query.range.start.slice(1));
+  datasets.c = [
+    ...datasets.c,
+    ...Array.from({ length: 120 }, (_, i) =>
+      row("burst-" + i, rank + i + 1, "c"),
+    ),
+  ].sort((a, b) => a.key.localeCompare(b.key));
+  const previousQueries = queries.length;
+  anchored.socket.send(
+    JSON.stringify({
+      type: "orders.snapshot",
+      id: anchored.id,
+      sequence: 1,
+      ...read(anchored.query),
+    }),
+  );
+  await count(329);
+  await until(() => watches.at(-1) !== anchored && watches.at(-1).sent);
+  await page.waitForFunction(() => window.view().status === "Live");
+  assert.ok(Math.abs((await anchor.boundingBox()).y - position.y) < 1);
+  assert.equal(queries.length, previousQueries);
+  assert.equal(
+    await page.evaluate(
+      () => window.view().orders.filter((o) => o.id.startsWith("old-")).length,
+    ),
+    250,
+  );
+  assert.equal(await page.evaluate(() => window.view().error), "");
   assert.deepEqual(errors, []);
   console.log(
-    "Live feed browser passed: stable-key burst recovery, bounded gap reads, queued reconnect pagination, honest status and late collection-response cancellation.",
+    "Live feed browser passed: anchored live bursts, stable scroll offsets, bounded gap reads, queued reconnect pagination, honest status and late collection-response cancellation.",
   );
 } finally {
   await browser?.close();

@@ -112,20 +112,12 @@ pub(super) fn start_orders(
     feed: &QueryFeed,
     orders: OrderbooksHandle,
     request: crate::query::OrderQuery,
-    options: market_replica::ReadOptions,
+    read: market_replica::RangeRequest,
     reader: market_replica::ReplicaReader,
     permit: OwnedSemaphorePermit,
 ) {
-    let range = match &*feed.sender.borrow() {
-        DataUpdate::Orders { result, .. } => result.range.clone(),
-        _ => unreachable!("orders require an initial state"),
-    };
-    let read = market_replica::RangeRequest {
-        options,
-        range,
-        limit: market_gifts::ORDER_LIMIT,
-        snapshot: None,
-    };
+    // Re-read from the requested start up to the original limit. The previous
+    // page end is a continuation for clients, never a fence for future updates.
     let sender = feed.sender.clone();
     let stop = feed.stop.clone();
     let completion = Completion::new(feed, permit);
@@ -167,7 +159,7 @@ pub(super) fn start_orders(
                     let result = tokio::select! {biased;
                         _ = stop.cancelled() => return Ok(()),
                         _ = sender.closed() => return Ok(()),
-                        result = orders.read_admitted(request.clone(), read.clone(), true, permit) => result,
+                        result = orders.read_admitted(request.clone(), read.clone(), permit) => result,
                     };
                     match result {
                         Ok(next) => {

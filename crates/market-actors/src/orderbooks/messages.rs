@@ -16,6 +16,5 @@ pub(crate) struct ReleaseSnapshot {
 pub(crate) struct ReadRange {
     pub request: crate::query::OrderQuery,
     pub read: market_replica::RangeRequest,
-    pub complete: bool,
     pub permit: market_replica::ReadPermit,
 }

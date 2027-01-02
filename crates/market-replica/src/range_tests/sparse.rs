@@ -48,7 +48,6 @@ fn complete(reader: &ReplicaReader, request: (w::ReadRequest, ReadOptions)) -> R
                 snapshot: None,
                 options: request.1,
             },
-            true,
             |_, _| Ok(()),
             |_| Ok(true),
         )
@@ -115,7 +114,6 @@ fn sparse_ranked_filters_complete_page_and_refresh_without_scanning_unrelated_or
                     snapshot: None,
                     options: query.1,
                 },
-                false,
                 |_, _| Ok(()),
                 |_| Ok(true),
             )
@@ -142,7 +140,6 @@ fn sparse_ranked_filters_complete_page_and_refresh_without_scanning_unrelated_or
                         snapshot: None,
                         options: query.1,
                     },
-                    false,
                     |_, _| Ok(()),
                     |_| Ok(true),
                 )

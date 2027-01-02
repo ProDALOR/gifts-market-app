@@ -17,15 +17,14 @@ pub enum DataUpdate {
 pub(super) enum QueryKey {
     Catalog(Vec<market_gifts_hub::input::CollectionRef>),
     Range {
-        options: market_replica::ReadOptions,
         selection: Vec<u8>,
-        range: Box<market_replica::KeyRange>,
+        read: Box<market_replica::RangeRequest>,
     },
 }
 #[derive(Clone)]
 pub(super) struct OrdersFeed {
     pub request: crate::query::OrderQuery,
-    pub options: market_replica::ReadOptions,
+    pub read: market_replica::RangeRequest,
     pub initial: Arc<crate::OrderResult>,
     pub version: market_replica::ReadRevision,
     pub observed: u64,

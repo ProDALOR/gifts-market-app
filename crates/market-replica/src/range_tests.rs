@@ -59,7 +59,7 @@ fn public_ordering_keys_preserve_exact_rank_identity_prefixes_and_direction() {
 }
 
 #[test]
-fn range_queries_page_without_duplicates_and_watches_reject_incomplete_coverage() {
+fn range_queries_page_without_duplicates_and_report_partial_coverage() {
     let (_dir, writer) = setup();
     let reader = writer.reader();
     for sort in 0..=6 {
@@ -87,7 +87,6 @@ fn range_queries_page_without_duplicates_and_watches_reject_incomplete_coverage(
                         limit: 5,
                         snapshot: None,
                     },
-                    false,
                     |_, _| Ok(()),
                     |_| Ok(true),
                 )
@@ -115,31 +114,26 @@ fn range_queries_page_without_duplicates_and_watches_reject_incomplete_coverage(
                     limit: 20,
                     snapshot: None,
                 },
-                true,
                 |_, _| Ok(()),
                 |_| Ok(true),
             )
             .unwrap();
         assert_eq!(seen, ids(&complete));
-        assert_eq!(
-            reader
-                .query_range_checked(
-                    request,
-                    RangeRequest {
-                        options,
-                        range: bounds,
-                        limit: 19,
-                        snapshot: None
-                    },
-                    true,
-                    |_, _| Ok(()),
-                    |_| Ok(true)
-                )
-                .err()
-                .unwrap()
-                .code(),
-            tonic::Code::ResourceExhausted
-        );
+        let partial = reader
+            .query_range_checked(
+                request,
+                RangeRequest {
+                    options,
+                    range: bounds,
+                    limit: 19,
+                    snapshot: None,
+                },
+                |_, _| Ok(()),
+                |_| Ok(true),
+            )
+            .unwrap();
+        assert_eq!(ids(&partial), seen[..19]);
+        assert_eq!(partial.range.end, Some(complete.entries[19].key.clone()));
     }
 }
 
@@ -180,7 +174,6 @@ fn half_open_bounded_queries_advance_to_the_original_end_for_every_source_and_so
                         limit: 100,
                         snapshot: None,
                     },
-                    false,
                     |_, _| Ok(()),
                     |_| Ok(true),
                 )
@@ -201,7 +194,6 @@ fn half_open_bounded_queries_advance_to_the_original_end_for_every_source_and_so
                             limit: 2,
                             snapshot: None,
                         },
-                        false,
                         |_, _| Ok(()),
                         |_| Ok(true),
                     )
@@ -226,7 +218,6 @@ fn half_open_bounded_queries_advance_to_the_original_end_for_every_source_and_so
                         limit: 2,
                         snapshot: None,
                     },
-                    false,
                     |_, _| Ok(()),
                     |_| Ok(true),
                 )
@@ -257,7 +248,6 @@ fn read_observation_clocks_belong_to_the_pinned_view_including_retained_snapshot
                 limit: 20,
                 snapshot: None,
             },
-            false,
             |_, _| Ok(()),
             |_| Ok(true),
         )
@@ -277,7 +267,6 @@ fn read_observation_clocks_belong_to_the_pinned_view_including_retained_snapshot
                 limit: 20,
                 snapshot: None,
             },
-            false,
             |_, _| Ok(()),
             |_| Ok(true),
         )
@@ -291,7 +280,6 @@ fn read_observation_clocks_belong_to_the_pinned_view_including_retained_snapshot
                 limit: 20,
                 snapshot: first.snapshot,
             },
-            false,
             |_, _| Ok(()),
             |_| Ok(true),
         )
@@ -321,7 +309,6 @@ fn page(
                 ..Default::default()
             },
         },
-        false,
         |_, _| Ok(()),
         |_| Ok(true),
     )
@@ -437,7 +424,6 @@ fn pinned_ranges_remain_frozen_and_released_leases_cannot_reappear() {
             snapshot: Some(id),
             options: ReadOptions::default(),
         },
-        false,
         |_, _| {
             reader.release_snapshot(id)?;
             Ok(())
@@ -517,7 +503,6 @@ fn row_policy_is_applied_before_limit_and_range_publication_is_one_pinned_read()
                 snapshot: None,
                 options: ReadOptions::default(),
             },
-            false,
             |_, _| {
                 writer.commit(
                     vec![upsert(entity(E::Order(order("01", "100", None))))],
@@ -597,13 +582,7 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
             },
         };
         let first = reader
-            .query_range_checked(
-                read(1, history),
-                spec(open()),
-                false,
-                |_, _| Ok(()),
-                include,
-            )
+            .query_range_checked(read(1, history), spec(open()), |_, _| Ok(()), include)
             .unwrap();
         assert!(first.entries.is_empty());
         assert!(
@@ -617,19 +596,12 @@ fn sparse_row_policy_advances_empty_pages_without_claiming_unscanned_coverage() 
                     start: first.range.end.clone(),
                     end: None,
                 }),
-                false,
                 |_, _| Ok(()),
                 include,
             )
             .unwrap();
         assert_eq!(second.entries.len(), 2);
         assert!(second.range.end.is_none());
-        assert!(
-            reader
-                .query_range_checked(read(1, history), spec(open()), true, |_, _| Ok(()), include)
-                .is_err(),
-            "a complete watch must not advertise partial coverage"
-        );
     }
 }
 
@@ -666,42 +638,33 @@ fn ranges_enforce_byte_budgets_after_row_policy_without_retaining_failed_snapsho
             snapshot: None,
             options: ReadOptions::default(),
         };
-        for complete in [false, true] {
-            let result = reader.query_range_checked(
-                read(0, history),
-                spec(),
-                complete,
-                |_, _| Ok(()),
-                |_| Ok(true),
-            );
-            match result {
-                Err(error) => {
-                    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-                    assert!(reader.live_state().views.lock().unwrap().is_empty());
-                }
-                Ok(page) => {
-                    // Finite archive reads can stop at their storage byte budget;
-                    // complete watches must reject that incomplete coverage.
-                    assert!(history && !complete);
-                    assert_eq!(page.entries.len(), 1);
-                    assert!(page.range.end.is_some());
-                    assert!(
-                        page.entries
-                            .iter()
-                            .map(|row| row.entity.encoded_len())
-                            .sum::<usize>()
-                            <= READ_LIMITS.max_read_bytes
-                    );
-                    reader.release_snapshot(page.snapshot.unwrap()).unwrap();
-                    assert!(reader.live_state().views.lock().unwrap().is_empty());
-                }
+        let result =
+            reader.query_range_checked(read(0, history), spec(), |_, _| Ok(()), |_| Ok(true));
+        match result {
+            Err(error) => {
+                assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+                assert!(reader.live_state().views.lock().unwrap().is_empty());
+            }
+            Ok(page) => {
+                // History may stop at its storage byte budget and return a continuation.
+                assert!(history);
+                assert_eq!(page.entries.len(), 1);
+                assert!(page.range.end.is_some());
+                assert!(
+                    page.entries
+                        .iter()
+                        .map(|row| row.entity.encoded_len())
+                        .sum::<usize>()
+                        <= READ_LIMITS.max_read_bytes
+                );
+                reader.release_snapshot(page.snapshot.unwrap()).unwrap();
+                assert!(reader.live_state().views.lock().unwrap().is_empty());
             }
         }
         let small = reader
             .query_range_checked(
                 read(1, history),
                 spec(),
-                false,
                 |_, _| Ok(()),
                 |entity| Ok(!state::order(entity).unwrap().meta.contains_key("large")),
             )

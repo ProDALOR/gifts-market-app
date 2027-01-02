@@ -117,10 +117,10 @@ fn summary(name: &str) -> &'static str {
         }
         "result" => "Typed request result; valuation uses the same response as HTTP.",
         "cancel" => "Cancel a pending request or subscription. No acknowledgement is sent.",
-        "orders.watch" => "Read up to limit rows, then watch the initialized coverage atomically.",
-        "orders.snapshot" => {
-            "Initialize or reset state atomically; the half-open coverage end also advances pagination."
+        "orders.watch" => {
+            "Watch the first limit rows within the requested bounds. The covered end can move."
         }
+        "orders.snapshot" => "Replace the live page and use its exclusive end for pagination.",
         "orders.changed" => {
             "Apply removals and upserts atomically after checking sequence continuity."
         }

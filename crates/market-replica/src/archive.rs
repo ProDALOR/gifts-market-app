@@ -295,7 +295,6 @@ mod tests {
                     .query_range_checked(
                         request.clone(),
                         range.clone(),
-                        false,
                         |_, _| Ok(()),
                         |_| Ok(true),
                     )
