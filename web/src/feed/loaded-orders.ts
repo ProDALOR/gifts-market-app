@@ -46,26 +46,62 @@ export class LoadedOrders {
     }
     const first = start === null ? 0 : lowerBound(this.rows, start);
     const last = end === null ? this.rows.length : lowerBound(this.rows, end);
-    const moved = new Set<Entry>();
+    const moved: Entry[] = [];
+    const added: Entry[] = [];
+    const removed: { order: Entry; index: number }[] = [];
     const incoming = view.data.map((row) => {
       const old = this.identities.get(orderKey(row));
-      if (old && (old.key < (start ?? "") || (end !== null && old.key >= end)))
-        moved.add(old);
-      return old && (old === row || JSON.stringify(old) === JSON.stringify(row))
-        ? old
-        : row;
+      if (!old) added.push(row);
+      else if (old.key < (start ?? "") || (end !== null && old.key >= end))
+        moved.push(old);
+      return old && sameValue(old, row) ? old : row;
     });
-    for (let i = first; i < last; i++)
-      this.identities.delete(orderKey(this.rows[i]));
-    for (const row of incoming) this.identities.set(orderKey(row), row);
-    const head = this.rows.slice(0, first),
-      tail = this.rows.slice(last);
-    this.rows = (
-      moved.size ? head.filter((row) => !moved.has(row)) : head
-    ).concat(
-      incoming,
-      moved.size ? tail.filter((row) => !moved.has(row)) : tail,
-    );
+    if (
+      last - first !== incoming.length ||
+      incoming.some((row, i) => row !== this.rows[first + i])
+    ) {
+      for (let i = first; i < last; i++)
+        this.identities.delete(orderKey(this.rows[i]));
+      for (const row of incoming) this.identities.set(orderKey(row), row);
+      for (let i = first; i < last; i++) {
+        const order = this.rows[i];
+        if (!this.identities.has(orderKey(order)))
+          removed.push({ order, index: i });
+      }
+      // One immutable copy for React. Repricing can also move a row in from a cached page.
+      const rows = this.rows.slice();
+      if (last - first === incoming.length)
+        incoming.forEach((row, i) => {
+          rows[first + i] = row;
+        });
+      else rows.splice(first, last - first, ...incoming);
+      for (const row of moved) rows.splice(lowerBound(rows, row.key), 1);
+      this.rows = rows;
+    }
     this.coverage.add(view.range);
+    return { added, removed };
   }
+}
+
+// Delta frames retain untouched entries by reference. Baselines can repeat the same JSON.
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (
+    !a ||
+    !b ||
+    typeof a !== "object" ||
+    typeof b !== "object" ||
+    Array.isArray(a) !== Array.isArray(b)
+  )
+    return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) =>
+      sameValue(
+        (a as Record<string, unknown>)[key],
+        (b as Record<string, unknown>)[key],
+      ),
+    )
+  );
 }

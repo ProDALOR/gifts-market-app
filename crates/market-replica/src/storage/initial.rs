@@ -38,6 +38,7 @@ pub(super) fn execution_day_bounds(day: i64) -> Result<(i64, i64), Status> {
     Ok((from, until))
 }
 
+#[cfg(test)]
 impl Snapshot {
     pub(crate) fn earliest_execution_at(&self) -> Result<Option<i64>, Status> {
         let table = self.read.open_table(EXECUTIONS).map_err(failure)?;

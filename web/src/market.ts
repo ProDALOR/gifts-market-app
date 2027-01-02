@@ -30,7 +30,7 @@ export type Order = components["schemas"]["OrderResponse"];
 export type Sort = components["schemas"]["GiftSort"];
 export type OrderQuery = components["schemas"]["GiftOrderQuery"];
 export type BidMatch = components["schemas"]["BidMatch"];
-/** One source-oriented selection for live and explicitly frozen GUI reads. */
+/** One source-oriented selection for live and paginated reads. */
 export type FeedQuery = Pick<
   OrderQuery,
   "filters" | "sort" | "period" | "bid_match"

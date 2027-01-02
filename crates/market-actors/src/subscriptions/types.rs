@@ -21,13 +21,9 @@ pub(super) enum QueryKey {
         read: Box<market_replica::RangeRequest>,
     },
 }
-#[derive(Clone)]
 pub(super) struct OrdersFeed {
     pub request: crate::query::OrderQuery,
     pub read: market_replica::RangeRequest,
-    pub initial: Arc<crate::OrderResult>,
-    pub version: market_replica::ReadRevision,
-    pub observed: u64,
 }
 pub(super) enum FeedSpec {
     Catalog(Vec<market_gifts_hub::input::CollectionRef>),
@@ -41,20 +37,11 @@ pub struct DataWatch {
     pub updates: watch::Receiver<DataUpdate>,
 }
 impl DataWatch {
-    pub(super) fn new(feed: Arc<QueryFeed>, mut initial: DataUpdate) -> Self {
+    pub(super) fn new(feed: Arc<QueryFeed>) -> Self {
         let updates = feed.sender.subscribe();
-        // Reuse the producer's canonical row references when this seed has the same state.
-        if let DataUpdate::Orders { result, .. } = &mut initial
-            && let DataUpdate::Orders {
-                result: current, ..
-            } = &*feed.sender.borrow()
-            && (Arc::ptr_eq(result, current) || **result == **current)
-        {
-            *result = current.clone();
-        }
         Self {
             lease: Arc::new(DataSubscription { _feed: feed }),
-            initial,
+            initial: DataUpdate::Connecting,
             updates,
         }
     }
@@ -92,6 +79,14 @@ pub(super) fn publish_orders(sender: &watch::Sender<DataUpdate>, incoming: DataU
         unreachable!("order update required")
     };
     sender.send_if_modified(|state| {
+        if matches!(state, DataUpdate::Connecting) {
+            *state = DataUpdate::Orders {
+                result,
+                version,
+                observed,
+            };
+            return true;
+        }
         let DataUpdate::Orders {
             result: previous,
             version: old,

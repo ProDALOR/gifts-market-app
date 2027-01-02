@@ -1,3 +1,4 @@
+import { orderIdentity } from "./orderbook/order-activity.ts";
 import type { components } from "./gen/api.ts";
 export type LiveFrame = components["schemas"]["ServerFrame"];
 export type RequestCall = components["schemas"]["ApiRequest"];
@@ -48,17 +49,6 @@ const failure = (value: unknown) =>
   retryHint(value.retry_after_ms);
 const marketStatus = (value: unknown) =>
   oneOf(value, ["available", "delayed", "unavailable"]);
-const archiveProgress = (value: unknown) =>
-  record(value) &&
-  typeof value.downloaded_rows === "number" &&
-  typeof value.total_rows === "number" &&
-  Number.isSafeInteger(value.downloaded_rows) &&
-  Number.isSafeInteger(value.total_rows) &&
-  value.downloaded_rows >= 0 &&
-  value.downloaded_rows <= value.total_rows &&
-  (value.earliest_available_at === undefined ||
-    (text(value.earliest_available_at) &&
-      Number.isFinite(Date.parse(value.earliest_available_at))));
 const traits = (value: unknown) =>
   record(value) &&
   [value.model, value.backdrop, value.pattern].every(nullableText);
@@ -223,27 +213,21 @@ const orderingKey = (value: unknown): value is string =>
   value.length % 4 !== 1 &&
   /^[0-9A-Za-z_~]+$/.test(value);
 const boundary = (value: unknown) => value === null || orderingKey(value);
-function orderedRows(value: unknown): value is Record<string, unknown>[] {
-  if (
-    !Array.isArray(value) ||
-    !value.every((row) => order(row) && record(row) && orderingKey(row.key))
-  )
-    return false;
-  const rows = value as Record<string, unknown>[];
-  return (
-    new Set(
-      rows.map((row) =>
-        JSON.stringify([
-          (row.book as Record<string, unknown>).venue_id,
-          row.id,
-        ]),
-      ),
-    ).size === rows.length &&
-    new Set(rows.map((row) => row.key)).size === rows.length &&
-    rows.every(
-      (row, i) => i === 0 || (rows[i - 1].key as string) < (row.key as string),
-    )
-  );
+function orderedRows(
+  value: unknown,
+  identities = new Set<string>(),
+): value is { key: string }[] {
+  if (!Array.isArray(value)) return false;
+  let previous = "";
+  for (const row of value) {
+    if (!order(row) || !orderingKey(row.key) || row.key <= previous)
+      return false;
+    const id = orderIdentity(row.book.venue_id, row.id);
+    if (identities.has(id)) return false;
+    identities.add(id);
+    previous = row.key;
+  }
+  return true;
 }
 function snapshot(value: unknown) {
   if (
@@ -260,8 +244,8 @@ function snapshot(value: unknown) {
     !(text(start) && text(end) && start > end) &&
     value.data.every(
       (row) =>
-        (start === null || (row.key as string) >= (start as string)) &&
-        (end === null || (row.key as string) < (end as string)),
+        (start === null || row.key >= (start as string)) &&
+        (end === null || row.key < (end as string)),
     )
   );
 }
@@ -419,8 +403,7 @@ export function parseFrame(raw: unknown): LiveFrame {
       valid =
         value.id === undefined &&
         marketStatus(value.status) &&
-        (value.orders === undefined || marketStatus(value.orders)) &&
-        (value.archive === undefined || archiveProgress(value.archive));
+        (value.orders === undefined || marketStatus(value.orders));
       break;
     case "orders.snapshot":
       valid =
@@ -429,27 +412,21 @@ export function parseFrame(raw: unknown): LiveFrame {
         value.snapshot === undefined;
       break;
     case "orders.changed": {
-      const removed = value.removed;
-      const upserts = value.upserts;
+      const identities = new Set<string>();
       valid =
         sequence(value.sequence) &&
         value.range === undefined &&
         value.snapshot === undefined &&
-        orderedRows(upserts) &&
-        Array.isArray(removed) &&
-        removed.every(
-          (row) => record(row) && text(row.venue_id) && text(row.id),
-        ) &&
-        new Set(removed.map((row) => JSON.stringify([row.venue_id, row.id])))
-          .size === removed.length &&
-        !removed.some((row) =>
-          (upserts as Record<string, unknown>[]).some(
-            (upsert) =>
-              row.id === upsert.id &&
-              row.venue_id ===
-                (upsert.book as Record<string, unknown>).venue_id,
-          ),
-        );
+        orderedRows(value.upserts, identities) &&
+        Array.isArray(value.removed) &&
+        value.removed.every((row: unknown) => {
+          if (!record(row) || !text(row.venue_id) || !text(row.id))
+            return false;
+          const key = orderIdentity(row.venue_id, row.id);
+          if (identities.has(key)) return false;
+          identities.add(key);
+          return true;
+        });
       break;
     }
     case "catalog.versions":

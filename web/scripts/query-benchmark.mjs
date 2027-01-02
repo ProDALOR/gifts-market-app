@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks";
-import { LoadedOrders } from "../src/feed/loaded-orders.ts";
+import { RangeController } from "../src/feed/range-controller.ts";
 const row = (id) => ({
   id: String(id),
   book: { venue_id: "v", collection_id: "g", currency_id: "GRAM" },
@@ -14,28 +14,34 @@ const row = (id) => ({
     patterns: [],
     number: null,
   },
-  // Keep baseline payload fields in this fixture for comparable object sizes.
-  position: `p.${id}`,
-  sort_key: String(id).padStart(16, "0"),
   key: String(id).padStart(16, "0"),
 });
 const bound = (row) => row.key;
-for (const count of [10_000, 100_000]) {
+for (const count of [1_000, 10_000, 50_000]) {
   const rows = Array.from({ length: count }, (_, i) => row(i));
-  const cache = new LoadedOrders();
-  cache.merge({ data: rows, range: { start: null, end: null } });
-  const start = Math.floor(count / 2) - 100;
-  const data = rows.slice(start, start + 200);
+  const cache = new RangeController(
+    {
+      filters: { collection_id: "g", currency_id: "GRAM" },
+      source: "asks",
+      sort: "number_asc",
+    },
+    () => {},
+  );
+  cache.accept({ data: rows, range: { start: null, end: null } });
+  const start = Math.floor(count / 2) - 40;
+  const data = rows.slice(start, start + 80);
   const samples = [];
   for (let i = 0; i < 72; i++) {
     const next = data.map((row, j) =>
-      j === 100 ? { ...row, price: String(i + 2) } : row,
+      j === 40 ? { ...row, price: String(i + 2) } : row,
     );
-    const before = performance.now();
-    cache.merge({
+    const view = {
       data: next,
-      range: { start: bound(data[0]), end: bound(data.at(-1)) },
-    });
+      range: { start: bound(data[0]), end: bound(rows[start + 80]) },
+    };
+    cache.watch = { kind: "live", view };
+    const before = performance.now();
+    cache.accept(view);
     if (i >= 8) samples.push(performance.now() - before);
   }
   samples.sort((a, b) => a - b);
@@ -43,7 +49,7 @@ for (const count of [10_000, 100_000]) {
     JSON.stringify({
       case: "cached_number_sorted_price_update",
       cached: count,
-      active: 200,
+      active: 80,
       median_ms: samples[samples.length / 2],
     }),
   );

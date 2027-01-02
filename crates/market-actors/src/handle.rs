@@ -76,7 +76,6 @@ impl MarketDataHandle {
             })
             .await
             .map_err(closed)?
-            .map_err(Into::into)
     }
     pub async fn query_orders(&self, query: GiftOrderQuery) -> error::Result<crate::OrderRead> {
         let (read, lease) = self.query_orders_for_delivery(query).await?;

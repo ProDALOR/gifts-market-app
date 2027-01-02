@@ -352,7 +352,10 @@ try {
           },
           name: "Gift floor",
           description: "Gift floor estimate",
-          documentation: { url: "/valuations/strategies/gift_floor/documentation", revision: "r1" },
+          documentation: {
+            url: "/valuations/strategies/gift_floor/documentation",
+            revision: "r1",
+          },
         },
         {
           purpose: "reference",
@@ -394,29 +397,9 @@ try {
   await page.route("**/valuations/query", () =>
     assert.fail("GUI valuation must use WebSocket"),
   );
-  const snapshots = new Map();
-  let snapshotSequence = 0;
-  await page.route("**/orders/snapshots/*", (route) => {
-    assert.equal(route.request().method(), "DELETE");
-    assert.equal(route.request().postData(), null);
-    const id = decodeURIComponent(
-      new URL(route.request().url()).pathname.split("/").at(-1),
-    );
-    snapshots.delete(id);
-    return route.fulfill({ status: 204 });
-  });
-  await page.route("**/orders/query", (route) => {
-    const body = route.request().postDataJSON();
-    const id = body.view?.id ?? `snapshot.${++snapshotSequence}`;
-    if (!snapshots.has(id))
-      snapshots.set(id, result({ ...body, limit: 10000 }).data);
-    return route.fulfill({
-      json: {
-        ...orderResult(body, snapshots.get(id)),
-        snapshot: id,
-      },
-    });
-  });
+  await page.route("**/orders/**", () =>
+    assert.fail("GUI order reads must use the live socket"),
+  );
   await page.routeWebSocket("**/ws", (socket) => {
     socket.send(JSON.stringify({ type: "market.status", status: "available" }));
     socketCount++;
@@ -496,7 +479,7 @@ try {
           socket,
           id: frame.id,
           query: frame.params,
-          watch: new RangeWatch(frame.params, rows),
+          watch: new RangeWatch(frame.params),
         };
         connections.add(connection);
         socket.send(JSON.stringify(connection.watch.frame(frame.id, rows)));
@@ -1371,7 +1354,6 @@ try {
     .locator(".feed-status .status.live")
     .waitFor({ state: "attached" });
   await scrollMore(75);
-  assert.equal(snapshotSequence, 0, "GUI history uses no frozen REST lease");
   await page.evaluate(() => window.scrollTo(0, 700));
   await page.waitForTimeout(150);
   const anchor = await page.locator(".card-open").evaluateAll((nodes) => {
@@ -1427,11 +1409,6 @@ try {
       "#1\u00a0900",
   );
   assert.ok((await page.locator(".gift-card.is-new").count()) > 0);
-  assert.equal(
-    snapshotSequence,
-    0,
-    "Live history does not poll or open snapshot reads",
-  );
   await page.locator(".card-open").first().click();
   await page
     .locator(".detail :is(dt, th)")

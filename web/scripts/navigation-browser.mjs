@@ -326,7 +326,7 @@ try {
         }
         if (frame.type === "orders.watch") {
           marketQueries.push(frame.params);
-          const watch = new RangeWatch(frame.params, rows(frame.params));
+          const watch = new RangeWatch(frame.params);
           const value = watch.frame(frame.id, rows(frame.params));
           if (holdMarketSnapshots)
             heldMarketSnapshots.push(() => send(socket, value));

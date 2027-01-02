@@ -112,22 +112,6 @@ impl SyncDownload {
         !self.complete.is_empty() || !self.partial.is_empty()
     }
 
-    pub(crate) fn archive_rows(&self) -> (u64, u64) {
-        self.expected
-            .iter()
-            .filter(|(id, _)| matches!(id, BlockId::Executions(_)))
-            .fold((0, 0), |(downloaded, total), (id, block)| {
-                let rows = if self.complete.contains(id) {
-                    block.rows
-                } else {
-                    self.partial
-                        .get(id)
-                        .map_or(0, |prefix| prefix.digest.size().0)
-                };
-                (downloaded + rows, total + block.rows)
-            })
-    }
-
     pub(crate) fn flush(&mut self) -> Result<(), Status> {
         self.store.flush_sync_stage()?;
         self.last_flush = Instant::now();

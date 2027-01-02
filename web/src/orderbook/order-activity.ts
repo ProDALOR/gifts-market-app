@@ -1,13 +1,15 @@
 import type { Order } from "../market.ts";
 export const FRESHNESS_MS = 60_000;
 const MAX_REMOVED = 50;
+/** Local identity, independent of the public ordering key. IDs may contain separators. */
+export const orderIdentity = (venue: string, id: string) =>
+  venue.length + ":" + venue + id;
 export const orderKey = (order: Order) =>
-  JSON.stringify([order.book.venue_id, order.id]);
+  orderIdentity(order.book.venue_id, order.id);
 export type OrderActivity = { state: "new" | "removed"; since: number };
 type Removed = { order: Order; index: number };
 /** Local view transitions; leaving a window's edges is not evidence of removal. */
 export class OrderActivityTracker {
-  private previous: Order[] = [];
   private transitions = new Map<string, OrderActivity>();
   private removed = new Map<string, Removed>();
   private removedPositions: number[] = [];
@@ -15,44 +17,32 @@ export class OrderActivityTracker {
   rebase() {
     this.baseline = true;
   }
-  update(orders: Order[], now = Date.now()) {
+  update(
+    orders: Order[],
+    changes: { added: Order[]; removed: Removed[] },
+    now = Date.now(),
+  ) {
     this.expire(now);
-    const present = new Set(orders.map(orderKey));
-    const before = this.previous;
-    const known = new Set(before.map(orderKey));
     if (this.baseline) {
       this.transitions.clear();
       this.removed.clear();
     } else {
-      // The range controller rebases on navigation; missing cached rows are explicit range removals.
-      for (const order of orders) {
+      for (const order of changes.added) {
         const key = orderKey(order);
-        if (!known.has(key) || this.transitions.get(key)?.state === "removed")
-          this.transitions.set(key, { state: "new", since: now });
+        this.removed.delete(key);
+        this.transitions.set(key, { state: "new", since: now });
       }
-      before.forEach((order, index) => {
-        const key = orderKey(order);
-        if (!present.has(key) && !this.removed.has(key)) {
-          this.removed.set(key, { order, index });
-          this.transitions.set(key, { state: "removed", since: now });
-        }
-      });
-    }
-    for (const key of present) {
-      this.removed.delete(key);
-      if (this.transitions.get(key)?.state === "removed")
-        this.transitions.delete(key);
+      for (const entry of changes.removed) {
+        const key = orderKey(entry.order);
+        this.removed.set(key, entry);
+        this.transitions.set(key, { state: "removed", since: now });
+      }
     }
     while (this.removed.size > MAX_REMOVED) {
       const key = this.removed.keys().next().value!;
       this.removed.delete(key);
       this.transitions.delete(key);
     }
-    for (const key of this.transitions.keys()) {
-      if (!present.has(key) && !this.removed.has(key))
-        this.transitions.delete(key);
-    }
-    this.previous = orders.slice();
     this.baseline = false;
     return this.view(orders);
   }
@@ -71,7 +61,7 @@ export class OrderActivityTracker {
     return at;
   }
   view(orders: Order[]) {
-    const displayOrders = orders.slice();
+    const displayOrders = this.removed.size ? orders.slice() : orders;
     this.removedPositions = [];
     for (const { order, index } of [...this.removed.values()].sort(
       (a, b) => a.index - b.index,

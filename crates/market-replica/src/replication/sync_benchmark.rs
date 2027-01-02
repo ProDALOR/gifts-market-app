@@ -238,7 +238,6 @@ impl SyncRun {
         .unwrap();
         let elapsed = self.started.elapsed();
         assert_eq!(self.reader.cursor().unwrap(), "live");
-        assert!(self.reader.status().archive.is_none());
         let counts = self
             .reader
             .view()
@@ -379,28 +378,23 @@ async fn recent_sales_are_readable_while_older_months_are_still_downloading() {
         false,
     )
     .await;
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        run.reader.status_updates().wait_for(|status| {
-            status.ready
-                && status
-                    .archive
-                    .is_some_and(|archive| archive.earliest_available_at.is_some())
-        }),
-    )
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if run.reader.view().is_ok_and(|view| {
+                view.execution_snapshot().is_ok_and(|history| {
+                    history.earliest_execution_at().unwrap() == Some(90 * sync_blocks::DAY_MS)
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .unwrap()
     .unwrap();
     let status = run.reader.status();
     assert_eq!(status.state, SyncState::Syncing);
     assert!(status.active_live);
-    let archive = status.archive.unwrap();
-    assert_eq!(archive.downloaded_rows, 1);
-    assert_eq!(archive.total_rows, 4);
-    assert_eq!(
-        archive.earliest_available_at,
-        Some(90 * sync_blocks::DAY_MS)
-    );
     {
         let view = run.reader.view().unwrap();
         let history = view.execution_snapshot().unwrap();

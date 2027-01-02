@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const cacheDir = await mkdtemp(join(tmpdir(), "market-live-feed-"));
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/style.css"></head><body><div id="fixture"></div><script type="module">
 import React,{useState}from'react';import{createRoot}from'react-dom/client';import{useOrderFeed}from'/src/use-order-feed.ts';import{GiftGrid}from'/src/orderbook/gift-grid.tsx';
-function App(){const[id,select]=useState('a');const feed=useOrderFeed({source:'history',filters:{collection_id:id,currency_id:'GRAM'},sort:'time_desc',period:{from:'2026-11-19T00:00:00Z',until:'2026-11-21T00:00:00Z'}},false,0);window.more=feed.loadMore;window.select=select;window.view=()=>feed;
+function App(){const[id,select]=useState('a');const feed=useOrderFeed({source:'history',filters:{collection_id:id,currency_id:'GRAM'},sort:'time_desc',period:{from:'2026-11-19T00:00:00Z',until:'2026-11-21T00:00:00Z'}},0);window.more=feed.loadMore;window.select=select;window.view=()=>feed;
 return React.createElement('main',{className:'orderbook'},React.createElement('p',{role:'status'},feed.status),feed.error&&React.createElement('p',{role:'alert'},feed.error),React.createElement(GiftGrid,{orders:feed.displayOrders,busy:feed.loadingMore,visible:feed.setVisibleRange,card:()=>({options:new Map(),collectionName:id,venueName:'Venue',selected:false,open:()=>{}})}));}
 createRoot(document.getElementById('fixture')).render(React.createElement(App));</script></body></html>`;
 const key = (n) => `K${String(n).padStart(7, "0")}`;

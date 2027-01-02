@@ -5,17 +5,30 @@ import {
   orderKey,
   FRESHNESS_MS,
 } from "../src/orderbook/order-activity.ts";
+import { LoadedOrders } from "../src/feed/loaded-orders.ts";
 import type { Order } from "../src/market.ts";
 const order = (id: string, venue = "venue") =>
   ({
     id,
     book: { venue_id: venue, collection_id: "gift", currency_id: "GRAM" },
   }) as Order;
-const apply = (tracker: OrderActivityTracker, ids: string[], time: number) =>
-  tracker.update(
-    ids.map((id) => order(id)),
-    time,
-  );
+const caches = new WeakMap<OrderActivityTracker, LoadedOrders>();
+function apply(
+  tracker: OrderActivityTracker,
+  ids: (string | Order)[],
+  time: number,
+) {
+  const cache = caches.get(tracker) ?? new LoadedOrders();
+  caches.set(tracker, cache);
+  const changes = cache.merge({
+    range: { start: null, end: null },
+    data: ids.map((id, i) => ({
+      ...(typeof id === "string" ? order(id) : id),
+      key: String(i),
+    })),
+  });
+  return tracker.update(cache.rows, changes, time);
+}
 test("range arrival and disappearance are explicit, including boundary rows", () => {
   const tracker = new OrderActivityTracker();
   assert.equal(apply(tracker, ["a", "b", "c"], 0).activity.size, 0);
@@ -52,8 +65,8 @@ test("rebase resets animations and expiry releases retained grey rows", () => {
 });
 test("identities remain venue scoped and retained rows do not affect live offsets", () => {
   const tracker = new OrderActivityTracker();
-  tracker.update([order("a"), order("a", "other"), order("b")], 0);
-  const next = tracker.update([order("a", "other"), order("b")], 100);
+  apply(tracker, [order("a"), order("a", "other"), order("b")], 0);
+  const next = apply(tracker, [order("a", "other"), order("b")], 100);
   assert.equal(next.activity.get(orderKey(order("a")))?.state, "removed");
   assert.ok(!next.activity.has(orderKey(order("a", "other"))));
   assert.deepEqual(tracker.liveRange(0, 3), { start: 0, end: 2 });

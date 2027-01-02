@@ -195,7 +195,7 @@ try {
       collectionReads = [];
     const sockets = [];
     let live,
-      archiveRecovering = true,
+      historyDelayed = true,
       holdOlder = false,
       held,
       holdWatch = false,
@@ -295,12 +295,11 @@ try {
       sockets.push(socket);
       send(
         socket,
-        archiveRecovering
+        historyDelayed
           ? {
               type: "market.status",
               status: "delayed",
               orders: "available",
-              archive: { downloaded_rows: 2000, total_rows: 4000 },
             }
           : { type: "market.status", status: "available" },
       );
@@ -441,7 +440,7 @@ try {
       .locator(".status.live")
       .getByText("Live", { exact: true })
       .waitFor();
-    archiveRecovering = false;
+    historyDelayed = false;
     send(live.socket, { type: "market.status", status: "available" });
     const checkColumns = (count) =>
       page.waitForFunction(
@@ -454,6 +453,10 @@ try {
     const expectedColumns = viewport.width >= 960 ? 5 : 2;
     await checkColumns(expectedColumns);
     if (viewport.width >= 960) {
+      await page.setViewportSize({ ...viewport, width: 600 });
+      await checkColumns(3);
+      await page.setViewportSize({ ...viewport, width: 768 });
+      await checkColumns(4);
       await page.setViewportSize({ ...viewport, width: 980 });
       await checkColumns(3);
       await page.setViewportSize({ ...viewport, width: 1200 });
@@ -476,13 +479,13 @@ try {
         const fits =
           title.scrollWidth > title.clientWidth &&
           titleBounds.top >= number.bottom &&
-          titleBounds.bottom <= art.bottom &&
+          titleBounds.top >= art.bottom &&
           number.top >= art.top &&
           number.right <= art.right;
         title.textContent = original;
         return fits;
       }),
-      "A long title fits over the artwork below the gift number",
+      "A long title stays below the artwork without widening the card",
     );
     for (const field of [
       ".activity-kind",
@@ -521,10 +524,10 @@ try {
         return (
           canvas.opacity === "1" &&
           canvas.maskImage === "none" &&
-          title.top < model.bottom
+          title.top >= model.bottom
         );
       }),
-      "Labels overlap the artwork while symbols extend behind them",
+      "The decorated preview keeps the artwork clear of the title",
     );
     for (const backdrop of ["Ivory", "Midnight"]) {
       const card = grid.locator(".activity-card").filter({
@@ -545,19 +548,21 @@ try {
         );
       }
       assert.ok(
-        await card.locator(".activity-card-copy").evaluate((copy) => {
-          const style = getComputedStyle(copy);
-          const badge = getComputedStyle(
-            copy.querySelector(".activity-discount"),
-          );
+        await card.evaluate((card) => {
+          const bounds = (selector) =>
+            card.querySelector(selector).getBoundingClientRect();
+          const art = bounds(".activity-card-art");
+          const copy = bounds(".activity-card-copy");
+          const badge = bounds(".activity-discount");
           return (
-            getComputedStyle(copy, "::before").content === "none" &&
-            style.backgroundColor === "rgba(0, 0, 0, 0)" &&
-            parseFloat(style.webkitTextStrokeWidth) > 0 &&
-            badge.backgroundColor === "rgba(0, 0, 0, 0)"
+            copy.top >= art.bottom &&
+            copy.bottom <= card.getBoundingClientRect().bottom &&
+            badge.top >= bounds(".serial").bottom &&
+            badge.bottom <= art.bottom &&
+            badge.right <= art.right
           );
         }),
-        "Labels and the percentage stay outlined over the unshaded artwork",
+        "The copy and discount have separate space on pale and dark artwork",
       );
     }
     await page.waitForFunction(() => {
@@ -578,8 +583,8 @@ try {
       await firstCard.evaluate((card) =>
         Math.round(card.getBoundingClientRect().height),
       ),
-      viewport.width < 960 ? 116 : 132,
-      "Cards keep the compact row height in both layouts",
+      viewport.width < 960 ? 170 : 190,
+      "Cards keep a fixed row height for virtual scrolling",
     );
     assert.equal(requests.length, 0, "Watch directly initializes the feed");
     assert.equal(
@@ -1036,7 +1041,7 @@ try {
             bounds(".activity-card-art").bottom
         );
       }),
-      "Price changes and percentages stay inside the card below the gift number",
+      "Percentage stays on the preview and title stays below the gift number",
     );
     assert.equal(
       await listingMark.locator('[aria-hidden="true"]').textContent(),
@@ -1055,22 +1060,20 @@ try {
       "12\u00a0345\u00a0678.1234 GRAM",
     );
     assert.deepEqual(
-      await listing
-        .locator(".activity-value")
-        .evaluate((value) =>
-          [
-            ...value.querySelectorAll(
-              ".activity-previous, .quote-amount, .activity-discount",
-            ),
-          ]
-            .filter((node) => node.scrollWidth > node.clientWidth + 1)
-            .map((node) => [
-              node.className,
-              node.textContent,
-              node.clientWidth,
-              node.scrollWidth,
-            ]),
-        ),
+      await listing.evaluate((value) =>
+        [
+          ...value.querySelectorAll(
+            ".activity-previous, .quote-amount, .activity-discount",
+          ),
+        ]
+          .filter((node) => node.scrollWidth > node.clientWidth + 1)
+          .map((node) => [
+            node.className,
+            node.textContent,
+            node.clientWidth,
+            node.scrollWidth,
+          ]),
+      ),
       [],
       "Large old and new prices fit with their percentage",
     );
@@ -1113,15 +1116,20 @@ try {
     assert.ok(
       await page.locator(".activity-tab-bar").evaluate((bar) => {
         const results = bar.closest(".market-results").getBoundingClientRect();
-        return [...bar.children].every((row) => {
-          const bounds = row.getBoundingClientRect();
-          return (
-            Math.abs(bounds.left - results.left) <= 1 &&
-            Math.abs(bounds.right - results.right) <= 1
-          );
-        });
+        const [types, mode] = [...bar.children].map((child) =>
+          child.getBoundingClientRect(),
+        );
+        return (
+          Math.abs(types.left - results.left) <= 1 &&
+          Math.abs(mode.right - results.right) <= 1 &&
+          (results.width >= 512
+            ? types.right < mode.left && types.top === mode.top
+            : types.bottom < mode.top &&
+              Math.abs(mode.left - results.left) <= 1 &&
+              Math.abs(types.right - results.right) <= 1)
+        );
       }),
-      "Both tab rows align with the Feed results column",
+      "Feed controls align with results and share one row on desktop",
     );
     await page.screenshot({
       path: join(output, "feed-interesting-" + viewport.width + ".png"),
@@ -1265,8 +1273,16 @@ try {
     const burst = page.getByRole("button", { name: /3 prices cut/ });
     await burst.waitFor();
     assert.equal(await burst.getAttribute("aria-expanded"), "false");
+    assert.equal(
+      await burst.locator(".activity-show").textContent(),
+      "Show events",
+    );
     await burst.click();
     assert.equal(await burst.getAttribute("aria-expanded"), "true");
+    assert.equal(
+      await burst.locator(".activity-show").textContent(),
+      "Hide events",
+    );
     assert.equal(await page.locator(".activity-nested").count(), 3);
     await burst.click();
     assert.equal(await page.locator(".activity-nested").count(), 0);

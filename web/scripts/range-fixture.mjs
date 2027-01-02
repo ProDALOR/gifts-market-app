@@ -24,39 +24,25 @@ export function orderResult(query, rows) {
   const limit = Math.min(query.limit ?? 100, 100);
   const data = matching.slice(0, limit),
     more = matching.length > limit;
-  const last = data.at(-1)?.key;
   return {
     data,
     range: {
       start: range.start ?? null,
-      end: more
-        ? last + (last.length % 4 === 3 ? "0" : "00")
-        : (range.end ?? null),
+      end: more ? matching[limit].key : (range.end ?? null),
     },
   };
 }
 export class RangeWatch {
-  constructor(query, rows) {
-    this.initial = orderResult(query, rows);
+  constructor(query) {
+    this.query = query;
     this.sequence = -1;
   }
   frame(id, rows) {
-    const next =
-      this.sequence < 0
-        ? this.initial
-        : {
-            ...this.initial,
-            data: ordered(rows).filter(
-              (row) =>
-                (!this.initial.range.start ||
-                  row.key >= this.initial.range.start) &&
-                (!this.initial.range.end || row.key < this.initial.range.end),
-            ),
-          };
+    const next = orderResult(this.query, rows);
     const sequence = ++this.sequence,
       old = this.previous;
     this.previous = next;
-    if (!old)
+    if (!old || old.range.end !== next.range.end)
       return {
         type: "orders.snapshot",
         id,

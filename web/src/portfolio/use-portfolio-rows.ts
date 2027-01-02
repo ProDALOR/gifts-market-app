@@ -70,7 +70,7 @@ export function usePortfolioRows(
     // Keep the inspected card stable until details close; its valuation has its own lifecycle.
     if (
       (hold &&
-        pager.current?.current().items.some((item) => item.id === hold)) ||
+        pager.current?.current().items.some((item) => item?.id === hold)) ||
       !ready ||
       !summary?.version
     ) {
@@ -80,11 +80,17 @@ export function usePortfolioRows(
     if (user && summary?.version && !document.hidden)
       pager.current?.update(summary.version);
   }, [key, summary, user, hold, ready]);
+  const setVisibleRange = useCallback(
+    (start: number, end: number, anchor: number) =>
+      pager.current?.setVisibleRange(start, end, anchor),
+    [],
+  );
   const loadMore = useCallback(() => pager.current?.loadMore(), []);
   const retry = useCallback(() => pager.current?.retry(), []);
   return {
     ...(view.key === key ? view.rows : emptyRows()),
     queryKey: key,
+    setVisibleRange,
     loadMore,
     retry,
   };

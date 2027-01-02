@@ -27,7 +27,7 @@ const options=new Map([
 ['blue',{kind:'backdrop',id:'blue',name:'Sapphire',palette:{center:'#759fb4',edge:'#364e73',pattern:'#283d60'}}]
 ]);
 const names=new Map([['gift','Gift'],['gold','Gold'],['blue','Sapphire'],['symbol','Star'],['venue','MRKT']]);
-function App(){const feed=useOrderFeed(query,false,0);const [selected,select]=useState();
+function App(){const feed=useOrderFeed(query,0);const [selected,select]=useState();
 window.selectListing=select;window.feedView=()=>feed;window.renameCollection=name=>names.set("gift",name);
 useEffect(()=>{select(old=>old ? feed.displayOrders.find(row=>orderKey(row)===orderKey(old))||old:undefined)},[feed.displayOrders]);
 return React.createElement('main',{className:'workspace'},React.createElement('div',{className:'orderbook'},
@@ -400,7 +400,7 @@ try {
       }
       if (command.type === "orders.watch") {
         orderWire = command.id;
-        watcher = new RangeWatch(command.params, [a, b]);
+        watcher = new RangeWatch(command.params);
         peer.send(JSON.stringify(frame([a, b])));
         return;
       }

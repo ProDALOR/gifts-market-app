@@ -126,7 +126,7 @@ try {
           });
         if (frame.type === "orders.watch") {
           watches.push(frame.params);
-          send(new RangeWatch(frame.params, []).frame(frame.id, []));
+          send(new RangeWatch(frame.params).frame(frame.id, []));
         }
         if (frame.type === "request" && frame.method === "valuation.query") {
           valuationCalls.push(frame.params);
@@ -235,19 +235,14 @@ try {
     publishStatus({
       status: "delayed",
       orders: "available",
-      archive: {
-        downloaded_rows: 2_000,
-        total_rows: 4_000,
-        earliest_available_at: "2026-11-18T00:00:00Z",
-      },
     });
     await page.getByRole("button", { name: "Sales", exact: true }).click();
-    await page
-      .getByText(/Loading older sales · 50% · earliest/)
-      .filter({ visible: true })
-      .waitFor();
+    await page.waitForFunction(() =>
+      document
+        .querySelector('.market-views button[aria-pressed="true"]')
+        ?.title.startsWith("Updates delayed"),
+    );
     await page.getByRole("button", { name: "Asks", exact: true }).click();
-    await page.getByText(/Loading older sales/).waitFor({ state: "hidden" });
     await page.waitForFunction(() =>
       document
         .querySelector('.market-views button[aria-pressed="true"]')
@@ -257,7 +252,7 @@ try {
     await page.close();
   }
   console.log(
-    "Market recovery passed: mobile and desktop archive progress, delayed catalog, carried aliases, URL cleanup, and automatic floor retries.",
+    "Market recovery passed: mobile and desktop independent order availability, delayed catalog, carried aliases, URL cleanup, and automatic floor retries.",
   );
 } finally {
   await browser?.close();

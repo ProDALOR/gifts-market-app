@@ -2,7 +2,9 @@ import type { components } from "../gen/api";
 export type PortfolioPage = components["schemas"]["PortfolioPageResponse"];
 export type PortfolioReadQuery = components["schemas"]["PortfolioReadQuery"];
 export type PortfolioRows = {
-  items: PortfolioPage["items"];
+  // Keep scroll space for visited pages without displaying prices from a different version.
+  items: (PortfolioPage["items"][number] | undefined)[];
+  anchor?: number;
   selection?: PortfolioPage["selection"];
   version?: string;
   /** Continuation identity may include resolved catalog aliases in addition to inventory data. */
@@ -29,6 +31,10 @@ type Options = {
   initial?: PortfolioRows;
 };
 const PAGE_SIZE = 100;
+const pageStart = (index: number) =>
+  Math.floor(Math.max(0, index) / PAGE_SIZE) * PAGE_SIZE;
+const pageSpan = (count: number) =>
+  Math.max(1, Math.ceil(count / PAGE_SIZE)) * PAGE_SIZE;
 /** Desired coverage survives cancellation and version changes. Rows commit atomically. */
 export class PortfolioPager {
   private rows: PortfolioRows;
@@ -41,10 +47,38 @@ export class PortfolioPager {
   private aliasRestarts = 0;
   private desired: number;
   private ids: Set<string>;
+  private viewport: { start: number; end: number; anchor: number };
+  setVisibleRange(start: number, end: number, anchor = start) {
+    const previous = this.viewport;
+    this.viewport = { start, end, anchor };
+    if (this.rows.error || this.version !== this.rows.version || this.request)
+      return;
+    // Skipping work inside a page still lets a tall viewport span several missing pages.
+    if (
+      pageStart(start) !== pageStart(previous.start) ||
+      pageStart(end - 1) !== pageStart(previous.end - 1) ||
+      !this.rows.items[anchor]
+    )
+      void this.run();
+  }
+  private missing(limit: number, reset: boolean) {
+    if (!limit) return [];
+    const page = (index: number) => pageStart(Math.min(index, limit - 1));
+    const { start, end, anchor } = this.viewport;
+    const offsets = new Set([page(anchor)]);
+    for (let offset = page(start); offset <= page(end - 1); offset += PAGE_SIZE)
+      offsets.add(offset);
+    if (limit > this.rows.items.length) offsets.add(page(limit - 1));
+    return [...offsets].filter((offset) => reset || !this.rows.items[offset]);
+  }
   constructor(private options: Options) {
     this.rows = options.initial ?? emptyRows();
-    this.desired = Math.max(PAGE_SIZE, this.rows.items.length);
-    this.ids = new Set(this.rows.items.map((item) => item.id));
+    this.desired = pageSpan(this.rows.items.length);
+    this.ids = new Set(
+      this.rows.items.flatMap((item) => (item ? [item.id] : [])),
+    );
+    const anchor = this.rows.anchor ?? 0;
+    this.viewport = { start: anchor, end: anchor + 1, anchor };
   }
   current() {
     return this.rows;
@@ -120,11 +154,11 @@ export class PortfolioPager {
         ...(filters?.backdrops ?? []),
         ...(filters?.patterns ?? []),
       ].some((id) => id.startsWith("@"));
-    if (
-      !reset &&
-      this.rows.items.length >=
-        Math.min(this.desired, this.rows.selection!.count)
-    ) {
+    const missing = this.missing(
+      reset ? this.desired : Math.min(this.desired, this.rows.selection!.count),
+      reset,
+    );
+    if (!missing.length) {
       if (this.rows.loading || this.rows.error)
         this.publish({ loading: false, error: "" });
       return;
@@ -152,56 +186,58 @@ export class PortfolioPager {
       if (
         page.version !== pageVersion ||
         page.offset !== offset ||
-        page.items.length > PAGE_SIZE ||
-        page.selection.count < offset + page.items.length ||
-        page.has_more !== offset + page.items.length < page.selection.count ||
-        (page.has_more && page.items.length !== PAGE_SIZE)
+        page.items.length !==
+          Math.max(0, Math.min(PAGE_SIZE, page.selection.count - offset)) ||
+        page.has_more !== offset + page.items.length < page.selection.count
       )
         throw new Error("Portfolio page did not match the requested coverage");
       return page;
     };
     this.publish({ loading: true, error: "" });
     try {
-      const first = await read(reset ? 0 : this.rows.items.length);
-      const pages = [first];
-      if (reset) {
-        const target = Math.min(this.desired, first.selection.count);
-        for (let start = PAGE_SIZE; start < target; start += PAGE_SIZE * 2) {
-          const offsets = [start, start + PAGE_SIZE].filter(
-            (offset) => offset < target,
-          );
-          pages.push(...(await Promise.all(offsets.map(read))));
-        }
-      } else if (this.rows.selection?.count !== first.selection.count) {
+      // Alias resolution issues a selection-specific version on page zero.
+      const first = await read(reset && aliases ? 0 : missing[0]);
+      const count = first.selection.count;
+      if (!reset && this.rows.selection?.count !== count)
         throw new Error("Portfolio count changed within one version");
-      }
+      const target = Math.min(this.desired, count);
+      const pages = [first];
+      const second = this.missing(target, reset).find(
+        (offset) => offset !== first.offset,
+      );
+      if (second !== undefined) pages.push(await read(second));
       if (!current()) return;
-      const additions: PortfolioPage["items"] = [];
       const addedIds = new Set<string>();
+      const items = reset
+        ? Array<PortfolioRows["items"][number]>(target).fill(undefined)
+        : this.rows.items.slice();
       for (const page of pages) {
-        if (page.selection.count !== first.selection.count)
+        if (page.selection.count !== count)
           throw new Error("Portfolio count changed within one version");
-        for (const item of page.items) {
-          const id = item.id;
-          if (addedIds.has(id) || (!reset && this.ids.has(id)))
+        for (const [index, item] of page.items.entries()) {
+          if (addedIds.has(item.id) || (!reset && this.ids.has(item.id)))
             throw new Error("Portfolio pages contained duplicate gifts");
-          addedIds.add(id);
-          additions.push(item);
+          addedIds.add(item.id);
+          items[page.offset + index] = item;
         }
       }
       if (reset) this.ids = addedIds;
       else for (const id of addedIds) this.ids.add(id);
       this.restart = false;
       this.aliasRestarts = 0;
+      this.desired = pageSpan(target);
       this.publish({
         pageVersion,
-        items: reset ? additions : this.rows.items.concat(additions),
+        items,
+        anchor: this.viewport.anchor,
         selection: reset ? first.selection : this.rows.selection,
         version,
-        hasMore: pages[pages.length - 1].has_more,
+        hasMore: items.length < count,
         loading: false,
         error: "",
       });
+      // Recheck demand after an in-flight scroll, without fetching intervening pages.
+      restartAfter = !!this.missing(target, false).length;
     } catch (error) {
       if (!current()) return;
       stop.abort();

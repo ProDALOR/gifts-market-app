@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { emptyFeed, createOrderFeed } from "./order-feed";
-import type { FeedController, Bookmark } from "./order-feed";
+import { emptyFeed, type Bookmark } from "./feed/types";
+import { RangeController } from "./feed/range-controller";
 import type { FeedQuery } from "./market";
 export type RetainedFeed = {
   signature: string;
@@ -9,7 +9,6 @@ export type RetainedFeed = {
 };
 export function useOrderFeed(
   query: FeedQuery | null,
-  paused: boolean,
   refresh: number,
   retained?: RetainedFeed,
 ) {
@@ -21,7 +20,7 @@ export function useOrderFeed(
         ? retained.state
         : emptyFeed(),
   }));
-  const feed = useRef<FeedController | undefined>(undefined);
+  const feed = useRef<RangeController | undefined>(undefined);
   const saved = useRef<{ signature: string; bookmark?: Bookmark }>({
     signature: retained?.signature ?? "",
     bookmark: retained?.bookmark,
@@ -32,9 +31,8 @@ export function useOrderFeed(
     if (!query) return;
     const same = saved.current.signature === signature;
     if (!same) saved.current = { signature };
-    const current = createOrderFeed(
+    const current = new RangeController(
       query,
-      paused,
       (next) => {
         const ready = current.ready;
         setView((previous) => {
@@ -75,7 +73,7 @@ export function useOrderFeed(
       current.close();
       if (feed.current === current) feed.current = undefined;
     };
-  }, [signature, paused, refresh]);
+  }, [signature, refresh]);
   useLayoutEffect(() => {
     // Retain committed rows only; React can discard a speculative state update.
     if (query && retained && view.signature === signature) {

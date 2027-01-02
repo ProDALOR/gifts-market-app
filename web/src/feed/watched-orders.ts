@@ -1,5 +1,5 @@
 import type { components } from "../gen/api.ts";
-import { orderKey } from "../orderbook/order-activity.ts";
+import { orderIdentity, orderKey } from "../orderbook/order-activity.ts";
 import type { LiveFrame } from "../ws-protocol.ts";
 import { lowerBound } from "./loaded-orders.ts";
 type Result = components["schemas"]["OrderSliceResponse"];
@@ -49,7 +49,7 @@ export class WatchedOrders {
       }
     };
     for (const row of frame.removed)
-      remove(JSON.stringify([row.venue_id, row.id]));
+      remove(orderIdentity(row.venue_id, row.id));
     // Remove every affected identity first, so insertion never depends on update order.
     for (const row of frame.upserts) remove(orderKey(row));
     for (const row of frame.upserts) {
@@ -58,7 +58,7 @@ export class WatchedOrders {
       data.splice(i, 0, row);
     }
     for (const row of frame.removed)
-      this.identities.delete(JSON.stringify([row.venue_id, row.id]));
+      this.identities.delete(orderIdentity(row.venue_id, row.id));
     for (const row of frame.upserts) this.identities.set(orderKey(row), row);
     this.sequence = frame.sequence;
     return (this.result = { ...this.result, data });

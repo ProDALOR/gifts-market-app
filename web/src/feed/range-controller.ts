@@ -1,20 +1,13 @@
 import { liveSocket } from "../live-socket.ts";
-import { retryDelay } from "../retry.ts";
+import { failureDelay, retryableFailure } from "../retry.ts";
 import { LoadedOrders, lowerBound } from "./loaded-orders.ts";
 import {
-  ApiFailure,
   type FeedQuery,
   type OrderQuery,
-  type Order,
   type MarketStatus,
 } from "../market.ts";
 import { OrderActivityTracker, orderKey } from "../orderbook/order-activity.ts";
-import {
-  emptyFeed,
-  type FeedController,
-  type FeedState,
-  type Bookmark,
-} from "./types.ts";
+import { emptyFeed, type FeedState, type Bookmark } from "./types.ts";
 import { LiveRanges, type OrderData } from "./range-source.ts";
 import type { OrderRange } from "./coverage.ts";
 const PAGE_SIZE = 100;
@@ -36,7 +29,7 @@ type WatchState =
   | { kind: "failed"; error: string }
   | { kind: "closed" };
 /** Cached rows survive navigation; coverage, not the last row, determines unread work. */
-export class RangeController implements FeedController {
+export class RangeController {
   private state = emptyFeed();
   private activity = new OrderActivityTracker();
   private source: LiveRanges;
@@ -44,7 +37,6 @@ export class RangeController implements FeedController {
   private unwatchStatus?: () => void;
   private availability: MarketStatus = "unavailable";
   private cache: LoadedOrders;
-  private projected = new WeakMap<OrderData["data"][number], Order>();
   private anchor?: string;
   private visibleKey?: string;
   private viewport?: OrderRange;
@@ -83,13 +75,6 @@ export class RangeController implements FeedController {
         }
         this.watch = { kind: "live", view: data };
         this.accept(data, requested);
-        if (!this.cache.unread) {
-          this.pageError = "";
-          this.wantPage = false;
-          clearTimeout(this.retry?.timer);
-          this.retry = undefined;
-          this.emit();
-        }
         if (requested && !this.cache.rows.length && this.cache.unread) {
           this.wantPage = true;
           this.retryPage(80);
@@ -262,11 +247,9 @@ export class RangeController implements FeedController {
     } catch (error) {
       if (this.closed || stop.signal.aborted) return;
       this.pageError = error instanceof Error ? error.message : String(error);
-      const transient =
-        !(error instanceof ApiFailure) ||
-        ["unavailable", "timed_out", "capacity_exceeded"].includes(error.code);
-      this.wantPage = transient;
-      if (transient) this.retryPage(retryDelay(this.failures++), "backoff");
+      this.wantPage = retryableFailure(error);
+      if (this.wantPage)
+        this.retryPage(failureDelay(error, this.failures++), "backoff");
     } finally {
       if (this.pending?.stop === stop) {
         this.pending = undefined;
@@ -279,25 +262,23 @@ export class RangeController implements FeedController {
     }
   }
   private accept(data: OrderData, requested?: OrderRange) {
-    this.cache.merge(data, requested);
+    const changes = this.cache.merge(data, requested);
     // A finite read must not overwrite a newer observation from the active watch.
     if (this.watch.kind === "live" && data !== this.watch.view)
       this.cache.merge(this.watch.view);
+    if (!this.cache.unread) {
+      this.pageError = "";
+      this.wantPage = false;
+      clearTimeout(this.retry?.timer);
+      this.retry = undefined;
+    }
     this.ready = true;
     this.anchor =
       (this.visibleKey && this.cache.keyFor(this.visibleKey)) ??
       this.anchor ??
       data.data[0]?.key;
-    const orders = this.cache.rows.map((entry) => {
-      let order = this.projected.get(entry);
-      if (!order) {
-        const { key: _, ...row } = entry;
-        order = row;
-        this.projected.set(entry, order);
-      }
-      return order;
-    });
-    this.emit({ orders, ...this.activity.update(orders) });
+    const orders = this.cache.rows;
+    this.emit({ orders, ...this.activity.update(orders, changes) });
     this.scheduleExpiry();
   }
   private scheduleExpiry() {

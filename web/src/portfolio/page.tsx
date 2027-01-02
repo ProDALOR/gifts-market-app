@@ -1,3 +1,4 @@
+import { GiftCardSkeleton } from "../orderbook/gift-grid-skeleton";
 import { portfolioFiltersFromParams, portfolioParams } from "./links";
 import { selectionAt, selectionHref } from "../market-selection";
 import { aliasFilters, resolveFilterSelectors } from "../catalog/aliases";
@@ -56,7 +57,8 @@ import {
 import type { PortfolioFilters, PortfolioItem } from "./model";
 import { PortfolioRefreshButton } from "./refresh-button";
 import "./portfolio.css";
-const keyOf = (item: PortfolioItem) => item.id;
+const keyOf = (item: PortfolioItem | undefined, index: number) =>
+  item?.id ?? "loading-" + index;
 const initialFilters: PortfolioFilters = {
   collection: "",
   traits: {},
@@ -285,7 +287,7 @@ function PortfolioView({
   const items = rows.items;
   const selected = useMemo(
     () =>
-      selectedId ? items.find((item) => keyOf(item) === selectedId) : undefined,
+      selectedId ? items.find((item) => item?.id === selectedId) : undefined,
     [items, selectedId],
   );
   useEffect(() => {
@@ -345,13 +347,14 @@ function PortfolioView({
   useNavigationBack(!!open, () => setOpen(undefined));
   const visible = useCallback(
     (start: number, end: number, anchor = start) => {
+      rows.setVisibleRange(start, end, anchor);
       const ids = [
         ...new Set(
           [
             ...items.slice(Math.max(start, anchor), end),
             ...items.slice(start, Math.max(start, anchor)),
           ].flatMap((item) =>
-            item.attributes ? [item.attributes.collection_id] : [],
+            item?.attributes ? [item.attributes.collection_id] : [],
           ),
         ),
       ];
@@ -359,7 +362,7 @@ function PortfolioView({
         JSON.stringify(old) === JSON.stringify(ids) ? old : ids,
       );
     },
-    [items],
+    [items, rows.setVisibleRange],
   );
   const isFiltered = !!(
     filters.collection ||
@@ -737,22 +740,27 @@ function PortfolioView({
             {showGrid && (
               <VirtualGiftGrid
                 orders={items}
+                anchorByPosition
                 keyOf={keyOf}
                 busy={busy || rows.loading || !portfolio.ready}
                 visible={visible}
                 label="Portfolio gifts"
-                render={(item, index) => (
-                  <PortfolioGiftCard
-                    item={item}
-                    currency={currency}
-                    options={catalog.previewOptions}
-                    names={catalog.names}
-                    selected={selectedId === item.id}
-                    select={setSelected}
-                    position={index + 1}
-                    total={summary?.count ?? 0}
-                  />
-                )}
+                render={(item, index) =>
+                  !item ? (
+                    <GiftCardSkeleton />
+                  ) : (
+                    <PortfolioGiftCard
+                      item={item}
+                      currency={currency}
+                      options={catalog.previewOptions}
+                      names={catalog.names}
+                      selected={selectedId === item.id}
+                      select={setSelected}
+                      position={index + 1}
+                      total={summary?.count ?? 0}
+                    />
+                  )
+                }
               />
             )}
             {user && (

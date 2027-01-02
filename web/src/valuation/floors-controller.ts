@@ -1,7 +1,7 @@
 import { catalogFloors } from "./catalog-floors.ts";
 import { sameCatalogTarget } from "./targets.ts";
 import { evaluatedAfter } from "./freshness.ts";
-import { retryDelay, retryableFailure } from "../retry.ts";
+import { failureDelay, retryableFailure } from "../retry.ts";
 import { liveSocket } from "../live-socket.ts";
 import { valuation, ApiFailure } from "../market.ts";
 import type {
@@ -252,7 +252,7 @@ export class FloorsController {
     this.retryDetails = false;
     this.failures = 0;
   }
-  private deferRetry() {
+  private deferRetry(error: unknown) {
     if (this.closed || !this.available || this.retryTimer) return;
     this.retryTimer = setTimeout(
       () => {
@@ -265,7 +265,7 @@ export class FloorsController {
         this.pump();
         this.publish();
       },
-      retryDelay(this.failures++, this.deps.random),
+      failureDelay(error, this.failures++, this.deps.random),
     );
   }
   private pump() {
@@ -394,6 +394,7 @@ export class FloorsController {
       if (
         error instanceof ApiFailure &&
         error.code === "capacity_exceeded" &&
+        !error.retryAfterMs &&
         ids.length > 1
       ) {
         const middle = Math.ceil(ids.length / 2);
@@ -414,7 +415,7 @@ export class FloorsController {
         if (previous) this.cache.set(id, { ...previous, stale: true });
         if (retryableFailure(error)) this.retryCollections.add(id);
       }
-      if (this.retryCollections.size) this.deferRetry();
+      if (this.retryCollections.size) this.deferRetry(error);
       this.publish();
     }
   }
@@ -449,7 +450,7 @@ export class FloorsController {
         if (previous) this.cache.set(selected, { ...previous, stale: true });
         if (retryableFailure(error)) {
           this.retryDetails = true;
-          this.deferRetry();
+          this.deferRetry(error);
         }
         this.publish();
       })

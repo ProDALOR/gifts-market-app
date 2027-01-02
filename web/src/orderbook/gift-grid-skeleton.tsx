@@ -8,20 +8,22 @@ export function GiftGridSkeleton() {
         Loading gifts…
       </li>
       {Array.from({ length: 12 }, (_, index) => (
-        <li
-          key={index}
-          className="gift-card gift-card-loading"
-          aria-hidden="true"
-        >
-          <div className="card-preview">
-            <GiftPlaceholder active={false} loading={false} />
-            <span className="card-loading-copy">
-              <span />
-              <span />
-            </span>
-          </div>
-        </li>
+        <GiftCardSkeleton key={index} />
       ))}
     </>
+  );
+}
+
+export function GiftCardSkeleton() {
+  return (
+    <li className="gift-card gift-card-loading" aria-hidden="true">
+      <div className="card-preview">
+        <GiftPlaceholder active={false} loading={false} />
+        <span className="card-loading-copy">
+          <span />
+          <span />
+        </span>
+      </div>
+    </li>
   );
 }

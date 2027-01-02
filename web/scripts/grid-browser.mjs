@@ -30,7 +30,7 @@ import '/src/style.css';
 const query={filters:{collection_id:'gift',currency_id:'GRAM',venue_id:null,models:[],backdrops:[],patterns:[],number:null,price:null},source:'asks',sort:'price_asc'};
 const options=new Map(),open=()=>{};
 const card=()=>({options,collectionName:'Gift',venueName:'Venue',selected:false,open});
-function App(){const [paused,setPaused]=React.useState(false);const [selection,setSelection]=React.useState(query);window.setPaused=setPaused;window.selectCollection=id=>setSelection(id?{...query,filters:{...query.filters,collection_id:id}}:null);const feed=useOrderFeed(selection,paused,0);window.feedView=()=>feed;
+function App(){const [selection,setSelection]=React.useState(query);window.selectCollection=id=>setSelection(id?{...query,filters:{...query.filters,collection_id:id}}:null);const feed=useOrderFeed(selection,0);window.feedView=()=>feed;
 React.useLayoutEffect(()=>{const selected=selection?.filters.collection_id??null;window.scopeFrames??=[];window.scopeFrames.push({selected,collections:[...new Set(feed.orders.map(o=>o.book.collection_id))]});if(selected==='other'){feed.loadMore();feed.setVisibleRange(0,5);}},[selection,feed.orders]);
 return React.createElement('main',{className:'workspace'},React.createElement('div',{className:'orderbook'},
 React.createElement('header',{style:{height:72}},'Market'),
@@ -326,32 +326,6 @@ try {
     requests++;
     assert.fail("Live windows must not fetch HTTP pages");
   });
-  const frozen = new Map();
-  let nextSnapshot = 0;
-  const released = [];
-  const frozenRequests = [];
-  await page.route("**/orders/snapshots/*", (route) => {
-    assert.equal(route.request().method(), "DELETE");
-    assert.equal(route.request().postData(), null);
-    const id = decodeURIComponent(
-      new URL(route.request().url()).pathname.split("/").at(-1),
-    );
-    released.push(id);
-    frozen.delete(id);
-    return route.fulfill({ status: 204 });
-  });
-  await page.route("**/orders/query", (route) => {
-    const body = route.request().postDataJSON();
-    frozenRequests.push(body);
-    const snapshot = body.view?.id ?? `snapshot.${++nextSnapshot}`;
-    if (!frozen.has(snapshot)) frozen.set(snapshot, rows.slice());
-    return route.fulfill({
-      json: {
-        ...orderResult(body, frozen.get(snapshot)),
-        snapshot,
-      },
-    });
-  });
   await page.goto(
     `http://127.0.0.1:${server.httpServer.address().port}/__scroll_test`,
   );
@@ -406,42 +380,6 @@ try {
   assert.ok(await page.evaluate(() => window.feedView().orders.length > 100));
   assert.ok((await page.locator(".gift-card").count()) < 60);
   assert.equal(requests, 0);
-  const loadedBeforePause = await page.evaluate(
-    () => window.feedView().orders.length,
-  );
-  const anchorBeforePause = await anchor();
-  const liveSubscriptions = subscriptions;
-  await page.evaluate(() => window.setPaused(true));
-  await page.waitForFunction(() => window.feedView().status === "Paused");
-  await page.evaluate(() => new Promise(requestAnimationFrame));
-  const pausedTop = await page
-    .locator(`[data-order-id="${anchorBeforePause.id}"]`)
-    .evaluate((el) => el.getBoundingClientRect().top);
-  assert.ok(
-    Math.abs(pausedTop - anchorBeforePause.top) < 2,
-    "Pausing preserves the visible anchor instead of restarting at the head",
-  );
-  assert.ok(await page.evaluate(() => window.feedView().orders[0].id === "0"));
-  assert.equal(
-    subscriptions,
-    liveSubscriptions,
-    "Paused navigation uses a frozen HTTP view",
-  );
-  assert.equal(frozenRequests.length, Math.ceil(loadedBeforePause / 100));
-  assert.ok(
-    frozenRequests
-      .slice(1)
-      .every((q) => q.view.id === frozenRequests[1].view.id),
-    "All paused rows share one immutable view",
-  );
-  await page.evaluate(() => window.setPaused(false));
-  await page.waitForFunction(() => window.feedView().status === "Live");
-  await page.waitForTimeout(100);
-  assert.equal(
-    released.length,
-    1,
-    "Resuming releases the frozen snapshot lease",
-  );
   // Scrolling back toward the first buffered row asks for preceding orders.
   const previousSubscriptions = subscriptions;
   const loadedCount = await page.evaluate(

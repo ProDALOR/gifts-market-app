@@ -65,11 +65,12 @@ export const ActivityCard = memo(function ActivityCard({
   const label = grouped ? `${row.count} ${groupLabel}` : activityLabel(event);
   return (
     <li
-      className={`gift-card activity-card${!grouped && row.nested ? " activity-nested" : ""}${removed ? " activity-card-removed" : ""}`}
+      className={`gift-card activity-card${!grouped && row.nested ? " activity-nested" : ""}`}
     >
       <button
         type="button"
         className="activity-card-trigger"
+        data-kind={event.kind}
         data-order-id={!grouped ? order.id : undefined}
         data-activity-id={row.key}
         aria-expanded={grouped ? row.expanded : undefined}
@@ -96,6 +97,12 @@ export const ActivityCard = memo(function ActivityCard({
               <span className="sr">{venue}</span>
             </span>
           </span>
+          {mark?.favorable && (
+            <span className="activity-discount" title={mark.description}>
+              <span aria-hidden="true">{mark.text}</span>
+              <span className="sr">{mark.description}</span>
+            </span>
+          )}
         </span>
         <span className="activity-card-copy">
           <strong className="activity-title" title={title}>
@@ -112,14 +119,21 @@ export const ActivityCard = memo(function ActivityCard({
             </span>
             <RelativeAge
               at={activityTime(event)}
-              label={label}
+              label=""
               className="activity-age"
             />
           </span>
           <span className="activity-value">
             {grouped ? (
               <span className="activity-show">
-                {row.expanded ? "Hide" : "Show"}
+                {row.expanded ? "Hide events" : "Show events"}
+                <svg
+                  viewBox="0 0 12 12"
+                  className="picker-chevron"
+                  aria-hidden="true"
+                >
+                  <path d="M2 4l4 4 4-4" />
+                </svg>
               </span>
             ) : (
               <span className="activity-price">
@@ -148,12 +162,6 @@ export const ActivityCard = memo(function ActivityCard({
                     format={compactPrice ? "compact" : "listing"}
                   />
                 </span>
-              </span>
-            )}
-            {mark?.favorable && (
-              <span className="activity-discount" title={mark.description}>
-                <span aria-hidden="true">{mark.text}</span>
-                <span className="sr">{mark.description}</span>
               </span>
             )}
           </span>

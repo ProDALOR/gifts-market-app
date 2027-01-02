@@ -1,4 +1,4 @@
-import { retryDelay, retryableFailure } from "../retry.ts";
+import { failureDelay, retryableFailure } from "../retry.ts";
 export type Query<T> = (
   signal: AbortSignal,
   revision: (value: string) => void,
@@ -129,7 +129,7 @@ export class CatalogResource<T> {
               this.blocked = false;
               this.ensure();
             },
-            retryDelay(this.failures++, this.random),
+            failureDelay(error, this.failures++, this.random),
           );
       })
       .finally(() => {

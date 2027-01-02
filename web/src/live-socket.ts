@@ -1,5 +1,5 @@
 import type { components } from "./gen/api.ts";
-import { retryDelay } from "./retry.ts";
+import { retryDelay, retryableCode } from "./retry.ts";
 import { ApiFailure } from "./api-error.ts";
 import { parseFrame } from "./ws-protocol.ts";
 import type {
@@ -40,33 +40,18 @@ type Pending = {
 };
 type Operation = Subscription | Pending;
 type MarketStatus = components["schemas"]["MarketStatus"];
-export type ArchiveProgress = components["schemas"]["ArchiveProgress"];
 /** One bounded connection: persistent subscriptions reconnect; one-shot requests fail once. */
 export class LiveSocket {
   private statusListeners = new Set<() => void>();
   private orderStatus: MarketStatus = "unavailable";
-  private archive?: ArchiveProgress;
   private availability: Readonly<{
     status: MarketStatus;
     generation: number;
   }> = { status: "unavailable", generation: 0 };
   readonly statusSnapshot = () => this.availability;
   readonly orderStatusSnapshot = () => this.orderStatus;
-  readonly archiveSnapshot = () => this.archive;
-  private publishStatus(
-    status: MarketStatus,
-    orders = status,
-    archive?: ArchiveProgress,
-  ) {
-    const archiveChanged =
-      this.archive?.downloaded_rows !== archive?.downloaded_rows ||
-      this.archive?.total_rows !== archive?.total_rows ||
-      this.archive?.earliest_available_at !== archive?.earliest_available_at;
-    if (
-      status === this.availability.status &&
-      orders === this.orderStatus &&
-      !archiveChanged
-    )
+  private publishStatus(status: MarketStatus, orders = status) {
+    if (status === this.availability.status && orders === this.orderStatus)
       return;
     if (status !== this.availability.status) {
       const generation =
@@ -77,7 +62,6 @@ export class LiveSocket {
       this.availability = { status, generation };
     }
     this.orderStatus = orders;
-    if (archiveChanged) this.archive = archive;
     for (const callback of this.statusListeners) callback();
   }
   watchStatus(callback: (status: MarketStatus) => void, scope?: "orders") {
@@ -166,6 +150,30 @@ export class LiveSocket {
     const listener = this.listeners.get(command.id);
     if (listener) listener.resume = command;
   }
+  /** A broken sequence retires only its wire ID. Reconnects keep the latest anchor. */
+  recover(id: string) {
+    const listener = this.listeners.get(id);
+    if (!listener || !listener.wire) return;
+    this.release(listener);
+    listener.status?.("Reconnecting");
+    this.scheduleRetry(listener);
+  }
+  private scheduleRetry(listener: Subscription, after?: number | null) {
+    if (
+      this.listeners.get(listener.command.id) !== listener ||
+      listener.wire ||
+      !this.opened
+    )
+      return;
+    listener.retry = setTimeout(
+      () => {
+        listener.retry = undefined;
+        if (this.listeners.get(listener.command.id) === listener && this.opened)
+          this.start(listener);
+      },
+      retryDelay(listener.failures++, this.random, after ?? 0),
+    );
+  }
   retry(id: string) {
     const listener = this.listeners.get(id);
     if (listener) {
@@ -178,6 +186,8 @@ export class LiveSocket {
     signal?: AbortSignal,
   ): Promise<Result<M>> {
     if (signal?.aborted) return Promise.reject(signal.reason);
+    if (this.suspended)
+      return Promise.reject(new ApiFailure("unavailable", "Page hidden"));
     if (this.pending.size >= 8)
       return Promise.reject(
         new ApiFailure(
@@ -267,6 +277,33 @@ export class LiveSocket {
     if (this.listeners.get(listener.command.id) === listener && this.opened)
       this.start(listener);
   }
+  private suspended = false;
+  private suspensionListeners = new Set<(suspended: boolean) => void>();
+  watchSuspension(listener: (suspended: boolean) => void) {
+    this.suspensionListeners.add(listener);
+    listener(this.suspended);
+    return () => this.suspensionListeners.delete(listener);
+  }
+  private sleepTimer?: ReturnType<typeof setTimeout>;
+  setHidden(hidden: boolean) {
+    clearTimeout(this.sleepTimer);
+    if (hidden) {
+      this.sleepTimer = setTimeout(() => {
+        this.suspended = true;
+        for (const listener of this.suspensionListeners) listener(true);
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        if (this.socket) this.disconnected(this.socket);
+        else
+          for (const pending of [...this.pending])
+            pending.finish(new ApiFailure("unavailable", "Page hidden"));
+      }, 5000);
+    } else if (this.suspended) {
+      this.suspended = false;
+      for (const listener of this.suspensionListeners) listener(false);
+      this.ensureConnected();
+    }
+  }
   private ensureConnected() {
     if (!this.socket && !this.timer) this.connect();
   }
@@ -295,12 +332,8 @@ export class LiveSocket {
     const pending = [...this.pending];
     const listeners = [...this.listeners.values()];
     this.operations.clear();
-    for (const listener of listeners) {
-      clearTimeout(listener.retry);
-      listener.retry = undefined;
-      listener.wire = undefined;
-    }
-    if (this.listeners.size || this.statusListeners.size)
+    for (const listener of listeners) listener.wire = undefined;
+    if (!this.suspended && (this.listeners.size || this.statusListeners.size))
       this.timer = setTimeout(
         () => this.connect(),
         retryDelay(this.failures++, this.random),
@@ -318,6 +351,7 @@ export class LiveSocket {
   private connect() {
     this.timer = undefined;
     if (
+      this.suspended ||
       this.socket ||
       (!this.listeners.size && !this.pending.size && !this.statusListeners.size)
     )
@@ -349,7 +383,7 @@ export class LiveSocket {
       this.handshake = undefined;
       for (const listener of this.listeners.values()) {
         if (this.socket !== socket) return;
-        this.start(listener);
+        if (!listener.retry) this.start(listener);
       }
       for (const operation of this.pending) {
         if (this.socket !== socket) return;
@@ -367,11 +401,7 @@ export class LiveSocket {
       }
       if (value.type === "market.status") {
         this.failures = 0;
-        this.publishStatus(
-          value.status,
-          value.orders ?? value.status,
-          value.archive,
-        );
+        this.publishStatus(value.status, value.orders ?? value.status);
         return;
       }
       if (value.type === "command_error") {
@@ -424,33 +454,8 @@ export class LiveSocket {
           { ...value, id: operation.command.id },
           operation.command,
         );
-        if (
-          this.listeners.get(operation.command.id) !== operation ||
-          operation.wire !== undefined ||
-          this.socket !== socket
-        )
-          return;
-        if (
-          [
-            "unavailable",
-            "capacity_exceeded",
-            "restart_read",
-            "timed_out",
-          ].includes(value.error.code)
-        ) {
-          clearTimeout(operation.retry);
-          operation.retry = setTimeout(
-            () => {
-              operation.retry = undefined;
-              if (
-                this.listeners.get(operation.command.id) === operation &&
-                this.opened
-              )
-                this.restart(operation);
-            },
-            retryDelay(operation.failures++, this.random),
-          );
-        }
+        if (this.socket === socket && retryableCode(value.error.code))
+          this.scheduleRetry(operation, value.error.retry_after_ms);
       } else {
         operation.frame(
           { ...value, id: operation.command.id },
@@ -473,3 +478,10 @@ export class LiveSocket {
   }
 }
 export const liveSocket = new LiveSocket();
+
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () =>
+    liveSocket.setHidden(document.hidden),
+  );
+  if (document.hidden) liveSocket.setHidden(true);
+}

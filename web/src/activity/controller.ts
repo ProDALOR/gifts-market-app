@@ -1,3 +1,4 @@
+import { retryableCode } from "../retry.ts";
 import type { LiveSocket, LiveFrame } from "../live-socket.ts";
 import { ApiFailure } from "../api-error.ts";
 import {
@@ -167,11 +168,7 @@ export class ActivityController {
           ready: false,
           loadingMore: false,
           pageError: "",
-          status: ["unavailable", "capacity_exceeded", "timed_out"].includes(
-            frame.error.code,
-          )
-            ? "Retrying"
-            : "Unavailable",
+          status: retryableCode(frame.error.code) ? "Retrying" : "Unavailable",
           error: frame.error.message,
         });
       return;

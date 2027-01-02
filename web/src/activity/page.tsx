@@ -28,11 +28,7 @@ import { RelativeAge, useRelativeClock } from "../ui/relative-age";
 import { Quote, VenuePicker } from "../ui/market-controls";
 import { BackToTop } from "../ui/back-to-top";
 import { ShareStatus, useSharing } from "../use-sharing";
-import {
-  archiveProgressLabel,
-  useArchiveProgress,
-  useOrderAvailability,
-} from "../use-market-status";
+import { useOrderAvailability } from "../use-market-status";
 import { MAX_ACTIVITY_EVENTS } from "./controller";
 import { useActivity } from "./use-activity";
 import {
@@ -153,15 +149,12 @@ export function FeedPage({ context }: { context: TelegramContext }) {
   );
   const hasPending = feed.pendingCount > 0 || feed.pendingOverflow;
   const orderAvailability = useOrderAvailability();
-  const archive = useArchiveProgress();
   const status =
     choice.interesting && feed.status === "Connecting"
       ? "Loading highlights"
-      : archive && orderAvailability !== "available"
-        ? archiveProgressLabel(archive)
-        : feed.status === "Live" && orderAvailability !== "available"
-          ? "Waiting for updates"
-          : feed.status;
+      : feed.status === "Live" && orderAvailability !== "available"
+        ? "Waiting for updates"
+        : feed.status;
   const liveStatus = (
     <span role="status" className={`status${status === "Live" ? " live" : ""}`}>
       <i />
@@ -414,7 +407,7 @@ export function FeedPage({ context }: { context: TelegramContext }) {
           <div className="market-results">
             <div className="activity-tab-bar">
               <div
-                className="segments activity-tabs view-tabs"
+                className="segments activity-tabs"
                 role="group"
                 aria-label="Activity type"
               >
@@ -433,35 +426,34 @@ export function FeedPage({ context }: { context: TelegramContext }) {
                   </button>
                 ))}
               </div>
-              <div className="view-subtabs" id="activity-mode">
-                <div
-                  className="segments"
-                  role="group"
-                  aria-label="Activity selection"
+              <div
+                id="activity-mode"
+                className="segments"
+                role="group"
+                aria-label="Activity selection"
+              >
+                <button
+                  type="button"
+                  className={choice.interesting ? "active" : ""}
+                  aria-pressed={choice.interesting}
+                  onClick={() => {
+                    if (!choice.interesting)
+                      change({ ...choice, interesting: true });
+                  }}
                 >
-                  <button
-                    type="button"
-                    className={choice.interesting ? "active" : ""}
-                    aria-pressed={choice.interesting}
-                    onClick={() => {
-                      if (!choice.interesting)
-                        change({ ...choice, interesting: true });
-                    }}
-                  >
-                    Highlights
-                  </button>
-                  <button
-                    type="button"
-                    className={choice.interesting ? "" : "active"}
-                    aria-pressed={!choice.interesting}
-                    onClick={() => {
-                      if (choice.interesting)
-                        change({ ...choice, interesting: false });
-                    }}
-                  >
-                    All activity
-                  </button>
-                </div>
+                  Highlights
+                </button>
+                <button
+                  type="button"
+                  className={choice.interesting ? "" : "active"}
+                  aria-pressed={!choice.interesting}
+                  onClick={() => {
+                    if (choice.interesting)
+                      change({ ...choice, interesting: false });
+                  }}
+                >
+                  All activity
+                </button>
               </div>
             </div>
             {tab === "Custom" && (

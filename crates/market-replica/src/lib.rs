@@ -69,13 +69,6 @@ pub struct SyncStatus {
     pub updated_at: Option<i64>,
     /// Active orders can be live while execution history catches up.
     pub active_live: bool,
-    pub archive: Option<ArchiveProgress>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchiveProgress {
-    pub downloaded_rows: u64,
-    pub total_rows: u64,
-    pub earliest_available_at: Option<i64>,
 }
 #[derive(Clone)]
 pub struct ReadResult {
@@ -267,7 +260,6 @@ impl ReplicaWriter {
             },
             updated_at,
             active_live: false,
-            archive: None,
         });
         let (changed, _) = watch::channel(0);
         let replica = ReplicaReader {
@@ -400,15 +392,6 @@ impl ReplicaReader {
             ReadSource::Pinned(pinned) => pinned.status.clone(),
             ReadSource::Live(state) => state.status.borrow().clone(),
         }
-    }
-    fn update_archive_progress(&self, archive: Option<ArchiveProgress>) {
-        self.live_state().status.send_if_modified(|status| {
-            if status.archive == archive {
-                return false;
-            }
-            status.archive = archive;
-            true
-        });
     }
     fn status_for(&self, view: &ReplicaView) -> SyncStatus {
         let mut status = self.status();
@@ -794,12 +777,8 @@ impl ReplicaWriter {
             if status.active_live && state == SyncState::Live {
                 return false;
             }
-            let clear_archive = state == SyncState::Live && status.archive.is_some();
-            if status.state == state && !clear_archive {
+            if status.state == state {
                 return false;
-            }
-            if clear_archive {
-                status.archive = None;
             }
             status.state = state;
             true
@@ -1152,11 +1131,6 @@ impl ReplicaWriter {
         self.reader.live_state().status.send_if_modified(|old| {
             let status = SyncStatus {
                 ready: true,
-                archive: if availability == SyncState::Live {
-                    None
-                } else {
-                    old.archive
-                },
                 state: availability,
                 updated_at,
                 active_live: false,

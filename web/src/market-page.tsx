@@ -21,8 +21,7 @@ import type {
   BidMatch,
 } from "./market";
 import { useCatalog } from "./catalog/use-catalog";
-import { useOrderFeed } from "./use-order-feed";
-import { archiveProgressLabel, useArchiveProgress } from "./use-market-status";
+import { type RetainedFeed, useOrderFeed } from "./use-order-feed";
 import { CollectionRail } from "./collections/collection-picker";
 import { TraitPickers } from "./collections/trait-pickers";
 import { TraitPreview } from "./previews/trait-preview";
@@ -64,10 +63,8 @@ export function MarketPage({ context }: { context: TelegramContext }) {
   const controls = useRef<HTMLElement>(null);
   const navigation = useNavigation();
   const [currency, setCurrency] = useSharedCurrency();
-  const retainedFeed = usePageSlot("market.feed", () => ({
+  const retainedFeed = usePageSlot<RetainedFeed>("market.feed", () => ({
     signature: "",
-    state: undefined as import("./order-feed").FeedState | undefined,
-    bookmark: undefined as import("./order-feed").Bookmark | undefined,
   }));
   const entryFeed = useHistorySlot("market.feed", () => ({
     ...retainedFeed.current,
@@ -271,11 +268,8 @@ export function MarketPage({ context }: { context: TelegramContext }) {
     hasMore,
     loadMore,
     setVisibleRange,
-  } = useOrderFeed(query, false, reloadKey, entryFeed.current);
-  const archive = useArchiveProgress(choice.mode === "executed");
-  const archiveLabel =
-    archive && !error ? archiveProgressLabel(archive) : undefined;
-  const statusLabel = archiveLabel ?? status;
+  } = useOrderFeed(query, reloadKey, entryFeed.current);
+
   useEffect(
     () =>
       setSelected((current) =>
@@ -448,12 +442,12 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                     aria-pressed={choice.mode === mode}
                     title={
                       choice.mode === mode
-                        ? `${statusLabel} · ${orders.length.toLocaleString()} loaded`
+                        ? `${status} · ${orders.length.toLocaleString()} loaded`
                         : undefined
                     }
                     aria-description={
                       choice.mode === mode
-                        ? `${statusLabel} · ${orders.length.toLocaleString()} loaded`
+                        ? `${status} · ${orders.length.toLocaleString()} loaded`
                         : undefined
                     }
                     aria-controls={
@@ -487,15 +481,8 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                   </button>
                 ))}
               </div>
-              <span
-                className={
-                  archiveLabel
-                    ? "mobile-feed-status archive-status"
-                    : "sr mobile-feed-status"
-                }
-                role="status"
-              >
-                {statusLabel}
+              <span className="sr mobile-feed-status" role="status">
+                {status}
               </span>
               {choice.mode === "bid" && (
                 <div className="bid-matching view-subtabs" id="bid-matching">
@@ -623,7 +610,7 @@ export function MarketPage({ context }: { context: TelegramContext }) {
                   className={`status${status === "Live" ? " live" : ""}`}
                 >
                   <i />
-                  {statusLabel}
+                  {status}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>{orders.length.toLocaleString()} loaded</span>

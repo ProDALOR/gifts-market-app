@@ -1,6 +1,8 @@
+import { orderIdentity } from "../src/orderbook/order-activity.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { createOrderFeed, type FeedState } from "../src/order-feed.ts";
+import type { FeedState } from "../src/feed/types.ts";
+import { RangeController } from "../src/feed/range-controller.ts";
 import { liveSocket } from "../src/live-socket.ts";
 import { LiveRanges, checkedRange } from "../src/feed/range-source.ts";
 import { LoadedOrders } from "../src/feed/loaded-orders.ts";
@@ -58,7 +60,7 @@ const historyRow = (n: number) => ({
   executed_at: "2026-11-18T12:00:00Z",
   target: { kind: "gift" as const, id: `gift-${n}`, number: n + 1, traits: {} },
 });
-function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
+function fixture(t: TestContext, selection: FeedQuery = query) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let rows = Array.from({ length: 250 }, (_, i) =>
       selection.source === "history" ? historyRow(i) : row(i),
@@ -67,8 +69,7 @@ function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
   const states: FeedState[] = [];
   const queries: OrderQuery[] = [],
     commands: any[] = [],
-    signals: AbortSignal[] = [],
-    releases: string[] = [];
+    signals: AbortSignal[] = [];
   let remembered: any;
   let active: any,
     receive: (frame: any) => void = () => {},
@@ -165,17 +166,7 @@ function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
     sequence = 0;
     queueMicrotask(snapshot);
   });
-  t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
-    if (!frozen) assert.fail("Live orders use WebSocket queries");
-    if (init.method === "DELETE") {
-      releases.push(decodeURIComponent(String(_path).split("/").at(-1)!));
-      return new Response(null, { status: 204 });
-    }
-    const q = JSON.parse(String(init.body));
-    const result = await read(q, init.signal as AbortSignal);
-    return new Response(JSON.stringify({ ...result, snapshot: "lease" }));
-  });
-  const feed = createOrderFeed(selection, frozen, (next) => {
+  const feed = new RangeController(selection, (next) => {
     state = next;
     states.push(next);
   });
@@ -186,7 +177,6 @@ function fixture(t: TestContext, frozen = false, selection: FeedQuery = query) {
     states,
     commands,
     signals,
-    releases,
     start: async () => {
       feed.start();
       await until(() => feed.ready);
@@ -365,7 +355,7 @@ test("a shrinking head lets an outstanding tail page finish and reopens the gap"
 });
 for (const source of ["asks", "bids", "history"] as const) {
   test(`${source} moves the anchored page without losing rows or creating false gaps`, async (t) => {
-    const f = fixture(t, false, { ...query, source });
+    const f = fixture(t, { ...query, source });
     await f.start();
     f.feed.loadMore();
     await until(() => f.state.orders.length === 180);
@@ -390,7 +380,7 @@ for (const source of ["asks", "bids", "history"] as const) {
     assert.equal(f.state.orders.length, 329);
     assert.equal(f.feed.bookmark.anchor, row(120).key);
     assert.ok(f.state.orders.some((o) => o.id === "179"));
-    assert.ok(!f.state.activity.has(JSON.stringify(["v", "179"])));
+    assert.ok(!f.state.activity.has(orderIdentity("v", "179")));
     assert.equal(f.commands.length, 2);
     assert.deepEqual(f.feed.bookmark.cache?.unread, {
       start: fresh[79].key,
@@ -472,10 +462,7 @@ test("live additions and removals reconcile only the covered range", async (t) =
     true,
     "Removed cards retain their disappearance state",
   );
-  assert.equal(
-    f.state.activity.get(JSON.stringify(["v", "new"]))?.state,
-    "new",
-  );
+  assert.equal(f.state.activity.get(orderIdentity("v", "new"))?.state, "new");
 });
 test("reconnect replaces watched state and retains all previously loaded pages", async (t) => {
   const f = fixture(t);
@@ -514,18 +501,6 @@ test("closing cancels pending pagination and ignores its late result", async (t)
   assert.equal(f.state, old);
   assert.equal(f.commands.length, 1);
 });
-test("paused range queries reuse and release their snapshot without starting watches", async (t) => {
-  const f = fixture(t, true);
-  await f.start();
-  assert.equal(f.commands.length, 0);
-  f.feed.loadMore();
-  await until(() => f.state.orders.length === 200);
-  assert.equal(f.queries[1].view?.kind, "snapshot");
-  assert.equal((f.queries[1].view as any).id, "lease");
-  f.feed.close();
-  await tick();
-  assert.deepEqual(f.releases, ["lease"]);
-});
 test("unchanged watch bounds preserve sequence continuity", (t) => {
   let receive: (frame: any) => void = () => {};
   t.mock.method(liveSocket, "subscribe", (_q, callback) => {
@@ -563,115 +538,6 @@ test("unchanged watch bounds preserve sequence continuity", (t) => {
     removed: [],
   });
   assert.equal(results.at(-1).data.length, 2);
-});
-
-test("explicitly paused history rebuilds frozen pages after lease expiry", async (t) => {
-  let state: FeedState,
-    expired = false;
-  const bodies: any[] = [],
-    released: string[] = [];
-  const rows = Array.from({ length: 220 }, (_, i) => row(i));
-  t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
-    if (init.method === "DELETE") {
-      released.push(decodeURIComponent(String(_path).split("/").at(-1)!));
-      return new Response(null, { status: 204 });
-    }
-    const body = JSON.parse(String(init.body));
-    bodies.push(body);
-    if (!expired && body.view.id === "lease1" && body.range.start) {
-      expired = true;
-      return new Response(
-        JSON.stringify({ error: { code: "restart_read", message: "expired" } }),
-        { status: 409 },
-      );
-    }
-    const result = page(body, rows);
-    return new Response(
-      JSON.stringify({
-        ...result,
-        data: result.data.map((r) => ({
-          ...r,
-          kind: "executed",
-          executed_at: r.observed_at,
-          price: String(Number(r.price) + (expired ? 10000 : 0)),
-        })),
-        snapshot: expired ? "lease2" : "lease1",
-      }),
-    );
-  });
-  const feed = createOrderFeed(
-    {
-      source: "history",
-      filters: query.filters,
-      sort: "time_desc",
-    },
-    true,
-    (next) => {
-      state = next;
-    },
-  );
-  t.after(() => feed.close());
-  feed.start();
-  await until(() => feed.ready);
-  assert.equal(state!.orders.length, 100);
-  feed.loadMore();
-  await until(() => state!.orders.length === 200 && !state!.loadingMore);
-  assert.equal(bodies[1].range.start, key(1200));
-  assert.equal(
-    state!.orders.every((r) => Number(r.price) >= 10001),
-    true,
-    "Expired and fresh snapshots must not be mixed",
-  );
-  assert.equal(new Set(state!.orders.map((r) => r.id)).size, 200);
-  feed.loadMore();
-  await until(() => state!.orders.length === 220);
-  assert.equal(state!.hasMore, false);
-  feed.close();
-  await tick();
-  assert.deepEqual(released, ["lease1", "lease2"]);
-  assert.equal(
-    bodies.every((q) => q.limit === 100 && q.navigation === undefined),
-    true,
-  );
-});
-
-test("closed paused history releases a late snapshot without publishing stale rows", async (t) => {
-  let finish!: () => void, state: FeedState;
-  const pending = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  const released: string[] = [];
-  t.mock.method(globalThis, "fetch", async (_path: any, init: RequestInit) => {
-    if (init.method === "DELETE") {
-      released.push(decodeURIComponent(String(_path).split("/").at(-1)!));
-      return new Response(null, { status: 204 });
-    }
-    await pending;
-    return new Response(
-      JSON.stringify({
-        ...page(
-          { range: { start: null, end: null }, limit: 100 } as OrderQuery,
-          [row(0)],
-        ),
-        snapshot: "late",
-      }),
-    );
-  });
-  const feed = createOrderFeed(
-    { source: "history", filters: query.filters },
-    true,
-    (next) => {
-      state = next;
-    },
-  );
-  feed.start();
-  const before = state!;
-  feed.close();
-  finish();
-  await tick();
-  await tick();
-  assert.equal(state!, before);
-  assert.deepEqual(released, ["late"]);
 });
 
 test("capacity recovery waits for socket backoff and remembers the visible anchor", async (t) => {
@@ -728,28 +594,6 @@ test("delayed pages never publish an older version of a watched listing", async 
   assert.equal(f.commands.length, 1);
 });
 
-test("expired paused snapshots rebuild every visited row atomically", async (t) => {
-  const f = fixture(t, true);
-  await f.start();
-  f.feed.loadMore();
-  await until(() => f.state.orders.length === 200);
-  f.setRows(
-    f.rows.map((r) => ({ ...r, price: String(Number(r.price) + 10000) })),
-  );
-  f.fail(new ApiFailure("restart_read", "expired"));
-  f.feed.loadMore();
-  await until(() => f.state.orders.length === 250 && !f.state.loadingMore);
-  assert.ok(f.state.orders.every((r) => Number(r.price) >= 10001));
-  assert.ok(
-    f.states.every(
-      (s) =>
-        s.orders.every((r) => Number(r.price) < 10000) ||
-        s.orders.every((r) => Number(r.price) >= 10001),
-    ),
-  );
-  assert.equal(f.commands.length, 0);
-});
-
 test("half-open bounds exclude the end and allow empty equal-bound ranges", () => {
   const rows = [row(0), row(1), row(2)];
   const q = {
@@ -766,41 +610,6 @@ test("half-open bounds exclude the end and allow empty equal-bound ranges", () =
     page({ ...q, range: { start: row(1).key, end: row(1).key } }, rows).data,
     [],
   );
-});
-
-test("freezing cached islands fills gaps without truncating the visited tail", async (t) => {
-  const old = Array.from({ length: 250 }, (_, i) => row(i));
-  const fresh = Array.from({ length: 200 }, (_, i) => ({
-    ...row(10000 + i),
-    key: key(i + 1),
-  }));
-  const cache = new LoadedOrders();
-  cache.merge({ data: old, range: { start: null, end: null } });
-  cache.merge(page({ ...query, limit: 80 }, [...fresh, ...old]), {
-    start: null,
-    end: null,
-  });
-  assert.equal(cache.rows.length, 330);
-  const queries: OrderQuery[] = [];
-  t.mock.method(globalThis, "fetch", async (_url, init) => {
-    if (init?.method === "DELETE") return new Response();
-    const q = JSON.parse(String(init?.body));
-    queries.push(q);
-    return new Response(
-      JSON.stringify({ ...page(q, [...fresh, ...old]), snapshot: "lease" }),
-    );
-  });
-  let state: FeedState | undefined;
-  const feed = createOrderFeed(query, true, (next) => (state = next), {
-    cache,
-  });
-  t.after(() => feed.close());
-  feed.start();
-  await until(() => state?.status === "Paused");
-  assert.equal(state?.orders.length, 450);
-  assert.equal(state?.orders.at(-1)?.id, old.at(-1)?.id);
-  assert.equal(state?.hasMore, false);
-  assert.equal(queries.length, 5);
 });
 
 test("retired collection sources ignore late frames and cannot restart a replacement", (t) => {
@@ -1043,7 +852,7 @@ test("history initializes with one live watch and keeps its execution period thr
     from: "2026-11-18T00:00:00Z",
     until: "2026-11-19T00:00:00Z",
   };
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     source: "history",
     filters: query.filters,
     sort: "time_desc",
@@ -1101,7 +910,7 @@ test("history initializes with one live watch and keeps its execution period thr
 });
 
 test("closing live history cancels its page and ignores late results without creating a snapshot lease", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     source: "history",
     filters: query.filters,
     sort: "time_desc",
@@ -1122,11 +931,10 @@ test("closing live history cancels its page and ignores late results without cre
   await tick();
   await tick();
   assert.equal(f.states.at(-1), last);
-  assert.equal(f.releases.length, 0);
 });
 
 test("empty history stays subscribed and displays its first execution without polling", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     source: "history",
     filters: query.filters,
     sort: "time_desc",
@@ -1146,7 +954,7 @@ test("empty history stays subscribed and displays its first execution without po
 
 for (const interruption of ["reconnect", "live"] as const)
   test(`${interruption} recovers a large execution burst without losing cached history or skipping unread rows`, async (t) => {
-    const f = fixture(t, false, {
+    const f = fixture(t, {
       ...query,
       source: "history",
       sort: "time_desc",
@@ -1193,7 +1001,7 @@ for (const interruption of ["reconnect", "live"] as const)
   });
 
 test("load-more during reconnect waits for its baseline and issues one current page", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     ...query,
     source: "history",
     sort: "time_desc",
@@ -1212,7 +1020,7 @@ test("load-more during reconnect waits for its baseline and issues one current p
 });
 
 test("market availability cannot label a failed or reconnecting history subscription live", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     ...query,
     source: "history",
     sort: "time_desc",
@@ -1233,7 +1041,7 @@ test("market availability cannot label a failed or reconnecting history subscrip
 });
 
 test("retiring a history feed discards reconnect pagination intent", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     ...query,
     source: "history",
     sort: "time_desc",
@@ -1251,7 +1059,7 @@ test("retiring a history feed discards reconnect pagination intent", async (t) =
 });
 
 test("scrolling across an unread history gap fills it without watching across unknown density", async (t) => {
-  const f = fixture(t, false, {
+  const f = fixture(t, {
     ...query,
     source: "history",
     sort: "time_desc",
@@ -1282,4 +1090,37 @@ test("scrolling across an unread history gap fills it without watching across un
     1,
     "A gap needs a finite read, not a broad watch which exceeds capacity",
   );
+});
+
+test("page refresh reuses unchanged cards and moves cross-page orders without false arrivals", () => {
+  const cache = new LoadedOrders();
+  const data = Array.from({ length: 250 }, (_, i) => row(i));
+  cache.merge({ data, range: { start: null, end: null } });
+  const original = cache.rows;
+  const range = { start: data[100].key, end: data[180].key };
+  const rows = structuredClone(data.slice(100, 180));
+  cache.merge({ data: rows, range });
+  assert.equal(cache.rows, original);
+  const moved = { ...data[241], key: key(1000 + 120 * 2 + 1), price: "42" };
+  rows.splice(21, 0, moved);
+  const changes = cache.merge({ data: rows, range });
+  assert.deepEqual(changes, { added: [], removed: [] });
+  assert.equal(cache.rows.length, 250);
+  assert.equal(cache.rows[121], moved);
+  assert.equal(cache.rows[120], original[120]);
+  assert.equal(cache.rows.at(-1), original.at(-1));
+  assert.equal(original[241].price, "242");
+});
+test("server retry delay applies to page requests despite repeated scroll demand", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.fail(new ApiFailure("capacity_exceeded", "Busy", 5500));
+  f.feed.loadMore();
+  await until(() => !!f.state.error);
+  t.mock.timers.tick(5499);
+  f.feed.loadMore();
+  assert.equal(f.queries.length, 1);
+  t.mock.timers.tick(1);
+  await until(() => f.state.orders.length === 180);
+  assert.equal(f.queries.length, 2);
 });

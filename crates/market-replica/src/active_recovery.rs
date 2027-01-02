@@ -226,7 +226,6 @@ impl ReplicaWriter {
             state: SyncState::Live,
             updated_at: complete.updated_at,
             active_live: false,
-            archive: None,
         });
         self.reader.notify_changed();
         drop(retired);
@@ -255,10 +254,6 @@ impl ReplicaWriter {
                 state: SyncState::Stale,
                 updated_at: published.complete.as_ref().and_then(|view| view.updated_at),
                 active_live: false,
-                archive: self.reader.status().archive.map(|mut archive| {
-                    archive.earliest_available_at = None;
-                    archive
-                }),
             };
             if let Some(complete) = published.complete.as_mut() {
                 Arc::make_mut(complete).change_sequence = sequence;

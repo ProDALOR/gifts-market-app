@@ -4,25 +4,22 @@ use crate::error::DataError;
 use crate::{orderbooks::handle::OrderbooksHandle, runtime::ActorEnvironment};
 use market_hub_protocol::wire as w;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 struct Completion {
     sender: watch::Sender<DataUpdate>,
     stop: CancellationToken,
-    permit: Option<OwnedSemaphorePermit>,
 }
 impl Completion {
-    fn new(feed: &QueryFeed, permit: OwnedSemaphorePermit) -> Self {
+    fn new(feed: &QueryFeed) -> Self {
         Self {
             sender: feed.sender.clone(),
             stop: feed.stop.clone(),
-            permit: Some(permit),
         }
     }
     fn finish(&mut self, error: DataError) {
         // A receiver can retry as soon as it sees the terminal update.
-        drop(self.permit.take());
         self.stop.cancel();
         if !matches!(*self.sender.borrow(), DataUpdate::Error(_)) {
             self.sender.send_replace(DataUpdate::Error(error));
@@ -58,11 +55,10 @@ pub(super) fn start_catalog(
     catalog: crate::catalog::handle::CatalogHandle,
     ids: Vec<market_gifts_hub::input::CollectionRef>,
     reader: market_replica::ReplicaReader,
-    permit: OwnedSemaphorePermit,
 ) {
     let sender = feed.sender.clone();
     let stop = feed.stop.clone();
-    let completion = Completion::new(feed, permit);
+    let completion = Completion::new(feed);
     let work = async move {
         let mut completion = completion;
         let mut changed = reader.changes();
@@ -114,13 +110,12 @@ pub(super) fn start_orders(
     request: crate::query::OrderQuery,
     read: market_replica::RangeRequest,
     reader: market_replica::ReplicaReader,
-    permit: OwnedSemaphorePermit,
 ) {
     // Re-read from the requested start up to the original limit. The previous
     // page end is a continuation for clients, never a fence for future updates.
     let sender = feed.sender.clone();
     let stop = feed.stop.clone();
-    let completion = Completion::new(feed, permit);
+    let completion = Completion::new(feed);
     let work = async move {
         let mut completion = completion;
         let mut changed = reader.changes();
@@ -134,54 +129,26 @@ pub(super) fn start_orders(
                 changed.borrow_and_update();
                 let current = orders.revision(&reader, &request)?;
                 let published = match &*sender.borrow() {
-                    DataUpdate::Orders { version, .. } => *version,
+                    DataUpdate::Orders { version, .. } => Some(*version),
+                    DataUpdate::Connecting => None,
                     _ => return Ok(()),
                 };
                 let due = periodic && tokio::time::Instant::now() >= refresh;
-                if due || published != current {
-                    let permit = tokio::select! { biased;
+                if due || published != Some(current) {
+                    let next = tokio::select! {biased;
                         _ = stop.cancelled() => return Ok(()),
                         _ = sender.closed() => return Ok(()),
-                        result = orders.budget.wait() => result?,
+                        result = orders.range_wait(request.clone(), read.clone()) => result?,
                     };
-                    // A joining caller may already have refreshed this feed while admission waited.
-                    let observed = match &*sender.borrow() {
+                    refresh = tokio::time::Instant::now() + Duration::from_secs(60);
+                    super::types::publish_orders(
+                        &sender,
                         DataUpdate::Orders {
-                            version, observed, ..
-                        } => {
-                            if !due && *version == orders.revision(&reader, &request)? {
-                                continue;
-                            }
-                            *observed
-                        }
-                        _ => return Ok(()),
-                    };
-                    let result = tokio::select! {biased;
-                        _ = stop.cancelled() => return Ok(()),
-                        _ = sender.closed() => return Ok(()),
-                        result = orders.read_admitted(request.clone(), read.clone(), permit) => result,
-                    };
-                    match result {
-                        Ok(next) => {
-                            refresh = tokio::time::Instant::now() + Duration::from_secs(60);
-                            super::types::publish_orders(
-                                &sender,
-                                DataUpdate::Orders {
-                                    version: next.version,
-                                    observed: next.observed,
-                                    result: Arc::new(next.read.result),
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            // A stale failed read cannot terminate a feed a newer seed has refreshed.
-                            if matches!(&*sender.borrow(), DataUpdate::Orders { observed: now, .. } if *now > observed)
-                            {
-                                continue;
-                            }
-                            return Err(error.into());
-                        }
-                    }
+                            version: next.version,
+                            observed: next.observed,
+                            result: Arc::new(next.read.result),
+                        },
+                    );
                 }
                 tokio::select! {
                     result = wait_for_change(&mut changed, &stop, &sender) => if !result? { return Ok(()); },
@@ -201,14 +168,12 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn a_panicking_producer_retires_its_feed_and_releases_capacity() {
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        let permit = slots.clone().try_acquire_owned().unwrap();
         let (sender, updates) = watch::channel(DataUpdate::Connecting);
         let feed = QueryFeed {
             sender,
             stop: CancellationToken::new(),
         };
-        let completion = Completion::new(&feed, permit);
+        let completion = Completion::new(&feed);
         assert!(
             tokio::spawn(async move {
                 let _completion = completion;
@@ -220,6 +185,5 @@ mod tests {
         );
         assert!(!feed.reusable());
         assert!(matches!(*updates.borrow(), DataUpdate::Error(_)));
-        assert!(slots.try_acquire_owned().is_ok());
     }
 }

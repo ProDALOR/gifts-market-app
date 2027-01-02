@@ -626,47 +626,6 @@ test("a successful status-only connection resets reconnect backoff", (t) => {
   stop();
 });
 
-test("archive progress updates independently from live order availability", (t) => {
-  const { Socket, live } = setup(t);
-  const orders: string[] = [];
-  const stopOrders = live.watchStatus(
-    (status) => orders.push(status),
-    "orders",
-  );
-  const archive = { downloaded_rows: 12, total_rows: 40 };
-  let updates = 0;
-  const stopArchive = live.watchAvailability(() => updates++);
-  const socket = Socket.all[0];
-  socket.open();
-  const frame = {
-    type: "market.status",
-    status: "delayed",
-    orders: "available",
-    archive,
-  };
-  socket.receive(frame);
-  assert.deepEqual(live.archiveSnapshot(), archive);
-  const first = live.archiveSnapshot();
-  socket.receive(frame);
-  assert.equal(live.archiveSnapshot(), first);
-  assert.equal(updates, 1);
-
-  const older = {
-    ...archive,
-    downloaded_rows: 24,
-    earliest_available_at: "2026-11-18T00:00:00Z",
-  };
-  socket.receive({ ...frame, archive: older });
-  assert.deepEqual(live.archiveSnapshot(), older);
-  assert.deepEqual(orders, ["unavailable", "available"]);
-  assert.equal(updates, 2);
-  socket.close();
-  assert.equal(live.archiveSnapshot(), undefined);
-  assert.deepEqual(orders, ["unavailable", "available", "unavailable"]);
-  stopArchive();
-  stopOrders();
-});
-
 test("asks and bids keep their own availability through history recovery and reconnect", (t) => {
   const { Socket, live } = setup(t);
   const history: string[] = [];
@@ -974,4 +933,56 @@ test("feed frames use shared transport, enforce operation kinds and resume empty
   });
   assert.ok(socket.closed);
   end();
+});
+
+test("a hidden tab releases the socket after grace and restores only current subscriptions", async (t) => {
+  const { Socket, live } = setup(t);
+  const stop = live.subscribe(catalog(), () => {});
+  const first = Socket.all[0];
+  first.open();
+  live.setHidden(true);
+  t.mock.timers.tick(4999);
+  live.setHidden(false);
+  t.mock.timers.tick(10);
+  assert(!first.closed);
+  const pending = assert.rejects(live.request(call), ApiFailure);
+  live.setHidden(true);
+  t.mock.timers.tick(5000);
+  await pending;
+  assert(first.closed);
+  live.remember({ ...catalog(), collection_ids: ["latest"] });
+  t.mock.timers.tick(60000);
+  assert.equal(Socket.all.length, 1);
+  live.setHidden(false);
+  live.setHidden(false);
+  assert.equal(Socket.all.length, 2);
+  Socket.all[1].open();
+  assert.deepEqual(
+    Socket.all[1].sent.map((c) => c.collection_ids),
+    [["latest"]],
+  );
+  stop();
+});
+test("retry hints survive transport reconnects and broken sequences respect cancellation", (t) => {
+  const { Socket, live } = setup(t);
+  const stop = live.subscribe(catalog(), () => {});
+  const first = Socket.all[0];
+  first.open();
+  first.receive({
+    type: "error",
+    id: first.sent[0].id,
+    error: { code: "capacity_exceeded", message: "Busy", retry_after_ms: 4000 },
+  });
+  first.close();
+  t.mock.timers.tick(1000);
+  const second = Socket.all[1];
+  second.open();
+  t.mock.timers.tick(2999);
+  assert.equal(second.sent.length, 0);
+  t.mock.timers.tick(1);
+  assert.equal(second.sent.length, 1);
+  live.recover("catalog");
+  stop();
+  t.mock.timers.tick(5000);
+  assert.equal(second.commands("catalog.watch").length, 1);
 });

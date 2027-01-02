@@ -1,3 +1,4 @@
+import { liveSocket } from "../live-socket";
 import { resolveSelector } from "./aliases.ts";
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import { CatalogController } from "./controller";
@@ -13,10 +14,7 @@ export function useCatalog(
   mode: CatalogMode = "directory",
 ) {
   const shared = useSharedCatalog();
-  const controller = useMemo(
-    () => shared ?? new CatalogController(),
-    [shared],
-  );
+  const controller = useMemo(() => shared ?? new CatalogController(), [shared]);
   const state = useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
@@ -30,8 +28,15 @@ export function useCatalog(
     [controller, resolvedId, previews],
   );
   useLayoutEffect(() => {
-    controller.start(mode);
-    return () => (shared ? controller.suspend() : controller.close());
+    const unsubscribe = liveSocket.watchSuspension((suspended) => {
+      if (suspended) controller.suspend();
+      else controller.start(mode);
+    });
+    return () => {
+      unsubscribe();
+      if (shared) controller.suspend();
+      else controller.close();
+    };
   }, [controller, shared, mode]);
   const cached = controller.peekOptions(resolvedId);
   const view =

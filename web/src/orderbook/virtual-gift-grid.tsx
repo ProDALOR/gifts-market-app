@@ -26,31 +26,37 @@ function rowsRange(
     bottom: Math.max(0, rows - end) * stride,
   };
 }
+type Anchor = { key: string; index: number; offset: number };
 function locateAnchor<T>(
   orders: T[],
   previous: T[],
-  key: string,
-  keyOf: (item: T) => string,
+  { key, index: old }: Anchor,
+  keyOf: (item: T, index: number) => string,
 ) {
-  const index = orders.findIndex((order) => keyOf(order) === key);
+  // Most frames only change a price. Check the saved slot before searching other rows.
+  if (old < orders.length && keyOf(orders[old], old) === key) return old;
+  const index = orders.findIndex((order, i) => keyOf(order, i) === key);
   if (index >= 0 || !orders.length) return index;
-  const keys = new Map(orders.map((order, index) => [keyOf(order), index]));
-  const old = previous.findIndex((order) => keyOf(order) === key);
-  const nearby = [
-    ...previous.slice(Math.max(0, old)),
-    ...previous.slice(0, Math.max(0, old)).reverse(),
-  ];
-  return (
-    nearby
-      .map((order) => keys.get(keyOf(order)))
-      .find((index) => index !== undefined) ?? 0
+  const keys = new Map(
+    orders.map((order, index) => [keyOf(order, index), index]),
   );
+
+  for (let i = Math.max(0, old); i < previous.length; i++) {
+    const next = keys.get(keyOf(previous[i], i));
+    if (next !== undefined) return next;
+  }
+  for (let i = old - 1; i >= 0; i--) {
+    const next = keys.get(keyOf(previous[i], i));
+    if (next !== undefined) return next;
+  }
+  return 0;
 }
 /** Window rows, not individual cards, so columns and scroll geometry stay stable. */
 export function VirtualGiftGrid<T>({
   orders,
   render,
   keyOf,
+  anchorByPosition = false,
   className = "",
   label = "Gifts",
   busy,
@@ -60,7 +66,8 @@ export function VirtualGiftGrid<T>({
 }: {
   orders: T[];
   render: (item: T, index: number) => ReactNode;
-  keyOf: (item: T) => string;
+  keyOf: (item: T, index: number) => string;
+  anchorByPosition?: boolean;
   className?: string;
   label?: string;
   busy: boolean;
@@ -69,24 +76,27 @@ export function VirtualGiftGrid<T>({
   /** Keep the newest row in view when the grid starts inside the viewport. */
   followHead?: (atHead: boolean) => void;
 }) {
+  const anchorKey = useCallback(
+    (item: T, index: number) =>
+      anchorByPosition ? String(index) : keyOf(item, index),
+    [keyOf, anchorByPosition],
+  );
   const host = useRef<HTMLUListElement>(null);
-  const anchor = useRef<{ key: string; offset: number } | undefined>(undefined);
+  const anchor = useRef<Anchor | undefined>(undefined);
   const geometry = useRef({ columns: 3, stride: 118, gap: 6 });
   const [range, setRange] = useState({ start: 0, end: 30, top: 0, bottom: 0 });
   const previous = useRef(orders);
   const saved = anchor.current;
   const nextAnchor =
     previous.current !== orders && saved
-      ? locateAnchor(orders, previous.current, saved.key, keyOf)
+      ? locateAnchor(orders, previous.current, saved, anchorKey)
       : -1;
   let rendered = orders.length
     ? range
     : { start: 0, end: 0, top: 0, bottom: 0 };
   if (nextAnchor >= 0 && saved) {
     const { columns, stride, gap } = geometry.current;
-    const old = previous.current.findIndex(
-      (order) => keyOf(order) === saved.key,
-    );
+    const old = saved.index;
     const shift =
       Math.floor(nextAnchor / columns) - Math.floor(Math.max(0, old) / columns);
     // Rebase before React commits the new data, so visible keys never unmount
@@ -121,7 +131,13 @@ export function VirtualGiftGrid<T>({
           (geometry.current.columns !== columns ||
             geometry.current.stride !== stride)
         ) {
-          const index = orders.findIndex((order) => keyOf(order) === saved.key);
+          const index =
+            saved.index < orders.length &&
+            anchorKey(orders[saved.index], saved.index) === saved.key
+              ? saved.index
+              : orders.findIndex(
+                  (order, i) => anchorKey(order, i) === saved.key,
+                );
           if (index >= 0) {
             const offset =
               element.getBoundingClientRect().top +
@@ -175,24 +191,31 @@ export function VirtualGiftGrid<T>({
       const savedOffset = saved
         ? orders
             .slice(rowStart, rowStart + columns)
-            .findIndex((order) => keyOf(order) === saved.key)
+            .findIndex(
+              (order, i) => anchorKey(order, rowStart + i) === saved.key,
+            )
         : -1;
       // Keep the same gift when a wider row starts with an earlier sibling.
       const index = rowStart + Math.max(0, savedOffset);
       visible(next.start, next.end, Math.min(orders.length - 1, index));
       // Other grids retain their first visible row when scrolled below the header.
       anchor.current =
-        (!atHead || (!followHead && window.scrollY > 0)) && orders[index]
-          ? { key: keyOf(orders[index]), offset: top + first * stride }
+        (!atHead || (!followHead && window.scrollY > 0)) &&
+        index < orders.length
+          ? {
+              index,
+              key: anchorKey(orders[index], index),
+              offset: top + first * stride,
+            }
           : undefined;
       followHead?.(atHead);
     },
-    [orders, visible, keyOf, followHead],
+    [orders, visible, anchorKey, followHead],
   );
   useLayoutEffect(() => {
     const saved = anchor.current;
     if (saved && host.current && previous.current !== orders) {
-      const index = locateAnchor(orders, previous.current, saved.key, keyOf);
+      const index = nextAnchor;
       if (index >= 0) {
         const { columns, stride } = geometry.current;
         const offset =
@@ -238,7 +261,7 @@ export function VirtualGiftGrid<T>({
       style={{ paddingTop: rendered.top, paddingBottom: rendered.bottom }}
     >
       {orders.slice(rendered.start, rendered.end).map((item, index) => (
-        <Fragment key={keyOf(item)}>
+        <Fragment key={keyOf(item, rendered.start + index)}>
           {render(item, rendered.start + index)}
         </Fragment>
       ))}

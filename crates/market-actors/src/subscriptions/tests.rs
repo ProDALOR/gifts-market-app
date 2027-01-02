@@ -290,38 +290,6 @@ async fn equivalent_catalog_watches_share_a_feed_and_keep_independent_leases() {
     h.shutdown().await;
 }
 
-fn seed(writer: &market_replica::ReplicaWriter, params: GiftOrderQuery) -> types::OrdersFeed {
-    let (request, read) = crate::query::compile(params).unwrap();
-    let batch = writer
-        .reader()
-        .query_range_checked(
-            request.pin_request(),
-            read.clone(),
-            crate::query::validate_order_collection,
-            crate::protocol::include_order,
-        )
-        .unwrap();
-    let snapshot = crate::protocol::projected_read(batch).unwrap();
-    types::OrdersFeed {
-        request,
-        read,
-        initial: Arc::new(snapshot.read.result),
-        version: snapshot.version,
-        observed: snapshot.observed,
-    }
-}
-async fn register(
-    h: &Harness,
-    feed: types::OrdersFeed,
-    cancel: CancellationToken,
-) -> Result<DataWatch, tonic::Status> {
-    h.service
-        .handle
-        .subscriptions
-        .send(messages::RegisterOrders { feed, cancel })
-        .await
-        .unwrap()
-}
 fn initial_price(update: &DataUpdate) -> &str {
     let DataUpdate::Orders { result, .. } = update else {
         panic!("expected orders")
@@ -349,7 +317,7 @@ async fn exact_current_coverage_joins_without_read_admission_or_a_second_live_sl
 }
 
 #[tokio::test]
-async fn a_fresh_seed_updates_a_lagging_feed_instead_of_exhausting_capacity() {
+async fn concurrent_joins_wait_for_the_shared_refresh_without_taking_another_slot() {
     let (_directory, mut writer) = fixture();
     let h = Harness::new(writer.reader(), 1).await;
     let first = h.service.handle.watch_orders(query("gift")).await.unwrap();
@@ -360,52 +328,20 @@ async fn a_fresh_seed_updates_a_lagging_feed_instead_of_exhausting_capacity() {
             changes: vec![order("2")],
         })
         .unwrap();
-    let fresh = seed(&writer, query("gift"));
-    let joined = register(&h, fresh, CancellationToken::new()).await.unwrap();
+    let handle = h.service.handle.clone();
+    let join = handle.watch_orders(query("gift"));
+    tokio::pin!(join);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err()
+    );
+    drop(busy);
+    let joined = join.await.unwrap();
     assert!(first.updates.same_channel(&joined.updates));
     assert_eq!(initial_price(&joined.initial), "2");
     assert_eq!(initial_price(&first.updates.borrow()), "2");
-    drop((busy, joined, first));
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn delayed_seed_registration_and_read_completion_cannot_roll_back_shared_state() {
-    let (_directory, mut writer) = fixture();
-    let h = Harness::new(writer.reader(), 1).await;
-    let first = h.service.handle.watch_orders(query("gift")).await.unwrap();
-    let busy = h.reads.handle().budget().try_query().unwrap();
-    let old = seed(&writer, query("gift"));
-    writer
-        .apply(market_hub_protocol::wire::Batch {
-            cursor: "new".into(),
-            changes: vec![order("2")],
-        })
-        .unwrap();
-    let current = register(&h, seed(&writer, query("gift")), CancellationToken::new())
-        .await
-        .unwrap();
-    let delayed = register(&h, old, CancellationToken::new()).await.unwrap();
-    assert!(current.updates.same_channel(&delayed.updates));
-    assert_eq!(
-        initial_price(&delayed.initial),
-        "3",
-        "The caller retains its own pinned baseline"
-    );
-    assert_eq!(
-        initial_price(&delayed.updates.borrow()),
-        "2",
-        "The first shared update is current, never older than the seed"
-    );
-    let mut updates = first.updates.clone();
-    updates.borrow_and_update();
-    assert!(!types::publish_orders(
-        &first.lease._feed.sender,
-        delayed.initial.clone()
-    ));
-    assert!(!updates.has_changed().unwrap());
-    assert_eq!(initial_price(&updates.borrow()), "2");
-    drop((busy, first, current, delayed, updates));
+    drop((joined, first));
     h.shutdown().await;
 }
 
@@ -431,9 +367,8 @@ async fn an_empty_newer_book_cannot_be_replaced_by_an_older_nonempty_read() {
             }],
         })
         .unwrap();
-    let empty = register(&h, seed(&writer, query("gift")), CancellationToken::new())
-        .await
-        .unwrap();
+    drop(busy);
+    let empty = h.service.handle.watch_orders(query("gift")).await.unwrap();
     assert!(!types::publish_orders(
         &first.lease._feed.sender,
         first.initial.clone()
@@ -442,33 +377,7 @@ async fn an_empty_newer_book_cannot_be_replaced_by_an_older_nonempty_read() {
         panic!("expected orders")
     };
     assert!(result.data.is_empty());
-    drop((busy, first, empty));
-    h.shutdown().await;
-}
-
-#[tokio::test]
-async fn cancelled_registration_cannot_refresh_a_feed_or_consume_another_live_slot() {
-    let (_directory, mut writer) = fixture();
-    let h = Harness::new(writer.reader(), 1).await;
-    let first = h.service.handle.watch_orders(query("gift")).await.unwrap();
-    let busy = h.reads.handle().budget().try_query().unwrap();
-    writer
-        .apply(market_hub_protocol::wire::Batch {
-            cursor: "new".into(),
-            changes: vec![order("2")],
-        })
-        .unwrap();
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    assert!(
-        matches!(register(&h, seed(&writer, query("gift")), cancel).await, Err(error) if error.code() == tonic::Code::Cancelled)
-    );
-    assert_eq!(initial_price(&first.updates.borrow()), "3");
-    let joined = register(&h, seed(&writer, query("gift")), CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(first.updates.same_channel(&joined.updates));
-    drop((busy, first, joined));
+    drop((first, empty));
     h.shutdown().await;
 }
 
@@ -493,7 +402,7 @@ async fn equal_rows_share_references_across_revisions_without_losing_dataset_ide
     let h = Harness::new(writer.reader(), 1).await;
     let first = h.service.handle.watch_orders(query("gift")).await.unwrap();
     let busy = h.reads.handle().budget().try_query().unwrap();
-    let old = seed(&writer, query("gift"));
+
     for (cursor, price) in [("changed", "2"), ("restored", "3")] {
         writer
             .apply(market_hub_protocol::wire::Batch {
@@ -502,15 +411,13 @@ async fn equal_rows_share_references_across_revisions_without_losing_dataset_ide
             })
             .unwrap();
     }
-    let current = register(&h, seed(&writer, query("gift")), CancellationToken::new())
-        .await
-        .unwrap();
-    let delayed = register(&h, old, CancellationToken::new()).await.unwrap();
+    drop(busy);
+    let current = h.service.handle.watch_orders(query("gift")).await.unwrap();
     let DataUpdate::Orders {
         result: initial,
         version: initial_version,
         ..
-    } = &delayed.initial
+    } = &first.initial
     else {
         panic!("expected orders")
     };
@@ -518,7 +425,7 @@ async fn equal_rows_share_references_across_revisions_without_losing_dataset_ide
         result: published,
         version: current_version,
         ..
-    } = delayed.updates.borrow().clone()
+    } = current.updates.borrow().clone()
     else {
         panic!("expected orders")
     };
@@ -528,7 +435,7 @@ async fn equal_rows_share_references_across_revisions_without_losing_dataset_ide
         Arc::ptr_eq(initial, &published),
         "Equal baselines must not produce a redundant empty WebSocket delta"
     );
-    drop((busy, first, current, delayed));
+    drop((first, current));
     h.shutdown().await;
 }
 

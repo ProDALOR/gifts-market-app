@@ -236,7 +236,7 @@ test("server filtering finds gifts beyond the first page", async () => {
   assert.equal(pager.current().hasMore, false);
   pager.dispose();
 });
-test("changed versions refresh only visited coverage atomically with bounded concurrency", async () => {
+test("changed versions refresh visible coverage and fill revisited pages on demand", async () => {
   let source = report();
   let active = 0,
     maximum = 0;
@@ -263,6 +263,7 @@ test("changed versions refresh only visited coverage atomically with bounded con
     pager.loadMore();
     await settled(pager);
   }
+  pager.setVisibleRange(220, 279, 250);
   const previous = pager.current().items;
   source = report(6000, 2);
   source.valuation.items.reverse();
@@ -271,10 +272,28 @@ test("changed versions refresh only visited coverage atomically with bounded con
   pager.update(portfolioVersion(source));
   assert.equal(pager.current().items, previous);
   await settled(pager);
-  assert.equal(calls.length - before, 4);
+  assert.deepEqual(
+    calls.slice(before).map((q) => q.offset),
+    [200],
+  );
   assert.equal(committed.length - commits, 1);
   assert.equal(pager.current().items.length, 400);
-  assert.equal(pager.current().items[0].number, 6000);
+  assert.equal(pager.current().items[0], undefined);
+  assert.equal(pager.current().items[200]?.number, 5800);
+  pager.setVisibleRange(0, 40);
+  await settled(pager);
+  assert.deepEqual(
+    calls.slice(before).map((q) => q.offset),
+    [200, 0],
+  );
+  assert.equal(pager.current().items[0]?.number, 6000);
+  pager.setVisibleRange(220, 279, 250);
+  assert.equal(calls.length - before, 2);
+  source = report(30, 3);
+  pager.update(portfolioVersion(source));
+  await settled(pager);
+  assert.equal(pager.current().items.length, 30);
+  assert.equal(pager.current().items[0]?.number, 1);
   assert(maximum <= 2);
   pager.dispose();
 });
@@ -588,5 +607,38 @@ test("alias pages retain their continuation version and atomically restart after
     [0, 100, 0, 100],
   );
   assert.equal(calls.at(-1).version, revision);
+  pager.dispose();
+});
+
+test("large portfolios resume at the visible page and never fetch skipped pages", async () => {
+  const source = report(6000, 2);
+  const offsets: number[] = [];
+  const pager = new PortfolioPager({
+    query,
+    initial: {
+      items: report(6000, 1).valuation.items,
+      version: "old",
+      loading: false,
+      error: "",
+      hasMore: false,
+    },
+    changed: () => {},
+    request: async (q) => {
+      offsets.push(q.offset!);
+      return portfolioPage(source, q);
+    },
+    refreshSummary: () => assert.fail(),
+  });
+  pager.setVisibleRange(5280, 5330, 5310);
+  pager.update(portfolioVersion(source));
+  await settled(pager);
+  assert.deepEqual(offsets, [5300, 5200]);
+  assert.equal(pager.current().items.length, 6000);
+  assert.equal(pager.current().items[5], undefined);
+  assert.equal(pager.current().items[5310]?.number, 5311);
+  pager.setVisibleRange(300, 330, 310);
+  await settled(pager);
+  assert.deepEqual(offsets, [5300, 5200, 300]);
+  assert.equal(pager.current().items[310]?.number, 311);
   pager.dispose();
 });

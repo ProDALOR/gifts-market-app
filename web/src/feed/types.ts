@@ -14,14 +14,6 @@ export type Bookmark = {
   anchor?: string;
   cache?: LoadedOrders;
 };
-export interface FeedController {
-  start(): void;
-  close(): void;
-  loadMore(): void;
-  setVisibleRange(start: number, end: number, anchor?: number): void;
-  readonly ready: boolean;
-  readonly bookmark: Bookmark;
-}
 export const emptyFeed = (): FeedState => ({
   orders: [],
   displayOrders: [],

@@ -22,9 +22,23 @@ export function strategyRetryDelay(error: {
     : undefined;
 }
 /** Bounded exponential retry with jitter; never used for successful catalog reads. */
-export function retryDelay(attempt: number, random = Math.random) {
-  return Math.min(
-    15000,
-    1000 * 2 ** Math.min(attempt, 4) * (0.8 + random() * 0.4),
+export function retryDelay(
+  attempt: number,
+  random = Math.random,
+  retryAfterMs = 0,
+) {
+  const backoff = 1000 * 2 ** Math.min(attempt, 4) * (0.8 + random() * 0.4);
+  return Math.min(2147483647, Math.max(retryAfterMs, Math.min(15000, backoff)));
+}
+
+export function failureDelay(
+  error: unknown,
+  attempt: number,
+  random = Math.random,
+) {
+  return retryDelay(
+    attempt,
+    random,
+    error instanceof ApiFailure ? error.retryAfterMs : undefined,
   );
 }
